@@ -112,7 +112,9 @@ func insertProjection(t *testing.T, db *sql.DB, eventID int64, state, keyID, has
 func setProjectionState(t *testing.T, db *sql.DB, status string, lastProcessed, target int64) {
 	t.Helper()
 	if _, err := db.Exec(`update gateway_usage_identity_projection_state
-		set status = ?, last_processed_event_id = ?, target_event_id = ? where state_name = 'canonical_identity_v1'`,
+		set status = ?, last_processed_event_id = ?, target_event_id = ?,
+		    binding_revision = (select revision from gateway_source_binding_revision where id = 1)
+		where state_name = 'canonical_identity_v1'`,
 		status, lastProcessed, target); err != nil {
 		t.Fatalf("update projection state: %v", err)
 	}
@@ -303,6 +305,137 @@ func TestProjectionStateIsNotCaughtUpWhilePending(t *testing.T) {
 	setProjectionState(t, db, "ready", 1, 1)
 	if state, err = repo.ProjectionState(ctx); err != nil || !state.CaughtUp() {
 		t.Fatalf("caught-up state = %+v err = %v", state, err)
+	}
+}
+
+func TestProjectionStateReportsBindingRevisionsAndDetectsStaleCheckpoint(t *testing.T) {
+	db, repo := setupTestDB(t)
+	ctx := context.Background()
+	hash := sha256Hex("stale-revision-secret")
+	insertIdentity(t, db, testKeyID, "active")
+	insertStagedKey(t, db, testKeyID, hash)
+	// Inserting a source binding bumps the authoritative source revision and
+	// invalidates any ready checkpoint, so the state now names the old revision.
+	insertBinding(t, db, testKeyID, hash, 100, nil)
+
+	// The checkpoint has never been committed for the new revision (-1 default).
+	state, err := repo.ProjectionState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.BindingRevision == state.SourceRevision || !state.StaleBindingRevision() {
+		t.Fatalf("stale state = %+v, want distinct binding and source revisions", state)
+	}
+	if state.CaughtUp() {
+		t.Fatalf("stale checkpoint reported caught up: %+v", state)
+	}
+
+	// Committing the checkpoint for the current source revision makes the pair
+	// agree: even a ready state at the frontier must not read as stale.
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state
+		set status = 'ready', last_processed_event_id = 0, target_event_id = 0,
+		    binding_revision = (select revision from gateway_source_binding_revision where id = 1)
+		where state_name = 'canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	state, err = repo.ProjectionState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.StaleBindingRevision() || state.BindingRevision != state.SourceRevision || !state.CaughtUp() {
+		t.Fatalf("current state = %+v, want matching revisions and caught up", state)
+	}
+
+	// A later binding change bumps the authoritative revision, invalidates the
+	// ready checkpoint, and the next read reports the stale pair again: the
+	// checkpoint keeps its old binding revision until the recovery commits.
+	if _, err := db.Exec(`insert into gateway_api_key_source_bindings
+		(api_key_id, runtime_identity, api_key_hash, observed_runtime_generation, first_seen_at_ms, last_seen_at_ms, retired_at_ms)
+		values (?, ?, ?, null, 200, 200, null)`, testKeyID, testRuntime+"-2", sha256Hex("second-secret")); err != nil {
+		t.Fatal(err)
+	}
+	state, err = repo.ProjectionState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.BindingRevision == state.SourceRevision || !state.StaleBindingRevision() {
+		t.Fatalf("post-change state = %+v, want the old checkpoint revision", state)
+	}
+	if state.Status != "pending" || state.CaughtUp() {
+		t.Fatalf("post-change state = %+v, want an invalidated pending checkpoint", state)
+	}
+}
+
+// Legacy interrupted non-archive rebuilds (from older releases that committed
+// the new binding_revision on batch 1 while leaving old-revision tail rows
+// beyond last_processed_event_id) must be flagged via UnrebuiltTail, whereas
+// ordinary incremental backfilling has no projection rows beyond checkpoint.
+func TestProjectionStateFlagsLegacyInterruptedRebuildUnrebuiltTail(t *testing.T) {
+	db, repo := setupTestDB(t)
+	ctx := context.Background()
+	hash := sha256Hex("legacy-tail-key")
+	insertIdentity(t, db, testKeyID, "active")
+	insertStagedKey(t, db, testKeyID, hash)
+	insertBinding(t, db, testKeyID, hash, 100, nil)
+	insertEvent(t, db, 1, hash, 200, 15, 0)
+	insertEvent(t, db, 2, hash, 300, 15, 0)
+	insertProjection(t, db, 1, "mapped", testKeyID, hash, 200)
+
+	// Ordinary incremental backfill: event 2 is not projected yet -> UnrebuiltTail is false.
+	setProjectionState(t, db, "backfilling", 1, 2)
+	inc, err := repo.ProjectionState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inc.UnrebuiltTail || inc.StaleBindingRevision() {
+		t.Fatalf("ordinary incremental backfill flagged UnrebuiltTail: %+v", inc)
+	}
+
+	// Legacy interrupted rebuild: old-revision projection row exists beyond last_processed_event_id=1.
+	insertProjection(t, db, 2, "mapped", testKeyID, hash, 300)
+	legacy, err := repo.ProjectionState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !legacy.UnrebuiltTail || !legacy.StaleBindingRevision() || legacy.CaughtUp() {
+		t.Fatalf("legacy interrupted rebuild not flagged stale: %+v", legacy)
+	}
+}
+
+func TestReadDetailSnapshotReturnsConsistentTotalsAndSeries(t *testing.T) {
+	db, repo := setupTestDB(t)
+	ctx := context.Background()
+	hash := sha256Hex("detail-snapshot-key")
+	insertIdentity(t, db, testKeyID, "active")
+	insertStagedKey(t, db, testKeyID, hash)
+	insertBinding(t, db, testKeyID, hash, 100, nil)
+	insertEvent(t, db, 1, hash, 1000, 15, 0)
+	insertEvent(t, db, 2, hash, 2000, 30, 1)
+	insertProjection(t, db, 1, "mapped", testKeyID, hash, 1000)
+	insertProjection(t, db, 2, "mapped", testKeyID, hash, 2000)
+
+	snapRepo, ok := repo.(interface {
+		ReadDetailSnapshot(context.Context, identity.APIKeyID, int64, int64, int64) (ports.Window, []ports.Bucket, bool, error)
+	})
+	if !ok {
+		t.Fatal("sqlite identityusage repository does not implement ReadDetailSnapshot")
+	}
+	win, buckets, rawDeleted, err := snapRepo.ReadDetailSnapshot(ctx, testKeyID, 0, 5000, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rawDeleted || win.Totals.Calls != 2 || win.Totals.Failure != 1 || win.Totals.TotalTokens != 45 {
+		t.Fatalf("snapshot window = %+v rawDeleted=%t", win, rawDeleted)
+	}
+	var bucketCalls, bucketFail, bucketTokens int64
+	for _, b := range buckets {
+		bucketCalls += b.Calls
+		bucketFail += b.Failure
+		bucketTokens += b.TotalTokens
+	}
+	if bucketCalls != win.Totals.Calls || bucketFail != win.Totals.Failure || bucketTokens != win.Totals.TotalTokens {
+		t.Fatalf("series sum (%d,%d,%d) != window totals (%d,%d,%d)",
+			bucketCalls, bucketFail, bucketTokens, win.Totals.Calls, win.Totals.Failure, win.Totals.TotalTokens)
 	}
 }
 
@@ -2244,5 +2377,156 @@ func TestRecordObservedCollectionStartSubscribeCrossRunIncarnationFencing(t *tes
 	}
 	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t3 {
 		t.Fatalf("unverified-incarnation subscribe restart collectingAt = %d, want %d", got, t3)
+	}
+}
+
+func TestRecordObservedCollectionStartPreservesSealedGapAcrossCollectionAdvance(t *testing.T) {
+	const (
+		t1        int64 = 1_760_000_000_000
+		t2        int64 = t1 + 10_000
+		t2Heart   int64 = t2 + 15_000
+		t3        int64 = t2Heart + 120_000
+		t3Heart   int64 = t3 + 15_000
+		tUnsealed int64 = t3Heart + 10_000
+	)
+	db, repo := setupTestDB(t)
+	readSetting := func(key string) string {
+		t.Helper()
+		var v string
+		err := db.QueryRow(`select value from settings where key = ?`, key).Scan(&v)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ""
+		}
+		if err != nil {
+			t.Fatalf("read setting %s: %v", key, err)
+		}
+		return v
+	}
+
+	// 1. Seed a forced-gap sealed observation at T1.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t1,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|1|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+		ForceGapAdvance:    true,
+	}); err != nil {
+		t.Fatalf("seed sealed gap at T1: %v", err)
+	}
+	if got := readSetting(unreplayedGapKey); got != "1" {
+		t.Fatalf("after T1 unreplayedGapKey = %q, want 1", got)
+	}
+	if got := readSetting(unreplayedGapSealedAtKey); got != fmt.Sprintf("%d", t1) {
+		t.Fatalf("after T1 sealedAt = %q, want %d", got, t1)
+	}
+
+	// 2. Clean restart at T2 with changed runtime incarnation advances collectingAt to T2;
+	// the previously sealed historical gap must stay sealed at T2 instead of reverting to pending.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t2,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+		ForceGapAdvance:    false,
+	}); err != nil {
+		t.Fatalf("changed-incarnation restart at T2: %v", err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t2 {
+		t.Fatalf("after T2 collectingAt = %d, want %d", got, t2)
+	}
+	if got := readSetting(unreplayedGapSealedAtKey); got != fmt.Sprintf("%d", t2) {
+		t.Fatalf("after T2 sealedAt = %q, want %d", got, t2)
+	}
+
+	// 3. Routine heartbeat at T2 + 15s must take the continuous fast path and preserve collectingAt == T2.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t2Heart,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatalf("heartbeat after T2: %v", err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t2 {
+		t.Fatalf("after T2 heartbeat collectingAt = %d, want %d (must not advance on heartbeat)", got, t2)
+	}
+
+	// 4. Restart after retention budget expiry at T3 also preserves the seal at T3.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t3,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatalf("post-budget restart at T3: %v", err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t3 {
+		t.Fatalf("after T3 collectingAt = %d, want %d", got, t3)
+	}
+	if got := readSetting(unreplayedGapSealedAtKey); got != fmt.Sprintf("%d", t3) {
+		t.Fatalf("after T3 sealedAt = %q, want %d", got, t3)
+	}
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t3Heart,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatalf("heartbeat after T3: %v", err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t3 {
+		t.Fatalf("after T3 heartbeat collectingAt = %d, want %d", got, t3)
+	}
+
+	// 5. A genuinely unsealed gap must NEVER be sealed by a non-initial heartbeat.
+	if err := repo.RecordUnreplayedGap(t.Context(), tUnsealed-1_000); err != nil {
+		t.Fatalf("RecordUnreplayedGap: %v", err)
+	}
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       tUnsealed,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatalf("non-initial heartbeat during unsealed gap: %v", err)
+	}
+	if got := readSetting(unreplayedGapSealedAtKey); got != "" {
+		t.Fatalf("non-initial heartbeat unexpectedly sealed pending gap: sealedAt=%q", got)
 	}
 }
