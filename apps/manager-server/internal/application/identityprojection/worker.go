@@ -150,7 +150,7 @@ func (w *Worker) loop(ctx context.Context, phaseOffset time.Duration) {
 		if ctx.Err() != nil {
 			return
 		}
-		if honorArchiveBackoff && time.Now().Before(w.retryArchiveAt) {
+		if honorArchiveBackoff && w.inArchiveBackoff(time.Now()) {
 			return
 		}
 		stopContinuation()
@@ -217,12 +217,25 @@ func (w *Worker) catchUp(ctx context.Context) bool {
 	return w.catchUpWithPolicy(ctx, true)
 }
 
+func (w *Worker) inArchiveBackoff(now time.Time) bool {
+	w.mu.Lock()
+	until := w.retryArchiveAt
+	w.mu.Unlock()
+	return now.Before(until)
+}
+
+func (w *Worker) setRetryArchiveAt(until time.Time) {
+	w.mu.Lock()
+	w.retryArchiveAt = until
+	w.mu.Unlock()
+}
+
 func (w *Worker) catchUpWithPolicy(ctx context.Context, honorArchiveBackoff bool) bool {
 	if !atomic.CompareAndSwapInt32(&w.running, 0, 1) {
 		return false
 	}
 	defer atomic.StoreInt32(&w.running, 0)
-	if honorArchiveBackoff && time.Now().Before(w.retryArchiveAt) {
+	if honorArchiveBackoff && w.inArchiveBackoff(time.Now()) {
 		return false
 	}
 	pending := false
@@ -243,7 +256,7 @@ func (w *Worker) catchUpWithPolicy(ctx context.Context, honorArchiveBackoff bool
 					return true, false
 				}
 				if errors.Is(err, ports.ErrArchiveEvidence) && !sqliteutil.IsBusyError(err) {
-					w.retryArchiveAt = time.Now().Add(w.checkInterval)
+					w.setRetryArchiveAt(time.Now().Add(w.checkInterval))
 				}
 				if sqliteutil.IsBusyError(err) {
 					w.busyStreak++
@@ -262,7 +275,7 @@ func (w *Worker) catchUpWithPolicy(ctx context.Context, honorArchiveBackoff bool
 			}
 			w.busyStreak = 0 // A verification page can progress without writing events.
 			if !result.Pending || result.Processed > 0 {
-				w.retryArchiveAt = time.Time{}
+				w.setRetryArchiveAt(time.Time{})
 			}
 			if !result.Pending {
 				return true, false

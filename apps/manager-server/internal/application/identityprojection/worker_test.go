@@ -316,6 +316,34 @@ func TestWorkerSuppressedWakePreservesActiveContinuationTimer(t *testing.T) {
 	w.Wait()
 }
 
+func TestWorkerConcurrentStartLoopsDoNotRaceOnArchiveBackoff(t *testing.T) {
+	var calls atomic.Int32
+	repo := &mockRepo{
+		catchUpFn: func(context.Context, int, int64) (ports.CatchUpResult, error) {
+			if calls.Add(1)%2 == 1 {
+				return ports.CatchUpResult{}, ports.ErrArchiveEvidence
+			}
+			return ports.CatchUpResult{Pending: false}, nil
+		},
+	}
+	w := NewWorker(repo)
+	w.SetBatchLimits(1, 1)
+	w.checkInterval = 5 * time.Millisecond
+	w.continuationDelay = 2 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Start two loops on the same worker (matching freshApplication startup) and flood wakes.
+	w.Start(ctx)
+	w.Start(ctx)
+	for range 20 {
+		w.Wake()
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	w.Wait()
+}
+
 func TestWorkerPeriodicPhaseOffset(t *testing.T) {
 	t.Run("SetPeriodicPhaseOffset clamps negative values", func(t *testing.T) {
 		w := NewWorker(&mockRepo{})
