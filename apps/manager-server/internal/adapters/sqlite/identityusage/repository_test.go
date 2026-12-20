@@ -2246,3 +2246,154 @@ func TestRecordObservedCollectionStartSubscribeCrossRunIncarnationFencing(t *tes
 		t.Fatalf("unverified-incarnation subscribe restart collectingAt = %d, want %d", got, t3)
 	}
 }
+
+func TestRecordObservedCollectionStartPreservesSealedGapAcrossCollectionAdvance(t *testing.T) {
+	const (
+		t1        int64 = 1_760_000_000_000
+		t2        int64 = t1 + 10_000
+		t2Heart   int64 = t2 + 15_000
+		t3        int64 = t2Heart + 120_000
+		t3Heart   int64 = t3 + 15_000
+		tUnsealed int64 = t3Heart + 10_000
+	)
+	db, repo := setupTestDB(t)
+	readSetting := func(key string) string {
+		t.Helper()
+		var v string
+		err := db.QueryRow(`select value from settings where key = ?`, key).Scan(&v)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ""
+		}
+		if err != nil {
+			t.Fatalf("read setting %s: %v", key, err)
+		}
+		return v
+	}
+
+	// 1. Seed a forced-gap sealed observation at T1.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t1,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|1|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+		ForceGapAdvance:    true,
+	}); err != nil {
+		t.Fatalf("seed sealed gap at T1: %v", err)
+	}
+	if got := readSetting(unreplayedGapKey); got != "1" {
+		t.Fatalf("after T1 unreplayedGapKey = %q, want 1", got)
+	}
+	if got := readSetting(unreplayedGapSealedAtKey); got != fmt.Sprintf("%d", t1) {
+		t.Fatalf("after T1 sealedAt = %q, want %d", got, t1)
+	}
+
+	// 2. Clean restart at T2 with changed runtime incarnation advances collectingAt to T2;
+	// the previously sealed historical gap must stay sealed at T2 instead of reverting to pending.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t2,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+		ForceGapAdvance:    false,
+	}); err != nil {
+		t.Fatalf("changed-incarnation restart at T2: %v", err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t2 {
+		t.Fatalf("after T2 collectingAt = %d, want %d", got, t2)
+	}
+	if got := readSetting(unreplayedGapSealedAtKey); got != fmt.Sprintf("%d", t2) {
+		t.Fatalf("after T2 sealedAt = %q, want %d", got, t2)
+	}
+
+	// 3. Routine heartbeat at T2 + 15s must take the continuous fast path and preserve collectingAt == T2.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t2Heart,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatalf("heartbeat after T2: %v", err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t2 {
+		t.Fatalf("after T2 heartbeat collectingAt = %d, want %d (must not advance on heartbeat)", got, t2)
+	}
+
+	// 4. Restart after retention budget expiry at T3 also preserves the seal at T3.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t3,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatalf("post-budget restart at T3: %v", err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t3 {
+		t.Fatalf("after T3 collectingAt = %d, want %d", got, t3)
+	}
+	if got := readSetting(unreplayedGapSealedAtKey); got != fmt.Sprintf("%d", t3) {
+		t.Fatalf("after T3 sealedAt = %q, want %d", got, t3)
+	}
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t3Heart,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatalf("heartbeat after T3: %v", err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t3 {
+		t.Fatalf("after T3 heartbeat collectingAt = %d, want %d", got, t3)
+	}
+
+	// 5. A genuinely unsealed gap must NEVER be sealed by a non-initial heartbeat.
+	if err := repo.RecordUnreplayedGap(t.Context(), tUnsealed-1_000); err != nil {
+		t.Fatalf("RecordUnreplayedGap: %v", err)
+	}
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       tUnsealed,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatalf("non-initial heartbeat during unsealed gap: %v", err)
+	}
+	if got := readSetting(unreplayedGapSealedAtKey); got != "" {
+		t.Fatalf("non-initial heartbeat unexpectedly sealed pending gap: sealedAt=%q", got)
+	}
+}

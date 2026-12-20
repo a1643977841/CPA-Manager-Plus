@@ -1262,15 +1262,22 @@ func (r *repository) RecordObservedCollectionStart(ctx context.Context, obs port
 				return fmt.Errorf("clear monitoring disabled gap flag: %w", err)
 			}
 		}
-	} else if obs.InitialRunObserve {
-		if disabledGap {
-			if _, err := tx.ExecContext(ctx, `delete from settings where key = ?`, monitoringDisabledGapKey); err != nil {
-				return fmt.Errorf("clear monitoring disabled gap flag: %w", err)
+	} else {
+		if obs.InitialRunObserve {
+			if disabledGap {
+				if _, err := tx.ExecContext(ctx, `delete from settings where key = ?`, monitoringDisabledGapKey); err != nil {
+					return fmt.Errorf("clear monitoring disabled gap flag: %w", err)
+				}
+			}
+			if pendingUnreplayedGap {
+				if err := upsertSetting(unreplayedGapSealedAtKey, strconv.FormatInt(nextCollectingAt, 10)); err != nil {
+					return fmt.Errorf("seal pending unreplayed gap: %w", err)
+				}
 			}
 		}
-		if pendingUnreplayedGap {
+		if unreplayedGapSealed && nextCollectingAt != collectingAt {
 			if err := upsertSetting(unreplayedGapSealedAtKey, strconv.FormatInt(nextCollectingAt, 10)); err != nil {
-				return fmt.Errorf("seal pending unreplayed gap: %w", err)
+				return fmt.Errorf("advance sealed unreplayed gap timestamp: %w", err)
 			}
 		}
 	}

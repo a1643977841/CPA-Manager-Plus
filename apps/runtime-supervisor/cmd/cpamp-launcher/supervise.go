@@ -120,7 +120,7 @@ func NewSupervisorConfig(prepared *PreparedRuntime, environ []string) Supervisor
 			GID:        preparedCopy.IngressGID,
 			ClearSupp:  true,
 		},
-		SupervisorTCPAddr:     prepared.RuntimeAddr,
+		SupervisorTCPAddr:     preparedCopy.RuntimeAddr,
 		ManagerHealthURL:      "http://" + DefaultManagerAddr + "/health",
 		IngressPublicTCPAddr:  NormalizeTCPProbeAddr(DefaultIngressPublicAddr),
 		IngressAdminTCPAddr:   DefaultIngressAdminAddr,
