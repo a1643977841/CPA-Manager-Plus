@@ -2518,7 +2518,9 @@ func (m *Manager) recordSubscribeDelayedProof(
 		PreObserveSeqSet:        preSeqOK,
 	}, false); delivered && err == nil {
 		m.clearRecoveredReceiptForTarget(ctx, runID, subSourceID, targetID, "subscribe")
-		if !forceGap && !obs.continuityRiskLatched {
+		if forceGap {
+			obs.continuityRiskLatched = true
+		} else if !obs.continuityRiskLatched {
 			m.setRunStatus(ctx, runID, func(status *Status) {
 				status.SourceContinuityRisk = false
 			})
@@ -3032,7 +3034,9 @@ func (m *Manager) tryPromoteToSubscribe(
 		return nil, nil
 	}
 	m.clearRecoveredReceiptForTarget(ctx, runID, subSourceID, targetID, "subscribe")
-	if !forceGap && !obs.continuityRiskLatched {
+	if forceGap {
+		obs.continuityRiskLatched = true
+	} else if !obs.continuityRiskLatched {
 		m.setRunStatus(ctx, runID, func(status *Status) {
 			status.SourceContinuityRisk = false
 		})
@@ -4007,6 +4011,7 @@ func (m *Manager) markPersistenceStall(ctx context.Context, runID uint64, cfg Ru
 	budget, verified := m.retentionBudget(runID, cfg)
 	if !verified || budget <= 0 || m.nowMS()-anchor > budget {
 		obs.unreplayedLoss = true
+		obs.continuityRiskLatched = true
 		m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = true })
 	}
 }
@@ -4032,6 +4037,7 @@ func (m *Manager) recoveredPollObservationForTarget(ctx context.Context, runID u
 		// retained upstream, even inside a verified retention window.
 		if recovery.uncertainPop {
 			obs.unreplayedLoss = true
+			obs.continuityRiskLatched = true
 			m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = true })
 		}
 	}
