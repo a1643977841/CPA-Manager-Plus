@@ -214,6 +214,11 @@ read_pid_record_from() {
   reject_unsafe_runtime_file "${target_pid_file}"
   reject_unsafe_runtime_file_parent "${target_pid_file}"
 
+  local content=""
+  if ! content="$(cat "${target_pid_file}" 2>/dev/null)"; then
+    return 1
+  fi
+
   local line saw_metadata=0
   while IFS= read -r line || [ -n "${line}" ]; do
     case "${line}" in
@@ -242,7 +247,7 @@ read_pid_record_from() {
         fi
         ;;
     esac
-  done <"${target_pid_file}"
+  done <<<"${content}"
 
   if ! [[ "${record_pid}" =~ ^[0-9]+$ ]]; then
     return 1

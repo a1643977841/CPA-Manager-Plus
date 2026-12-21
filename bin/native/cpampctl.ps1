@@ -767,7 +767,7 @@ function Get-V2SharedAssetDirectories {
   }
 
   $dirs.Sort([System.StringComparer]::OrdinalIgnoreCase)
-  return ,$dirs.ToArray()
+  return $dirs.ToArray()
 }
 
 function Get-V2InstanceLockPaths {
@@ -798,7 +798,7 @@ function Get-V2InstanceLockPaths {
   }
 
   $lockPaths.Sort([System.StringComparer]::OrdinalIgnoreCase)
-  return ,$lockPaths.ToArray()
+  return $lockPaths.ToArray()
 }
 
 function Assert-NoActiveV2InstanceLocks {
@@ -945,7 +945,7 @@ function Acquire-V2CtlStartLocks {
       Assert-NoReparsePointAncestors -Path $newDir
       Set-PrivateAcl -Path $newDir -Directory
     }
-    return ,$acquiredLocks.ToArray()
+    return $acquiredLocks.ToArray()
   } catch {
     Release-V2Locks -Locks $acquiredLocks.ToArray()
     throw
@@ -1037,7 +1037,7 @@ function Start-V2App {
     }
   }
 
-  $ctlLocks = Acquire-V2CtlStartLocks
+  $ctlLocks = @(Acquire-V2CtlStartLocks)
   try {
     Prepare-RuntimePaths -DeferExistingAcl
     if (Test-Path -LiteralPath $PidFile) {

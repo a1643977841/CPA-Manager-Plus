@@ -757,12 +757,146 @@ describe('native control scripts', () => {
     const startV2Match = psScript.match(/function Start-V2App \{[\s\S]*?\n\}/);
     expect(startV2Match).not.toBeNull();
     const startV2Fn = startV2Match[0];
-    expect(startV2Fn).toContain('$ctlLocks = Acquire-V2CtlStartLocks');
+    expect(startV2Fn).toContain('$ctlLocks = @(Acquire-V2CtlStartLocks)');
     expect(startV2Fn).toContain('Release-V2Locks -Locks $ctlLocks');
     expect(startV2Fn).toContain('$env:CPAMP_NATIVE_DATA_DIR = Normalize-V2DirectoryPath -Path $DataDir');
     expect(startV2Fn).toContain('$env:CPAMP_ERR_LOG_FILE = Resolve-NormalizedPath $ErrLogFile');
     expect(startV2Fn).toContain('Prepare-RuntimePaths -DeferExistingAcl');
     expect(startV2Fn).toMatch(/if \(-not \(Test-AnyV2InstanceLockHeld\)\) \{\s*Remove-Item -LiteralPath \$PidFile, \$readyFile, \$stopFile/);
     expect(startV2Fn.indexOf('Acquire-V2CtlStartLocks')).toBeLessThan(startV2Fn.indexOf('Prepare-RuntimePaths -DeferExistingAcl'));
+
+    // 5. Array-returning V2 helpers must not wrap their return with unary comma, which
+    //    causes @(Get-V2...) to yield a nested string[] and breaks Test-Path / File.Open.
+    expect(sharedHelper).not.toMatch(/return\s+,\$dirs\.ToArray\(\)/);
+    expect(lockPathsFn).not.toMatch(/return\s+,\$lockPaths\.ToArray\(\)/);
+    expect(acquireFn).not.toMatch(/return\s+,\$acquiredLocks\.ToArray\(\)/);
+  });
+
+  it('runs Windows V2 cpampctl.ps1 start, status, lock contention rejection, and stop without nested-array path errors', () => {
+    if (process.platform !== 'win32') {
+      return;
+    }
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-native-win-v2-'));
+    tempDirs.push(tempDir);
+
+    const homeDir = path.join(tempDir, 'home');
+    const binDir = path.join(homeDir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+
+    const fakeLauncherExe = path.join(binDir, 'cpamp-launcher.exe');
+    const csharpSource = [
+      'using System;',
+      'using System.IO;',
+      'using System.Threading;',
+      'public static class FakeLauncher {',
+      '  public static int Main(string[] args) {',
+      '    var runDir = Environment.GetEnvironmentVariable("CPAMP_NATIVE_RUN_DIR");',
+      '    var dataDir = Environment.GetEnvironmentVariable("CPAMP_NATIVE_DATA_DIR");',
+      '    Directory.CreateDirectory(runDir);',
+      '    Directory.CreateDirectory(dataDir);',
+      '    using (var dataLock = new FileStream(Path.Combine(dataDir, ".cpamp-data.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) {',
+      '      File.WriteAllText(Path.Combine(runDir, "launcher.ready"), "ready\\n");',
+      '      var stopPath = Path.Combine(runDir, "launcher.stop");',
+      '      var deadline = DateTime.UtcNow.AddSeconds(25);',
+      '      while (!File.Exists(stopPath) && DateTime.UtcNow < deadline) { Thread.Sleep(50); }',
+      '      return 0;',
+      '    }',
+      '  }',
+      '}',
+    ].join('\r\n');
+    const csFile = path.join(tempDir, 'FakeLauncher.cs');
+    writeFileSync(csFile, csharpSource);
+
+    runPowerShell([
+      '-Command',
+      `Add-Type -Path ${psQuote(csFile)} -OutputType ConsoleApplication -OutputAssembly ${psQuote(fakeLauncherExe)}`,
+    ]);
+
+    const env = {
+      ...process.env,
+      CPAMP_HOME: homeDir,
+      CPAMP_NATIVE_MODE: 'v2',
+      CPAMP_LAUNCHER: fakeLauncherExe,
+      CPAMP_STARTUP_TIMEOUT_SEC: '15',
+    };
+
+    try {
+      const startOut = runPowerShellControl(env, ['start']);
+      expect(startOut).toContain('cpamp (v2) started with PID');
+
+      const statusOut = runPowerShellControl(env, ['status']);
+      expect(statusOut).toContain('cpamp (v2) is running with PID');
+
+      // Contending V2 start with a separate run-dir sharing the same data-dir must fail
+      // cleanly on .cpamp-data.lock without creating the contending run directory.
+      const altRunDir = path.join(homeDir, 'run-contend');
+      const contendResult = spawnSync(
+        windowsPowerShell(),
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', windowsControlScript, 'start'],
+        {
+          env: {
+            ...env,
+            CPAMP_RUN_DIR: altRunDir,
+            CPAMP_PID_FILE: path.join(altRunDir, 'cpamp.pid'),
+          },
+          encoding: 'utf8',
+        },
+      );
+      expect(contendResult.status).not.toBe(0);
+      expect(contendResult.stderr).toContain('.cpamp-data.lock');
+      expect(existsSync(altRunDir)).toBe(false);
+
+      const stopOut = runPowerShellControl(env, ['stop']);
+      expect(stopOut).toContain('cpamp (v2) stopped');
+    } finally {
+      spawnSync(windowsPowerShell(), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', windowsControlScript, 'stop'], {
+        env,
+        encoding: 'utf8',
+      });
+    }
+  }, 30000);
+
+  it('stops cleanly without stderr noise when Unix cpamp.pid is removed concurrently during stop', () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-native-stop-race-'));
+    tempDirs.push(tempDir);
+
+    const runDir = path.join(tempDir, 'run');
+    const logDir = path.join(tempDir, 'logs');
+    const pidFile = path.join(runDir, 'cpamp.pid');
+    mkdirSync(runDir, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+
+    const fakeBinary = path.join(tempDir, 'cpamp');
+    // On SIGTERM, remove the PID file immediately before exiting to exercise concurrent stop reads.
+    writeFileSync(
+      fakeBinary,
+      `#!/usr/bin/env bash\ntrap 'rm -f "${pidFile}"; exit 0' TERM INT\nwhile true; do sleep 0.2; done\n`,
+    );
+    chmodSync(fakeBinary, 0o755);
+
+    const env = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      CPAMP_HOME: tempDir,
+      CPAMP_BIN: fakeBinary,
+      CPAMP_RUN_DIR: runDir,
+      CPAMP_LOG_DIR: logDir,
+      CPAMP_PID_FILE: pidFile,
+      CPAMP_NATIVE_MODE: 'v1',
+    };
+
+    runControl(env, ['start']);
+    const stopResult = spawnSync('bash', [unixControlScript, 'stop'], {
+      env,
+      encoding: 'utf8',
+    });
+    expect(stopResult.status).toBe(0);
+    expect(stopResult.stderr).toBe('');
+    expect(stopResult.stdout).toContain('cpamp stopped');
   });
 });
