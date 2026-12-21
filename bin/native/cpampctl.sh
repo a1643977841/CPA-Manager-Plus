@@ -4803,7 +4803,9 @@ upgrade_app() {
     fi
     _cpamp_in_signal_handler=1
     echo "Upgrade interrupted by SIG${sig}" >&2
-    if [ "${_cpamp_swap_incomplete:-0}" -eq 1 ] || [ "${_cpamp_upgrade_rollback_armed:-0}" -eq 1 ]; then
+    if [ "${_cpamp_swap_incomplete:-0}" -eq 1 ]; then
+      rollback_and_fail "Upgrade swap interrupted by SIG${sig}; rolling back"
+    elif [ "${_cpamp_upgrade_rollback_armed:-0}" -eq 1 ]; then
       rollback_and_fail "Upgrade interrupted by SIG${sig}; rolling back"
     fi
     exit 1
