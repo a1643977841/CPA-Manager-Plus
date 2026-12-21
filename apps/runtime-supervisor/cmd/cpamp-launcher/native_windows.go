@@ -217,10 +217,7 @@ func runNativeLauncherWindows(opts LauncherCLIOptions, args []string, environ []
 		filepath.Dir(paths.PIDFile),
 		filepath.Dir(paths.LogFile),
 	}
-	if errLogFile := firstNonEmptyString(
-		strings.TrimSpace(envMap["CPAMP_ERR_LOG_FILE"]),
-		strings.TrimSpace(envMap["CPA_MANAGER_PLUS_ERR_LOG_FILE"]),
-	); errLogFile != "" {
+	if errLogFile := strings.TrimSpace(envMap["CPAMP_ERR_LOG_FILE"]); errLogFile != "" {
 		errLogDir := filepath.Dir(filepath.Clean(errLogFile))
 		extraSharedDirs = append(extraSharedDirs, errLogDir)
 		privateDirs = append(privateDirs, errLogDir)

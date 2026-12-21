@@ -953,8 +953,8 @@ func TestExecuteTrialRollbackEnforcesBaseCompatibilityOnFirstBoot(t *testing.T) 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newNL02ArbitrationFixture(t, tc.baseVersion, []string{tc.activeSlot})
-			dbPath := filepath.Join(fx.DataDir, "usage.sqlite")
-			keyPath := filepath.Join(fx.DataDir, "data.key")
+			dbPath := filepath.Join(fx.DataDir, "manager.db")
+			keyPath := filepath.Join(fx.DataDir, "manager.key")
 			if err := os.WriteFile(dbPath, []byte("current-trial-db"), 0o600); err != nil {
 				t.Fatal(err)
 			}
