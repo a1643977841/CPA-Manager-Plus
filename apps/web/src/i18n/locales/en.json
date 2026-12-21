@@ -5825,7 +5825,10 @@
     "unsupported_target_desc": "Plugin pages must be served from this deployment's own /v0/resource/plugins/ namespace. External, data:, and blob: URLs are not supported.",
     "manage_plugins": "Manage Plugins",
     "plugins_disabled": "Plugins are disabled",
-    "plugins_disabled_desc": "Enable plugins in Plugin Management to access plugin pages."
+    "plugins_disabled_desc": "Enable plugins in Plugin Management to access plugin pages.",
+    "route_capability_unavailable": "This CPA connection does not advertise scoped plugin management route capability, so unmodified plugin pages may render without in-page management forwarding. Upgrade CPA, install an adapted version from the Plugin Store, or use CPA's native management panel when operating an external CPA.",
+    "shim_notice_undeclared_route": "This plugin page sent a general or undeclared management request (404) that was not forwarded by the host bridge. Install a version adapted for Plugin Host Bridge v1 in Plugin Management / Plugin Store, or open CPA's native management panel when using an external CPA.",
+    "shim_notice_unsupported_response": "A bridged management request returned binary, streaming, or non-UTF-8 content that cannot be relayed over the host bridge. Update to an adapted plugin version in Plugin Management / Plugin Store, or use CPA's native management panel when operating an external CPA."
   },
   "system_info": {
     "title": "System Info",

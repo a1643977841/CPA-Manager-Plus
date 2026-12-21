@@ -5824,7 +5824,10 @@
     "unsupported_target_desc": "插件页面必须由本站点的 /v0/resource/plugins/ 命名空间提供。外部地址、data: 与 blob: URL 不受支持。",
     "manage_plugins": "管理插件",
     "plugins_disabled": "插件功能已关闭",
-    "plugins_disabled_desc": "请在插件管理中启用插件功能以访问插件页面。"
+    "plugins_disabled_desc": "请在插件管理中启用插件功能以访问插件页面。",
+    "route_capability_unavailable": "当前 CPA 连接未声明限定范围的插件管理路由能力，因此未适配的插件页面虽可显示，但无法在页内转发管理请求。请升级 CPA、在插件商店安装已适配版本，或在连接外部 CPA 时使用其原生管理面板。",
+    "shim_notice_undeclared_route": "该插件页面发起了未声明或通用管理请求（404），宿主桥接未转发。请在「管理插件」或插件商店安装已适配版本（Plugin Host Bridge v1），或在外部 CPA 中使用原生管理面板。",
+    "shim_notice_unsupported_response": "该插件的桥接管理请求返回了二进制、流式或非 UTF-8 响应，宿主桥接无法中继。请在「管理插件」或插件商店更新为已适配版本，或在连接外部 CPA 时使用其原生管理面板。"
   },
   "system_info": {
     "title": "系统信息",

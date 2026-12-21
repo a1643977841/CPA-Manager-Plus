@@ -5824,7 +5824,10 @@
     "unsupported_target_desc": "插件頁面必須由本網站自身的 /v0/resource/plugins/ 命名空間提供。外部位址、data: 與 blob: URL 不受支援。",
     "manage_plugins": "管理外掛",
     "plugins_disabled": "外掛功能已關閉",
-    "plugins_disabled_desc": "請在外掛管理中啟用外掛功能以存取外掛頁面。"
+    "plugins_disabled_desc": "請在外掛管理中啟用外掛功能以存取外掛頁面。",
+    "route_capability_unavailable": "目前 CPA 連線未宣告限定範圍的外掛管理路由能力，因此未適配的外掛頁面雖可顯示，但無法在頁內轉發管理請求。請升級 CPA、在插件商店安裝已適配版本，或在連線外部 CPA 時使用其原生管理面板。",
+    "shim_notice_undeclared_route": "此外掛頁面發起了未宣告或通用管理請求（404），宿主橋接未轉發。請在「管理外掛」或插件商店安裝已適配版本（Plugin Host Bridge v1），或使用外部 CPA 原生管理面板。",
+    "shim_notice_unsupported_response": "此外掛的橋接管理請求傳回了二進位、串流或非 UTF-8 回應，宿主橋接無法中繼。請在「管理外掛」或插件商店更新為已適配版本，或在連線外部 CPA 時使用其原生管理面板。"
   },
   "system_info": {
     "title": "系統資訊",

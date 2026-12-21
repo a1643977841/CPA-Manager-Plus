@@ -69,7 +69,7 @@
 - **Persistent SQLite Request Monitoring & Redacted Diagnosis** — Search live and historical requests by account, key, trace, latency, or cache hit, inspect redacted failure evidence, and import/export JSONL.
 - **Token Cost & Usage Analytics** — Attribute spend across input, output, reasoning, cache, service-tier, and long-context tokens with **`models.dev`-first** pricing (plus LiteLLM, OpenRouter, and local overrides).
 - **Quota Windows, Account Health & Automation** — Track live quota windows and reset forecasts (Codex, Claude, Antigravity, Kimi, xAI), run scheduled Codex & xAI health checks, apply controlled cooldowns, and triage failures.
-- **Third-Party Plugin Ecosystem & Native OAuth** — Zero-modification CPAMC compatibility, optional `schemaVersion: 1` Extension Manifests, **Plugin Host Bridge v1** with `2 MiB` `/v8/management/plugin-routes/*` proxying, and a unified native OAuth grid.
+- **Third-Party Plugin Ecosystem & Native OAuth** — Same-origin CPAMC plugin hosting with automatic declared-route forwarding in Full Web, optional `schemaVersion: 1` Extension Manifests, **Plugin Host Bridge v1** with `2 MiB` `/v8/management/plugin-routes/*` proxying, and a unified native OAuth grid.
 - **Zero-Telemetry Self-Hosted Operations** — Single `/data` volume, Ed25519-signed slot self-updates with 60s Trial Rollback (Docker & Linux Native), and native `/v8/management/*` support ahead of CPA's `2027-01-01` `/v0/management` removal.
 
 <table>
