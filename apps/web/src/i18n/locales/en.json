@@ -2660,7 +2660,11 @@
     "detail_plugin_tab_load_failed": "Unable to load plugin tab",
     "detail_plugin_tab_load_failed_desc": "The plugin extension page could not be loaded.",
     "runtime_only_reauth_unavailable": "Reauthentication is unavailable for runtime-only credentials",
-    "reauth_select_oauth_entry": "Multiple OAuth login entries exist for this provider; please choose one on the OAuth page"
+    "reauth_select_oauth_entry": "Multiple OAuth login entries exist for this provider; please choose one on the OAuth page",
+    "quota_forecast_state_recalibrating": "Calibrating",
+    "quota_forecast_state_insufficient_evidence": "Insufficient data",
+    "detail_forecast_state_recalibrating": "Calibrating after an early reset; percentage projection is paused",
+    "detail_forecast_state_insufficient_evidence": "Observation evidence is insufficient or misaligned; no forecast is shown"
   },
   "auth_files": {
     "model_aliases_label": "Model aliases",

@@ -2666,7 +2666,11 @@
     "detail_plugin_tab_load_failed": "Не удалось загрузить вкладку плагина",
     "detail_plugin_tab_load_failed_desc": "Не удалось загрузить страницу расширения плагина.",
     "runtime_only_reauth_unavailable": "Повторная авторизация недоступна для временных учётных данных",
-    "reauth_select_oauth_entry": "Для этого провайдера доступно несколько вариантов OAuth входа — выберите нужный на странице OAuth"
+    "reauth_select_oauth_entry": "Для этого провайдера доступно несколько вариантов OAuth входа — выберите нужный на странице OAuth",
+    "quota_forecast_state_recalibrating": "Калибровка",
+    "quota_forecast_state_insufficient_evidence": "Недостаточно данных",
+    "detail_forecast_state_recalibrating": "После досрочного сброса идёт калибровка; прогноз по проценту приостановлен",
+    "detail_forecast_state_insufficient_evidence": "Недостаточно данных наблюдения или они не согласованы; прогноз не показывается"
   },
   "auth_files": {
     "model_aliases_label": "Псевдонимы моделей",
