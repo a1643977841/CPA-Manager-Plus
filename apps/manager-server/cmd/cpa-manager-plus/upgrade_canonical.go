@@ -606,6 +606,9 @@ func (u *upgradeCanonicalServer) verifyAdminBearer(ctx context.Context, r *http.
 }
 
 func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *http.Request) {
+	// Full Web's HTML/static wrapper sets no-cache. Restore the API boundary
+	// here so canonical JSON/YAML responses are never cached on disk.
+	w.Header().Set("Cache-Control", "no-store")
 	op, err := u.loadCurrentOp(r.Context())
 	if err != nil {
 		writeUpgradeAuthorityUnavailable(w)

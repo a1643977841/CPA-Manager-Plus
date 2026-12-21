@@ -2113,11 +2113,6 @@ func upgradeSanitizeSourceSubtree(prefix string, mapping map[string]any) map[str
 		if upgradeSensitiveSourceKeyNames[lower] {
 			continue
 		}
-		if strings.EqualFold(prefix, "requests") && lower == "proxy-url" {
-			if errors.Is(cpa.ValidateProxyURL(val), cpa.ErrProxyURLCredentials) {
-				continue
-			}
-		}
 		path := prefix + "." + key
 		if cpa.IsConfigKVMapLeaf(path) {
 			out[key] = upgradeCloneJSONValue(val)
@@ -2763,9 +2758,6 @@ func upgradeRawNodeHasProtectedOrStripped(prefix string, val any) bool {
 	if cpa.IsConfigKVMapLeaf(prefix) {
 		return false
 	}
-	if strings.EqualFold(prefix, "requests.proxy-url") && errors.Is(cpa.ValidateProxyURL(val), cpa.ErrProxyURLCredentials) {
-		return true
-	}
 	switch typed := val.(type) {
 	case map[string]any:
 		subBlocked := upgradeProtectedSourceSubtrees[strings.ToLower(prefix)]
@@ -2779,11 +2771,6 @@ func upgradeRawNodeHasProtectedOrStripped(prefix string, val any) bool {
 			}
 			if upgradeSensitiveSourceKeyNames[lower] {
 				return true
-			}
-			if strings.EqualFold(prefix, "requests") && lower == "proxy-url" {
-				if errors.Is(cpa.ValidateProxyURL(child), cpa.ErrProxyURLCredentials) {
-					return true
-				}
 			}
 			childPath := key
 			if prefix != "" {
