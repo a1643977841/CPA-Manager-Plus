@@ -732,6 +732,9 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	if a.gatewayConfig != nil {
 		a.pluginCapability = newPluginCapabilityProbe(pluginCapabilityTTL, pluginCapabilityProbeTimeout, a.v8PluginCapable)
 	}
+	if a.legacyApp != nil && a.legacyApp.ProxyService != nil {
+		a.legacyApp.ProxyService.SetBeforePluginStoreRead(a.reconcileManagedCPAMPStoreSource)
+	}
 	// Only the build-bound consumer record can grant production qualification.
 	// Pending/missing evidence retains the existing typed strategy blockers. The
 	// strategy's post-Start destination read-back must not race the spawn, so its
@@ -1426,6 +1429,8 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 		a.gatewayConfiguration(w, r, strings.TrimPrefix(strings.TrimPrefix(resource, "gateway/config"), "/"))
 	case resource == "plugins/runtime" || strings.HasPrefix(resource, "plugins/runtime/"):
 		a.pluginRuntime(w, r, strings.TrimPrefix(strings.TrimPrefix(resource, "plugins/runtime"), "/"))
+	case resource == "plugins/store-source":
+		a.pluginStoreSource(w, r)
 	case resource == "settings/update-channel":
 		a.updateChannel(w, r, op)
 	case resource == "api-keys/access-info":
