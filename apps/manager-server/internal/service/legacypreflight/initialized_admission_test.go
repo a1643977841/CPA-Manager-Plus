@@ -609,6 +609,218 @@ func TestAdmitStartupUnlockedSinglePassEliminatesDuplicateInspect(t *testing.T) 
 			t.Fatalf("expected marker retained when partial source appeared: %v", statErr)
 		}
 	})
+
+	t.Run("unlocked-same-size-restored-mtime-db-rewrite-refused", func(t *testing.T) {
+		paths := legacyPreflightMigratedV2Store(t)
+		db, err := sql.Open("sqlite", paths.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`insert or replace into settings (key, value, updated_at_ms) values ('in_place_marker', 'aaaa', 1)`); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		legacyPreflightCheckpointToMain(t, paths.Database)
+
+		origInfo, err := os.Lstat(paths.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevBeforeVerify := beforeUnlockedSourceVerify
+		beforeUnlockedSourceVerify = func() {
+			conn, openErr := sql.Open("sqlite", paths.Database)
+			if openErr != nil {
+				t.Fatalf("open db for in-place update: %v", openErr)
+			}
+			_, _ = conn.Exec(`pragma journal_mode = delete`)
+			if _, execErr := conn.Exec(`update settings set value = 'bbbb' where key = 'in_place_marker'`); execErr != nil {
+				_ = conn.Close()
+				t.Fatalf("update setting in place: %v", execErr)
+			}
+			if closeErr := conn.Close(); closeErr != nil {
+				t.Fatalf("close db after in-place update: %v", closeErr)
+			}
+			_ = os.Chtimes(paths.Database, origInfo.ModTime(), origInfo.ModTime())
+		}
+		t.Cleanup(func() { beforeUnlockedSourceVerify = prevBeforeVerify })
+
+		admission, err := AdmitStartup(ctx, paths, Options{})
+		if err == nil {
+			if admission != nil {
+				_ = admission.Close()
+			}
+			t.Fatal("same-size restored-mtime in-place DB rewrite before fence verification was admitted")
+		}
+		if !strings.Contains(err.Error(), "Manager source changed before startup admission") {
+			t.Fatalf("unexpected error = %v", err)
+		}
+	})
+
+	t.Run("unlocked-post-lock-content-verification-catches-fresh-checkpoint-storage-bootstrap-schema-and-upgrade-drift", func(t *testing.T) {
+		t.Run("fresh-checkpoint-inserted", func(t *testing.T) {
+			paths := legacyPreflightMigratedV2Store(t)
+			before, err := inspectWithInPlaceWAL(ctx, paths, Options{SourceStopped: true}, nil, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`insert or replace into settings (key, value, updated_at_ms) values ('fresh_operation_v1', '{}', 2)`); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			legacyPreflightCheckpointToMain(t, paths.Database)
+			lock, err := processlock.Acquire(paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+
+			err = verifyUnlockedDatabaseContent(ctx, paths, Options{}, lock, &before, UpgradeStageNone, "", nil)
+			if err == nil || !strings.Contains(err.Error(), "Fresh store requires its product-owned admission path") {
+				t.Fatalf("expected Fresh admission path refusal, got %v", err)
+			}
+		})
+
+		t.Run("connection-storage-changed", func(t *testing.T) {
+			paths := legacyPreflightMigratedV2Store(t)
+			before, err := inspectWithInPlaceWAL(ctx, paths, Options{SourceStopped: true}, nil, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawKey, _, err := security.LoadOrCreateDataKey("", paths.DataKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			protector, err := security.NewProtector(rawKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sealed, err := protector.ProtectString(fixtureManagementKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfgRaw, err := json.Marshal(model.ManagerConfig{
+				CPAConnection: model.ManagerCPAConnectionConfig{
+					CPABaseURL:    "https://drifted.example",
+					ManagementKey: sealed,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`insert or replace into settings (key, value, updated_at_ms) values ('manager_config_v1', ?, 2)`, string(cfgRaw)); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			legacyPreflightCheckpointToMain(t, paths.Database)
+			lock, err := processlock.Acquire(paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+
+			err = verifyUnlockedDatabaseContent(ctx, paths, Options{}, lock, &before, UpgradeStageNone, "", nil)
+			if err == nil || !strings.Contains(err.Error(), "Manager source changed before startup admission") {
+				t.Fatalf("expected connection storage drift refusal, got %v", err)
+			}
+		})
+
+		t.Run("bootstrap-state-changed", func(t *testing.T) {
+			paths := legacyPreflightMigratedV2Store(t)
+			before, err := inspectWithInPlaceWAL(ctx, paths, Options{SourceStopped: true}, nil, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`insert or replace into settings (key, value, updated_at_ms) values ('bootstrap_state_v1', '{"connectionStorageMigrationVersion":1,"projectInitialized":true,"hasHistoricalData":true}', 2)`); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			legacyPreflightCheckpointToMain(t, paths.Database)
+			lock, err := processlock.Acquire(paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+
+			err = verifyUnlockedDatabaseContent(ctx, paths, Options{}, lock, &before, UpgradeStageNone, "", nil)
+			if err == nil || !strings.Contains(err.Error(), "Manager source changed before startup admission") {
+				t.Fatalf("expected bootstrap state drift refusal, got %v", err)
+			}
+		})
+
+		t.Run("required-schema-altered", func(t *testing.T) {
+			paths := legacyPreflightMigratedV2Store(t)
+			before, err := inspectWithInPlaceWAL(ctx, paths, Options{SourceStopped: true}, nil, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`alter table gateway_source_binding_revision add column drifted_extra text`); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			legacyPreflightCheckpointToMain(t, paths.Database)
+			lock, err := processlock.Acquire(paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+
+			err = verifyUnlockedDatabaseContent(ctx, paths, Options{}, lock, &before, UpgradeStageNone, "", nil)
+			if err == nil || !strings.Contains(err.Error(), "Manager source changed before startup admission") {
+				t.Fatalf("expected schema drift refusal, got %v", err)
+			}
+		})
+
+		t.Run("upgrade-stage-changed-under-db-reader", func(t *testing.T) {
+			paths := legacyPreflightVerifyUpgradedStore(t)
+			before, err := inspectWithInPlaceWAL(ctx, paths, Options{SourceStopped: true}, nil, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock, err := processlock.Acquire(paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+
+			// Pre-lock stage was recorded as UpgradeStageNone while DB now holds verify.
+			reader := DatabaseUpgradeAdmission{DatabasePath: paths.Database, DataKeyPath: paths.DataKey}
+			err = verifyUnlockedDatabaseContent(ctx, paths, Options{UpgradeAdmission: reader}, lock, &before, UpgradeStageNone, "", reader)
+			if err == nil || !strings.Contains(err.Error(), "Manager source changed before startup admission") {
+				t.Fatalf("expected upgrade stage drift refusal, got %v", err)
+			}
+		})
+	})
 }
 
 func TestAdmitStartupThreeLayerNegativeBoundaries(t *testing.T) {
@@ -896,6 +1108,44 @@ func TestAdmitStartupThreeLayerNegativeBoundaries(t *testing.T) {
 					}
 				},
 			},
+			{
+				name: "config-groups-invalid",
+				opts: completedFreshFixtureOptions{strategy: bootstrap.ConnectExternal, productComplete: true, claimClosed: true},
+				mutate: func(t *testing.T, db *sql.DB, _ sqlite.InspectionPaths) {
+					damaged := `{"fields":{},"groups":{"retry":{"latest":"not-hex","operations":{}}}}`
+					if _, err := db.Exec(`insert or replace into settings (key, value, updated_at_ms) values ('fresh_config_fields_v1', ?, 2)`, damaged); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "independent-corrupt-adoption-ciphertext",
+				opts: completedFreshFixtureOptions{strategy: bootstrap.AdoptExisting, productComplete: true, inferenceCommitted: true, claimClosed: true},
+				mutate: func(t *testing.T, db *sql.DB, _ sqlite.InspectionPaths) {
+					// Keep manager_config_v1 valid under the real data.key while
+					// replacing fresh_adoption_v1 with a syntactically valid sealed
+					// envelope encrypted under a different key.
+					otherRawKey, err := security.LoadExistingDataKey(strings.Repeat("9", 64), "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					otherProtector, err := security.NewProtector(otherRawKey)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sealedOther, err := otherProtector.ProtectString(`{"source":"wrong-key"}`)
+					if err != nil {
+						t.Fatal(err)
+					}
+					encoded, err := json.Marshal(sealedOther)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`update settings set value = ? where key = 'fresh_adoption_v1'`, string(encoded)); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -920,6 +1170,54 @@ func TestAdmitStartupThreeLayerNegativeBoundaries(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("fresh-inline-key-vs-disk-key-conflict", func(t *testing.T) {
+		t.Run("valid-inline-key-overrides-wrong-disk-key-takes-fast-path", func(t *testing.T) {
+			paths, _ := completedFreshFixture(t, completedFreshFixtureOptions{
+				strategy:        bootstrap.ConnectExternal,
+				productComplete: true,
+				claimClosed:     true,
+				withWAL:         true,
+			})
+			validInlineBytes, err := os.ReadFile(paths.DataKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			validInlineKey := strings.TrimSpace(string(validInlineBytes))
+			legacyPreflightOverwriteWrongDataKey(t, paths.DataKey)
+			counters := installAdmissionCounters(t)
+
+			admission, err := AdmitStartup(ctx, paths, Options{FreshAdmission: true, DataKey: validInlineKey})
+			if err != nil {
+				t.Fatalf("valid inline key with wrong disk key should admit: %v", err)
+			}
+			defer admission.Close()
+			if counters.fastPath != 1 || counters.fullInspect != 0 {
+				t.Fatalf("expected fast path hit with valid inline key, got %+v", counters)
+			}
+		})
+
+		t.Run("wrong-inline-key-overrides-valid-disk-key-declines-fast-path", func(t *testing.T) {
+			paths, _ := completedFreshFixture(t, completedFreshFixtureOptions{
+				strategy:        bootstrap.ConnectExternal,
+				productComplete: true,
+				claimClosed:     true,
+				withWAL:         true,
+			})
+			counters := installAdmissionCounters(t)
+
+			admission, err := AdmitStartup(ctx, paths, Options{
+				FreshAdmission: true,
+				DataKey:        strings.Repeat("f", 64),
+			})
+			if err == nil && admission != nil {
+				defer admission.Close()
+			}
+			if counters.fastPath != 0 || counters.fullInspect != 1 {
+				t.Fatalf("wrong inline key must decline fast path even with valid disk key, got %+v", counters)
+			}
+		})
 	})
 
 	t.Run("upgrade-completed-store-with-fresh-checkpoint-and-non-fresh-admission-refused", func(t *testing.T) {
@@ -1140,17 +1438,13 @@ func TestAdmitStartupThreeLayerNegativeBoundaries(t *testing.T) {
 						DataKeyPath:  paths.DataKey,
 					},
 				})
-				if counters.fastPath != 0 {
-					if admission != nil {
-						_ = admission.Close()
-					}
-					t.Fatalf("unfinished upgrade stage %q took fast path: %+v", tc.stage, counters)
-				}
 				if err != nil {
-					// Fail-closed error is also acceptable (never SurfaceFull).
-					return
+					t.Fatalf("unfinished upgrade stage %q unexpected error: %v", tc.stage, err)
 				}
 				defer admission.Close()
+				if counters.fastPath != 0 || counters.fullInspect != 1 {
+					t.Fatalf("unfinished upgrade stage %q unexpected path counters: %+v", tc.stage, counters)
+				}
 				if admission.Surface() != SurfaceUpgradeOnly || admission.UpgradeStage != UpgradeStageInProgress {
 					t.Fatalf("stage=%q surface=%q upgradeStage=%q, want upgrade-only/in_progress", tc.stage, admission.Surface(), admission.UpgradeStage)
 				}
@@ -1246,6 +1540,157 @@ func TestAdmitStartupThreeLayerNegativeBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAdmitStartupUpgradeEvidenceVersionBinding(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cold-upgrade-complete-replaced-with-other-native-v2-db-between-phases-refused", func(t *testing.T) {
+		paths := legacyPreflightCompletedUpgradedStore(t, false)
+		legacyPreflightCreateLock(t, paths.Database)
+		otherPaths := legacyPreflightVerifyUpgradedStore(t)
+		otherBytes, err := os.ReadFile(otherPaths.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		prevHook := beforeInitializedV2Admission
+		beforeInitializedV2Admission = func() {
+			// Atomically swap DB A (complete) with DB B (verify) after
+			// readRecordedUpgradeWithOptions already read DB A.
+			tmp := paths.Database + ".swap"
+			if writeErr := os.WriteFile(tmp, otherBytes, 0o600); writeErr != nil {
+				t.Fatalf("write replacement DB: %v", writeErr)
+			}
+			if renameErr := os.Rename(tmp, paths.Database); renameErr != nil {
+				t.Fatalf("swap replacement DB: %v", renameErr)
+			}
+		}
+		t.Cleanup(func() { beforeInitializedV2Admission = prevHook })
+		counters := installAdmissionCounters(t)
+
+		admission, err := AdmitStartup(ctx, paths, Options{
+			UpgradeAdmission: DatabaseUpgradeAdmission{
+				DatabasePath: paths.Database,
+				DataKeyPath:  paths.DataKey,
+			},
+		})
+		if err == nil {
+			if admission != nil {
+				_ = admission.Close()
+			}
+			t.Fatal("DB replacement between Upgrade read and fast path was admitted with stale evidence")
+		}
+		if !strings.Contains(err.Error(), "Manager source changed after Upgrade operation verification") {
+			t.Fatalf("unexpected error = %v", err)
+		}
+		if counters.fastPath != 0 || counters.fullInspect != 0 {
+			t.Fatalf("drifted Upgrade source must fail closed before full/fast admission: %+v", counters)
+		}
+	})
+
+	t.Run("cold-upgrade-complete-wal-appended-reverting-stage-to-verify-between-phases-refused", func(t *testing.T) {
+		paths := legacyPreflightCompletedUpgradedStore(t, false)
+		legacyPreflightCreateLock(t, paths.Database)
+
+		prevHook := beforeInitializedV2Admission
+		beforeInitializedV2Admission = func() {
+			legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
+				Query: `update upgrade_operations set stage = 'verify' where id = 1`,
+			})
+		}
+		t.Cleanup(func() { beforeInitializedV2Admission = prevHook })
+		counters := installAdmissionCounters(t)
+
+		admission, err := AdmitStartup(ctx, paths, Options{
+			UpgradeAdmission: DatabaseUpgradeAdmission{
+				DatabasePath: paths.Database,
+				DataKeyPath:  paths.DataKey,
+			},
+		})
+		if err == nil {
+			if admission != nil {
+				_ = admission.Close()
+			}
+			t.Fatal("WAL append reverting stage to verify between phases was admitted")
+		}
+		if !strings.Contains(err.Error(), "Manager source changed after Upgrade operation verification") {
+			t.Fatalf("unexpected error = %v", err)
+		}
+		if counters.fastPath != 0 || counters.fullInspect != 0 {
+			t.Fatalf("drifted cold->WAL Upgrade source must fail closed: %+v", counters)
+		}
+		if _, statErr := os.Lstat(paths.Database + "-shm"); !os.IsNotExist(statErr) {
+			t.Fatalf("drifted Upgrade source created -shm: %v", statErr)
+		}
+	})
+
+	t.Run("wal-upgrade-complete-wal-appended-reverting-stage-to-failed-between-phases-refused", func(t *testing.T) {
+		paths := legacyPreflightCompletedUpgradedStore(t, false)
+		legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
+			Query: `insert or replace into settings (key, value, updated_at_ms) values ('wal_seed', 'ok', 2)`,
+		})
+		legacyPreflightCreateLock(t, paths.Database)
+
+		prevHook := beforeInitializedV2Admission
+		beforeInitializedV2Admission = func() {
+			legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
+				Query: `update upgrade_operations set stage = 'failed' where id = 1`,
+			})
+		}
+		t.Cleanup(func() { beforeInitializedV2Admission = prevHook })
+		counters := installAdmissionCounters(t)
+
+		admission, err := AdmitStartup(ctx, paths, Options{
+			UpgradeAdmission: DatabaseUpgradeAdmission{
+				DatabasePath: paths.Database,
+				DataKeyPath:  paths.DataKey,
+			},
+		})
+		if err == nil {
+			if admission != nil {
+				_ = admission.Close()
+			}
+			t.Fatal("WAL append reverting stage to failed on live WAL store was admitted")
+		}
+		if !strings.Contains(err.Error(), "Manager source changed after Upgrade operation verification") {
+			t.Fatalf("unexpected error = %v", err)
+		}
+		if counters.fastPath != 0 || counters.fullInspect != 0 {
+			t.Fatalf("drifted WAL Upgrade source must fail closed: %+v", counters)
+		}
+	})
+
+	t.Run("upgrade-complete-data-key-swapped-between-phases-refused", func(t *testing.T) {
+		paths := legacyPreflightCompletedUpgradedStore(t, false)
+		legacyPreflightCreateLock(t, paths.Database)
+
+		prevHook := beforeInitializedV2Admission
+		beforeInitializedV2Admission = func() {
+			legacyPreflightOverwriteWrongDataKey(t, paths.DataKey)
+		}
+		t.Cleanup(func() { beforeInitializedV2Admission = prevHook })
+		counters := installAdmissionCounters(t)
+
+		admission, err := AdmitStartup(ctx, paths, Options{
+			UpgradeAdmission: DatabaseUpgradeAdmission{
+				DatabasePath: paths.Database,
+				DataKeyPath:  paths.DataKey,
+			},
+		})
+		if err == nil {
+			if admission != nil {
+				_ = admission.Close()
+			}
+			t.Fatal("data.key replacement between Upgrade read and fast path was admitted")
+		}
+		if !strings.Contains(err.Error(), "Manager source changed after Upgrade operation verification") {
+			t.Fatalf("unexpected error = %v", err)
+		}
+		if counters.fastPath != 0 || counters.fullInspect != 0 {
+			t.Fatalf("drifted data.key Upgrade source must fail closed: %+v", counters)
+		}
+	})
 }
 
 func sha256Array(value string) []byte {
@@ -1364,35 +1809,37 @@ func TestAdmitStartupInitializedV2PerformanceComparison(t *testing.T) {
 		fastHitCalls := counters.fastPath
 
 		// Measure previous baseline on the exact same store: lock + upgrade read + full InspectLegacySource.
-		baselineFullCalls := 0
+		counters.fullInspect = 0
+		counters.fastPath = 0
 		for i := range iterations {
 			start := time.Now()
 			lock, err := processlock.AcquireExisting(paths.Database)
 			if err != nil {
 				t.Fatalf("baseline acquire lock iter %d: %v", i, err)
 			}
-			stage, _, inPlaceOwned, _, err := upgradeAdmissionStageAndReasonWithLock(ctx, opts.UpgradeAdmission, lock)
+			stage, _, evidence, err := upgradeAdmissionStageAndReasonWithLock(ctx, opts.UpgradeAdmission, lock)
 			if err != nil || stage != UpgradeStageComplete {
 				_ = lock.Close()
 				t.Fatalf("baseline upgrade read iter %d: stage=%q err=%v", i, stage, err)
 			}
-			report, err := inspectWithInPlaceWAL(ctx, paths, Options{SourceStopped: true}, lock, false, inPlaceOwned)
+			report, err := inspectWithInPlaceWAL(ctx, paths, Options{SourceStopped: true}, lock, false, evidence.inPlaceOwned)
 			elapsed := time.Since(start)
 			_ = lock.Close()
 			if err != nil || report.SourceKind != SourceKindNativeV2 {
 				t.Fatalf("baseline full inspect iter %d: kind=%q err=%v", i, report.SourceKind, err)
 			}
-			baselineFullCalls++
 			baselineDurations = append(baselineDurations, elapsed)
 		}
+		baselineFullCalls := counters.fullInspect
+		baselineFastHits := counters.fastPath
 
 		fastMedian := medianDuration(fastDurations)
 		baselineMedian := medianDuration(baselineDurations)
 		t.Logf("upgrade-completed WAL (%d bytes): fast_median=%v (full_inspect=%d, fast_hits=%d) vs baseline_median=%v (full_inspect=%d)",
 			walInfo.Size(), fastMedian, fastFullCalls, fastHitCalls, baselineMedian, baselineFullCalls)
 
-		if fastFullCalls != 0 || fastHitCalls != iterations || baselineFullCalls != iterations {
-			t.Fatalf("unexpected call counts: fast_full=%d fast_hits=%d baseline_full=%d", fastFullCalls, fastHitCalls, baselineFullCalls)
+		if fastFullCalls != 0 || fastHitCalls != iterations || baselineFullCalls != iterations || baselineFastHits != 0 {
+			t.Fatalf("unexpected call counts: fast_full=%d fast_hits=%d baseline_full=%d baseline_fast=%d", fastFullCalls, fastHitCalls, baselineFullCalls, baselineFastHits)
 		}
 	})
 
@@ -1435,7 +1882,8 @@ func TestAdmitStartupInitializedV2PerformanceComparison(t *testing.T) {
 
 		// Apples-to-apples baseline: lock + full InspectLegacySource + Fresh record
 		// load + sealed connection check.
-		baselineFullCalls := 0
+		counters.fullInspect = 0
+		counters.fastPath = 0
 		for i := range iterations {
 			start := time.Now()
 			lock, err := processlock.AcquireExisting(paths.Database)
@@ -1474,17 +1922,18 @@ func TestAdmitStartupInitializedV2PerformanceComparison(t *testing.T) {
 			}
 			elapsed := time.Since(start)
 			_ = lock.Close()
-			baselineFullCalls++
 			baselineDurations = append(baselineDurations, elapsed)
 		}
+		baselineFullCalls := counters.fullInspect
+		baselineFastHits := counters.fastPath
 
 		fastMedian := medianDuration(fastDurations)
 		baselineMedian := medianDuration(baselineDurations)
 		t.Logf("fresh-completed WAL: fast_median=%v (full_inspect=%d, fast_hits=%d) vs baseline_median=%v (full_inspect=%d)",
 			fastMedian, fastFullCalls, fastHitCalls, baselineMedian, baselineFullCalls)
 
-		if fastFullCalls != 0 || fastHitCalls != iterations || baselineFullCalls != iterations {
-			t.Fatalf("unexpected Fresh call counts: fast_full=%d fast_hits=%d baseline_full=%d", fastFullCalls, fastHitCalls, baselineFullCalls)
+		if fastFullCalls != 0 || fastHitCalls != iterations || baselineFullCalls != iterations || baselineFastHits != 0 {
+			t.Fatalf("unexpected Fresh call counts: fast_full=%d fast_hits=%d baseline_full=%d baseline_fast=%d", fastFullCalls, fastHitCalls, baselineFullCalls, baselineFastHits)
 		}
 	})
 
@@ -1519,7 +1968,8 @@ func TestAdmitStartupInitializedV2PerformanceComparison(t *testing.T) {
 		singleFullCalls := counters.fullInspect
 		singleVerifyCalls := counters.unlockedVerify
 
-		twoPassFullCalls := 0
+		counters.fullInspect = 0
+		counters.fastPath = 0
 		for i := range iterations {
 			_ = os.Remove(paths.Database + ".manager.lock")
 			start := time.Now()
@@ -1537,17 +1987,18 @@ func TestAdmitStartupInitializedV2PerformanceComparison(t *testing.T) {
 			if err != nil || !sqlite.SameInspectionSource(before.Observed, after.Observed) {
 				t.Fatalf("two-pass after iter %d: err=%v", i, err)
 			}
-			twoPassFullCalls += 2
 			twoPassDurations = append(twoPassDurations, elapsed)
 		}
+		twoPassFullCalls := counters.fullInspect
+		twoPassFastHits := counters.fastPath
 
 		singleMedian := medianDuration(singleDurations)
 		twoPassMedian := medianDuration(twoPassDurations)
 		t.Logf("unlocked cold native-v2: single_pass_median=%v (full_inspect=%d, verify=%d) vs two_pass_median=%v (full_inspect=%d)",
 			singleMedian, singleFullCalls, singleVerifyCalls, twoPassMedian, twoPassFullCalls)
 
-		if singleFullCalls != iterations || singleVerifyCalls != iterations || twoPassFullCalls != iterations*2 {
-			t.Fatalf("unexpected call counts: single_full=%d single_verify=%d two_pass_full=%d", singleFullCalls, singleVerifyCalls, twoPassFullCalls)
+		if singleFullCalls != iterations || singleVerifyCalls != iterations || twoPassFullCalls != iterations*2 || twoPassFastHits != 0 {
+			t.Fatalf("unexpected call counts: single_full=%d single_verify=%d two_pass_full=%d two_pass_fast=%d", singleFullCalls, singleVerifyCalls, twoPassFullCalls, twoPassFastHits)
 		}
 	})
 }

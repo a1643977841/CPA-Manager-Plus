@@ -346,3 +346,341 @@ func TestVerifyInspectionSourceUnchanged(t *testing.T) {
 		t.Fatalf("expected data.key creation to mark source changed: unchanged=%v err=%v", unchanged, err)
 	}
 }
+
+func rewriteFileInPlaceKeepingSizeAndMTime(t *testing.T, path string, mutate func([]byte)) {
+	t.Helper()
+	origInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", path, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	origLen := len(data)
+	mutate(data)
+	if len(data) != origLen {
+		t.Fatalf("in-place mutation changed length %d -> %d", origLen, len(data))
+	}
+	fd, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open %s for in-place write: %v", path, err)
+	}
+	if _, err := fd.WriteAt(data, 0); err != nil {
+		_ = fd.Close()
+		t.Fatalf("write %s in place: %v", path, err)
+	}
+	if err := fd.Close(); err != nil {
+		t.Fatalf("close %s: %v", path, err)
+	}
+	if err := os.Chtimes(path, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatalf("restore mtime on %s: %v", path, err)
+	}
+}
+
+func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
+	ctx := context.Background()
+	requiredTables := []string{"settings", "usage_events"}
+
+	t.Run("platform-change-stamp-detects-same-size-restored-mtime-rewrite", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "sample.bin")
+		if err := os.WriteFile(path, []byte("0123456789abcdef"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		beforeInfo, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforePathStamp, ok := fileChangeStampForPath(path, beforeInfo)
+		if !ok || beforePathStamp == "" {
+			t.Fatalf("fileChangeStampForPath = (%q, %v), want non-empty true", beforePathStamp, ok)
+		}
+		fd, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fdInfo, err := fd.Stat()
+		if err != nil {
+			_ = fd.Close()
+			t.Fatal(err)
+		}
+		beforeFileStamp, ok := fileChangeStampForFile(fd, fdInfo)
+		_ = fd.Close()
+		if !ok || beforeFileStamp != beforePathStamp {
+			t.Fatalf("fileChangeStampForFile = (%q, %v), want (%q, true)", beforeFileStamp, ok, beforePathStamp)
+		}
+
+		rewriteFileInPlaceKeepingSizeAndMTime(t, path, func(b []byte) { b[0] ^= 0xff })
+
+		afterInfo, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterInfo.Size() != beforeInfo.Size() || !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+			t.Fatalf("expected identical size/mtime after in-place rewrite")
+		}
+		afterStamp, ok := fileChangeStampForPath(path, afterInfo)
+		if !ok || afterStamp == "" {
+			t.Fatalf("after fileChangeStampForPath = (%q, %v), want non-empty true", afterStamp, ok)
+		}
+		if sameRequiredChangeStamp(beforePathStamp, true, afterStamp, ok) {
+			t.Fatalf("expected change stamp to advance after in-place rewrite with restored mtime: before=%q after=%q", beforePathStamp, afterStamp)
+		}
+	})
+
+	t.Run("same-required-change-stamp-fails-closed-when-unavailable", func(t *testing.T) {
+		if sameRequiredChangeStamp("", false, "", false) {
+			t.Fatal("two unavailable change stamps must never compare equal")
+		}
+		if sameRequiredChangeStamp("1", true, "", false) || sameRequiredChangeStamp("", false, "1", true) {
+			t.Fatal("one unavailable change stamp must never compare equal")
+		}
+		if sameRequiredChangeStamp("", true, "", true) {
+			t.Fatal("empty change stamps must never compare equal")
+		}
+		if sameRequiredChangeStamp("1", true, "2", true) {
+			t.Fatal("distinct change stamps must not compare equal")
+		}
+		if !sameRequiredChangeStamp("1", true, "1", true) {
+			t.Fatal("identical non-empty available change stamps should compare equal")
+		}
+	})
+
+	t.Run("unavailable-change-stamp-fails-closed-across-witness-stability-and-version", func(t *testing.T) {
+		_, database, paths := walInPlaceTestCrashFixture(t)
+		lock, err := processlock.AcquireExisting(database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+
+		// First mint a valid witness and provisional inspection while change stamps work.
+		validWitness, err := ValidateWALHeaderWithWitness(database)
+		if err != nil || validWitness == nil {
+			t.Fatalf("ValidateWALHeaderWithWitness valid: witness=%v err=%v", validWitness, err)
+		}
+		coldDir := t.TempDir()
+		coldDB := filepath.Join(coldDir, "cold.sqlite")
+		db, err := Open(coldDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		coldPaths := InspectionPaths{Database: coldDB, DataKey: filepath.Join(coldDir, "data.key"), Archives: filepath.Join(coldDir, "usage-archives")}
+		beforeCold, err := InspectLegacySource(ctx, coldPaths, InspectionOptions{SourceStopped: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		coldLock, err := processlock.Acquire(coldDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer coldLock.Close()
+
+		prevPathFn := resolveFileChangeStampForPath
+		prevFileFn := resolveFileChangeStampForFile
+		resolveFileChangeStampForPath = func(string, os.FileInfo) (string, bool) { return "", false }
+		resolveFileChangeStampForFile = func(*os.File, os.FileInfo) (string, bool) { return "", false }
+		t.Cleanup(func() {
+			resolveFileChangeStampForPath = prevPathFn
+			resolveFileChangeStampForFile = prevFileFn
+		})
+
+		// ValidateWALHeaderWithWitness must still validate bytes (err == nil)
+		// while refusing to mint a reusable witness (witness == nil).
+		nilWitness, err := ValidateWALHeaderWithWitness(database)
+		if err != nil {
+			t.Fatalf("ValidateWALHeaderWithWitness without change stamp unexpected err: %v", err)
+		}
+		if nilWitness != nil {
+			t.Fatal("ValidateWALHeaderWithWitness minted reusable witness without reliable change stamp")
+		}
+
+		// CaptureObservedSourceVersion must fail closed.
+		if _, err := CaptureObservedSourceVersion(database, paths.DataKey); err == nil {
+			t.Fatal("CaptureObservedSourceVersion succeeded without change stamp")
+		}
+
+		// VerifyInspectionSourceUnchanged must fail closed (unchanged == false).
+		if _, unchanged, err := VerifyInspectionSourceUnchanged(ctx, coldPaths, beforeCold, coldLock); err != nil || unchanged {
+			t.Fatalf("VerifyInspectionSourceUnchanged without change stamp: unchanged=%v err=%v, want false/nil", unchanged, err)
+		}
+
+		// InspectInitializedSource must decline fast path when change stamps are unavailable.
+		if _, err := InspectInitializedSource(ctx, paths, InitializedInspectionOptions{
+			ManagerLock:         lock,
+			AllowInPlaceWALRead: true,
+			RequiredTables:      requiredTables,
+			ValidatedWALWitness: validWitness,
+		}, nil); !errors.Is(err, ErrInitializedInspectionFallback) {
+			t.Fatalf("InspectInitializedSource without change stamp err = %v, want %v", err, ErrInitializedInspectionFallback)
+		}
+		walInPlaceTestAssertNoSHM(t, database)
+	})
+
+	t.Run("validate-wal-header-with-witness-rejects-mid-validation-db-and-wal-drift", func(t *testing.T) {
+		t.Run("wal-mutated-before-post-stat", func(t *testing.T) {
+			_, database, _ := walInPlaceTestCrashFixture(t)
+			prevHook := beforeWALValidationPostStat
+			beforeWALValidationPostStat = func(dbPath string) {
+				rewriteFileInPlaceKeepingSizeAndMTime(t, dbPath+"-wal", func(b []byte) { b[len(b)-1] ^= 0xff })
+			}
+			t.Cleanup(func() { beforeWALValidationPostStat = prevHook })
+
+			witness, err := ValidateWALHeaderWithWitness(database)
+			if err == nil || !strings.Contains(err.Error(), "WAL changed during validation") {
+				t.Fatalf("expected WAL drift error, got witness=%v err=%v", witness, err)
+			}
+			if witness != nil {
+				t.Fatal("mid-validation WAL drift returned non-nil witness")
+			}
+		})
+
+		t.Run("database-mutated-before-post-stat", func(t *testing.T) {
+			_, database, _ := walInPlaceTestCrashFixture(t)
+			prevHook := beforeWALValidationPostStat
+			beforeWALValidationPostStat = func(dbPath string) {
+				rewriteFileInPlaceKeepingSizeAndMTime(t, dbPath, func(b []byte) { b[len(b)-1] ^= 0x01 })
+			}
+			t.Cleanup(func() { beforeWALValidationPostStat = prevHook })
+
+			witness, err := ValidateWALHeaderWithWitness(database)
+			if err == nil || !strings.Contains(err.Error(), "database changed during WAL validation") {
+				t.Fatalf("expected database drift error, got witness=%v err=%v", witness, err)
+			}
+			if witness != nil {
+				t.Fatal("mid-validation database drift returned non-nil witness")
+			}
+		})
+	})
+
+	t.Run("inspect-initialized-source-detects-mid-read-same-size-restored-mtime-change", func(t *testing.T) {
+		for _, withWAL := range []bool{false, true} {
+			name := "cold"
+			if withWAL {
+				name = "inplace-wal"
+			}
+			t.Run(name, func(t *testing.T) {
+				var (
+					database string
+					paths    InspectionPaths
+					lock     *processlock.Lock
+					err      error
+				)
+				if withWAL {
+					_, database, paths = walInPlaceTestCrashFixture(t)
+					lock, err = processlock.AcquireExisting(database)
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					dir := t.TempDir()
+					database = filepath.Join(dir, "usage.sqlite")
+					db, openErr := Open(database)
+					if openErr != nil {
+						t.Fatal(openErr)
+					}
+					if err := db.Close(); err != nil {
+						t.Fatal(err)
+					}
+					paths = InspectionPaths{
+						Database: database,
+						DataKey:  filepath.Join(dir, "data.key"),
+						Archives: filepath.Join(dir, "usage-archives"),
+					}
+					lock, err = processlock.Acquire(database)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				defer lock.Close()
+				if err := os.WriteFile(paths.DataKey, []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				result, err := InspectInitializedSource(ctx, paths, InitializedInspectionOptions{
+					ManagerLock:         lock,
+					AllowInPlaceWALRead: withWAL,
+					RequiredTables:      requiredTables,
+				}, func(ctx context.Context, conn *sql.DB, inspected *LegacyInspection) error {
+					rewriteFileInPlaceKeepingSizeAndMTime(t, paths.DataKey, func(b []byte) { b[0] ^= 0x0f })
+					return nil
+				})
+				if err == nil || !strings.Contains(err.Error(), "source changed") {
+					t.Fatalf("same-size restored-mtime mid-read mutation was not rejected: err=%v consistency=%q", err, result.Consistency)
+				}
+				if result.Consistency != "changed" {
+					t.Fatalf("consistency = %q, want changed", result.Consistency)
+				}
+			})
+		}
+	})
+
+	t.Run("inspect-initialized-source-expected-version-rejects-db-wal-journal-or-datakey-drift", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "usage.sqlite")
+		db, err := Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		paths := InspectionPaths{
+			Database: dbPath,
+			DataKey:  filepath.Join(dir, "data.key"),
+			Archives: filepath.Join(dir, "usage-archives"),
+		}
+		if err := os.WriteFile(paths.DataKey, []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lock, err := processlock.Acquire(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+
+		expectedVersion, err := CaptureObservedSourceVersion(dbPath, paths.DataKey)
+		if err != nil {
+			t.Fatalf("CaptureObservedSourceVersion: %v", err)
+		}
+		// Unchanged source succeeds.
+		if _, err := InspectInitializedSource(ctx, paths, InitializedInspectionOptions{
+			ManagerLock:     lock,
+			RequiredTables:  requiredTables,
+			ExpectedVersion: expectedVersion,
+		}, nil); err != nil {
+			t.Fatalf("InspectInitializedSource matching version: %v", err)
+		}
+
+		// Same-size restored-mtime data.key mutation is rejected with ErrSourceVersionChanged.
+		rewriteFileInPlaceKeepingSizeAndMTime(t, paths.DataKey, func(b []byte) { b[0] = 'b' })
+		if _, err := InspectInitializedSource(ctx, paths, InitializedInspectionOptions{
+			ManagerLock:     lock,
+			RequiredTables:  requiredTables,
+			ExpectedVersion: expectedVersion,
+		}, nil); !errors.Is(err, ErrSourceVersionChanged) {
+			t.Fatalf("data.key drift err = %v, want %v", err, ErrSourceVersionChanged)
+		}
+
+		// Re-capture and test WAL appearance.
+		expectedVersion, err = CaptureObservedSourceVersion(dbPath, paths.DataKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dbPath+"-wal", []byte("new-wal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := InspectInitializedSource(ctx, paths, InitializedInspectionOptions{
+			ManagerLock:         lock,
+			AllowInPlaceWALRead: true,
+			RequiredTables:      requiredTables,
+			ExpectedVersion:     expectedVersion,
+		}, nil); !errors.Is(err, ErrSourceVersionChanged) {
+			t.Fatalf("WAL creation drift err = %v, want %v", err, ErrSourceVersionChanged)
+		}
+		walInPlaceTestAssertNoSHM(t, dbPath)
+	})
+}

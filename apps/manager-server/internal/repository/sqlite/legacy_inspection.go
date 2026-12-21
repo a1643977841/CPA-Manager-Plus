@@ -43,11 +43,13 @@ type InspectionOptions struct {
 	AllowInPlaceWALRead bool
 }
 type InspectionFile struct {
-	Role  string `json:"role"`
-	State string `json:"state"`
-	Size  int64  `json:"size,omitempty"`
-	Mode  string `json:"mode,omitempty"`
-	info  os.FileInfo
+	Role           string `json:"role"`
+	State          string `json:"state"`
+	Size           int64  `json:"size,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	info           os.FileInfo
+	changeStamp    string
+	hasChangeStamp bool
 }
 type InspectionColumn struct {
 	Name       string `json:"name"`
@@ -658,6 +660,9 @@ func inspectFiles(paths InspectionPaths) ([]InspectionFile, error) {
 				}
 			}
 		}
+		if file.State == "present" {
+			file.changeStamp, file.hasChangeStamp = resolveFileChangeStampForPath(entry.path, info)
+		}
 		files = append(files, file)
 	}
 	return files, nil
@@ -927,15 +932,26 @@ func ValidateWALHeader(databasePath string) error {
 	return err
 }
 
+// Unexported test seam invoked inside ValidateWALHeaderWithWitness after
+// reading the database header and WAL frames and before post-read Stat and
+// change-stamp verification. Production leaves it nil.
+var beforeWALValidationPostStat func(databasePath string)
+
 // ValidateWALHeaderWithWitness performs the same active WAL header and frame
 // verification as ValidateWALHeader and returns an opaque witness captured
-// directly from the validated database and WAL file descriptors.
+// directly from the validated database and WAL file descriptors when both
+// descriptors stay stable across the read with reliable change stamps.
 func ValidateWALHeaderWithWitness(databasePath string) (*ValidatedWALWitness, error) {
 	wal, err := openRegularSingleLinkReadOnly(databasePath + "-wal")
 	if err != nil {
 		return nil, err
 	}
 	defer wal.Close()
+	walBeforeInfo, err := wal.Stat()
+	if err != nil {
+		return nil, err
+	}
+	walBeforeStamp, walBeforeOK := resolveFileChangeStampForFile(wal, walBeforeInfo)
 	var header [32]byte
 	if _, err := io.ReadFull(wal, header[:]); err != nil {
 		return nil, err
@@ -961,15 +977,15 @@ func ValidateWALHeaderWithWitness(databasePath string) (*ValidatedWALWitness, er
 	if err != nil {
 		return nil, err
 	}
-	var dbHeader [18]byte
-	_, dbReadErr := io.ReadFull(db, dbHeader[:])
-	dbInfo, dbStatErr := db.Stat()
-	_ = db.Close()
-	if dbReadErr != nil {
-		return nil, dbReadErr
+	defer db.Close()
+	dbBeforeInfo, err := db.Stat()
+	if err != nil {
+		return nil, err
 	}
-	if dbStatErr != nil {
-		return nil, dbStatErr
+	dbBeforeStamp, dbBeforeOK := resolveFileChangeStampForFile(db, dbBeforeInfo)
+	var dbHeader [18]byte
+	if _, err := io.ReadFull(db, dbHeader[:]); err != nil {
+		return nil, err
 	}
 	if string(dbHeader[:16]) != "SQLite format 3\x00" {
 		return nil, errors.New("SQLite header invalid")
@@ -1051,19 +1067,58 @@ func ValidateWALHeaderWithWitness(databasePath string) (*ValidatedWALWitness, er
 			return nil, errors.New("corrupt WAL frame")
 		}
 	}
-	walInfo, walStatErr := wal.Stat()
-	if walStatErr != nil {
-		return nil, walStatErr
+	if beforeWALValidationPostStat != nil {
+		beforeWALValidationPostStat(databasePath)
+	}
+	dbAfterInfo, err := db.Stat()
+	if err != nil {
+		return nil, err
+	}
+	dbAfterStamp, dbAfterOK := resolveFileChangeStampForFile(db, dbAfterInfo)
+	if !sameOpenFileSnapshot(dbBeforeInfo, dbBeforeStamp, dbBeforeOK, dbAfterInfo, dbAfterStamp, dbAfterOK) {
+		return nil, errors.New("database changed during WAL validation")
+	}
+	walAfterInfo, err := wal.Stat()
+	if err != nil {
+		return nil, err
+	}
+	walAfterStamp, walAfterOK := resolveFileChangeStampForFile(wal, walAfterInfo)
+	if !sameOpenFileSnapshot(walBeforeInfo, walBeforeStamp, walBeforeOK, walAfterInfo, walAfterStamp, walAfterOK) {
+		return nil, errors.New("WAL changed during validation")
+	}
+	if !dbBeforeOK || !dbAfterOK || dbAfterStamp == "" || !walBeforeOK || !walAfterOK || walAfterStamp == "" {
+		return nil, nil
 	}
 	canonicalDB, canonErr := canonicalInspectionDatabasePath(databasePath)
 	if canonErr != nil {
 		return nil, canonErr
 	}
 	return &ValidatedWALWitness{
-		databasePath: canonicalDB,
-		databaseInfo: dbInfo,
-		walInfo:      walInfo,
+		databasePath:  canonicalDB,
+		databaseInfo:  dbAfterInfo,
+		databaseStamp: dbAfterStamp,
+		walInfo:       walAfterInfo,
+		walStamp:      walAfterStamp,
 	}, nil
+}
+
+func sameOpenFileSnapshot(beforeInfo os.FileInfo, beforeStamp string, beforeOK bool, afterInfo os.FileInfo, afterStamp string, afterOK bool) bool {
+	if beforeInfo == nil || afterInfo == nil {
+		return false
+	}
+	if !os.SameFile(beforeInfo, afterInfo) ||
+		beforeInfo.Size() != afterInfo.Size() ||
+		beforeInfo.Mode() != afterInfo.Mode() ||
+		!beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		return false
+	}
+	if beforeOK != afterOK {
+		return false
+	}
+	if beforeOK && beforeStamp != afterStamp {
+		return false
+	}
+	return true
 }
 
 func validateInspectionWALHeader(databasePath string) error {

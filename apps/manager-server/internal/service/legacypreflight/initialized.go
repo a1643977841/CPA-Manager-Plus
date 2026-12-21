@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -66,7 +67,7 @@ type initializedV2Candidate struct {
 // ownership and persisted completion evidence (finalized Fresh receipt or
 // completed Upgrade record) from unfinished migrations and unknown/legacy
 // sources before any full legacy classification runs.
-func classifyInitializedV2Candidate(paths sqlite.InspectionPaths, options Options, lock *processlock.Lock, upgradeStage UpgradeStage) initializedV2Candidate {
+func classifyInitializedV2Candidate(paths sqlite.InspectionPaths, options Options, lock *processlock.Lock, upgradeStage UpgradeStage, upgradeVersion *sqlite.ObservedSourceVersion) initializedV2Candidate {
 	if upgradeStage.normalized() == UpgradeStageInProgress {
 		return initializedV2Candidate{state: startupLifecycleUnfinished}
 	}
@@ -92,6 +93,9 @@ func classifyInitializedV2Candidate(paths sqlite.InspectionPaths, options Option
 		return initializedV2Candidate{state: startupLifecycleUnknownOrLegacy}
 	}
 	if !options.FreshAdmission && upgradeStage.normalized() == UpgradeStageComplete {
+		if upgradeVersion == nil {
+			return initializedV2Candidate{state: startupLifecycleUnknownOrLegacy}
+		}
 		identity, err := lock.FreshIdentity()
 		if err != nil || identity != nil {
 			return initializedV2Candidate{state: startupLifecycleUnknownOrLegacy}
@@ -116,9 +120,9 @@ func admitInitializedV2(
 	lock *processlock.Lock,
 	upgradeStage UpgradeStage,
 	allowInPlaceWALRead bool,
-	walWitness *sqlite.ValidatedWALWitness,
+	upgradeEvidence upgradeReadEvidence,
 ) (Report, bool, error) {
-	candidate := classifyInitializedV2Candidate(paths, options, lock, upgradeStage)
+	candidate := classifyInitializedV2Candidate(paths, options, lock, upgradeStage, upgradeEvidence.sourceVersion)
 	if candidate.state != startupLifecycleInitializedV2 {
 		return Report{}, false, nil
 	}
@@ -134,11 +138,16 @@ func admitInitializedV2(
 		}
 		freshProtector = protector
 	}
+	var expectedVersion *sqlite.ObservedSourceVersion
+	if candidate.kind == "upgrade-completed" {
+		expectedVersion = upgradeEvidence.sourceVersion
+	}
 	observed, err := sqlite.InspectInitializedSource(ctx, paths, sqlite.InitializedInspectionOptions{
 		ManagerLock:         lock,
 		AllowInPlaceWALRead: allowInPlaceWALRead && !options.readOnlySnapshot && !options.ObserveOnly,
 		RequiredTables:      nativeV2RequiredTableNames,
-		ValidatedWALWitness: walWitness,
+		ValidatedWALWitness: upgradeEvidence.walWitness,
+		ExpectedVersion:     expectedVersion,
 	}, func(ctx context.Context, db *sql.DB, inspected *sqlite.LegacyInspection) error {
 		if !options.FreshAdmission && inspected.FreshOwnershipCheckpointPresent {
 			return errors.New("Fresh store requires its product-owned admission path")
@@ -152,6 +161,9 @@ func admitInitializedV2(
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, sqlite.ErrSourceVersionChanged) {
+			return Report{}, false, errors.New("Manager source changed after Upgrade operation verification")
+		}
 		if errors.Is(err, sqlite.ErrInitializedInspectionFallback) {
 			return Report{}, false, nil
 		}
@@ -180,6 +192,92 @@ func admitInitializedV2(
 		afterInitializedV2FastAdmission(candidate.kind)
 	}
 	return report, true, nil
+}
+
+// verifyUnlockedDatabaseContent performs a bounded post-lock SQLite read when
+// startup acquired a new exclusive lock over an already-existing database. It
+// re-verifies the required native v2 schema, persisted connection storage,
+// bootstrap/Fresh checkpoint state, and any DatabaseUpgradeAdmission stage
+// under the held lock so same-size, same-timestamp in-place page rewrites
+// between provisional inspection and lock acquisition cannot pass unnoticed.
+func verifyUnlockedDatabaseContent(
+	ctx context.Context,
+	paths sqlite.InspectionPaths,
+	options Options,
+	lock *processlock.Lock,
+	before *Report,
+	upgradeStage UpgradeStage,
+	upgradeReason UpgradeReason,
+	upgradeReader UpgradeAdmission,
+) error {
+	fencedObserved, err := sqlite.InspectInitializedSource(ctx, paths, sqlite.InitializedInspectionOptions{
+		ManagerLock:         lock,
+		AllowInPlaceWALRead: false,
+		RequiredTables:      nativeV2RequiredTableNames,
+	}, func(ctx context.Context, db *sql.DB, inspected *sqlite.LegacyInspection) error {
+		if !options.FreshAdmission && inspected.FreshOwnershipCheckpointPresent {
+			return errors.New("Fresh store requires its product-owned admission path")
+		}
+		if !nativeV2Schema(*inspected) {
+			return errors.New("Manager source changed before startup admission")
+		}
+		if !sameRequiredTables(before.Observed.Tables, inspected.Tables) {
+			return errors.New("Manager source changed before startup admission")
+		}
+		if inspected.ConnectionStorage != before.Observed.ConnectionStorage {
+			return errors.New("Manager source changed before startup admission")
+		}
+		if inspected.BootstrapState != before.Observed.BootstrapState ||
+			inspected.FreshOwnershipCheckpointPresent != before.Observed.FreshOwnershipCheckpointPresent {
+			return errors.New("Manager source changed before startup admission")
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, sqlite.ErrInitializedInspectionFallback) {
+			return errors.New("Manager source changed before startup admission")
+		}
+		return err
+	}
+	if dbAdmission, isDB, unwrapErr := unwrapDatabaseUpgradeAdmission(upgradeReader); unwrapErr != nil {
+		return fmt.Errorf("read the Upgrade operation: %w", unwrapErr)
+	} else if isDB {
+		afterStage, afterReason, _, afterErr := dbAdmission.admittedReasonWithLock(ctx, lock)
+		if afterErr != nil {
+			return fmt.Errorf("read the Upgrade operation: %w", afterErr)
+		}
+		if afterStage.normalized() != upgradeStage.normalized() || afterReason != upgradeReason {
+			return errors.New("Manager source changed before startup admission")
+		}
+	}
+	before.Observed.Files = fencedObserved.Files
+	before.Observed.Consistency = fencedObserved.Consistency
+	before.Observed.ConnectionStorage = fencedObserved.ConnectionStorage
+	before.Observed.BootstrapState = fencedObserved.BootstrapState
+	before.Observed.FreshOwnershipCheckpointPresent = fencedObserved.FreshOwnershipCheckpointPresent
+	return nil
+}
+
+func sameRequiredTables(beforeTables, fencedTables []sqlite.InspectionTable) bool {
+	if len(fencedTables) == 0 {
+		return false
+	}
+	byName := make(map[string]sqlite.InspectionTable, len(beforeTables))
+	for _, table := range beforeTables {
+		byName[table.Name] = table
+	}
+	for _, fenced := range fencedTables {
+		before, ok := byName[fenced.Name]
+		if !ok || len(before.Columns) != len(fenced.Columns) {
+			return false
+		}
+		for i, col := range fenced.Columns {
+			if before.Columns[i] != col {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func verifyCompletedFreshCheckpoint(

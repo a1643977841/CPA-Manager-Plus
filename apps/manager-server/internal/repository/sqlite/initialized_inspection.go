@@ -7,10 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strings"
 
@@ -22,68 +20,283 @@ import (
 // source classification path.
 var ErrInitializedInspectionFallback = errors.New("initialized v2 inspection fallback required")
 
-// Unexported test seam invoked only when InspectInitializedSource runs
-// validateInspectionWALHeader (i.e. when no matching ValidatedWALWitness is
-// supplied). Production leaves it nil.
-var beforeInitializedWALHeaderValidation func()
+// ErrSourceVersionChanged signals that the source files observed by an earlier
+// verified read (such as recorded Upgrade completion evidence) changed before
+// or during bounded initialized-v2 inspection.
+var ErrSourceVersionChanged = errors.New("source changed since prior verification")
 
-// ValidatedWALWitness records the database and WAL file identities observed
-// directly from the open descriptors validated by ValidateWALHeaderWithWitness.
-// Its fields are unexported so only ValidateWALHeaderWithWitness can mint one.
+// Unexported test seams. Production leaves them at their platform defaults or nil.
+var (
+	beforeInitializedWALHeaderValidation func()
+	resolveFileChangeStampForPath        = fileChangeStampForPath
+	resolveFileChangeStampForFile        = fileChangeStampForFile
+)
+
+// ValidatedWALWitness records the database and WAL file identities and change
+// stamps observed directly from the open descriptors validated by
+// ValidateWALHeaderWithWitness. Its fields are unexported so only
+// ValidateWALHeaderWithWitness can mint one.
 type ValidatedWALWitness struct {
-	databasePath string
-	databaseInfo os.FileInfo
-	walInfo      os.FileInfo
+	databasePath  string
+	databaseInfo  os.FileInfo
+	databaseStamp string
+	walInfo       os.FileInfo
+	walStamp      string
 }
 
-func (w *ValidatedWALWitness) matches(databasePath string, dbInfo, walInfo os.FileInfo) bool {
+func (w *ValidatedWALWitness) matches(databasePath string, dbFile, walFile InspectionFile) bool {
 	if w == nil || w.databasePath != databasePath {
 		return false
 	}
-	return sameWitnessFileInfo(w.databaseInfo, dbInfo) && sameWitnessFileInfo(w.walInfo, walInfo)
+	return sameWitnessMember(w.databaseInfo, w.databaseStamp, dbFile) &&
+		sameWitnessMember(w.walInfo, w.walStamp, walFile)
 }
 
-func sameWitnessFileInfo(a, b os.FileInfo) bool {
-	if a == nil || b == nil {
+func sameWitnessMember(expectedInfo os.FileInfo, expectedStamp string, actual InspectionFile) bool {
+	if expectedInfo == nil || actual.State != "present" || actual.info == nil {
 		return false
 	}
-	if !os.SameFile(a, b) || a.Size() != b.Size() || a.Mode() != b.Mode() || !a.ModTime().Equal(b.ModTime()) {
+	if !os.SameFile(expectedInfo, actual.info) ||
+		expectedInfo.Size() != actual.info.Size() ||
+		expectedInfo.Mode() != actual.info.Mode() ||
+		!expectedInfo.ModTime().Equal(actual.info.ModTime()) {
 		return false
 	}
-	return sameFileChangeStamp(a, b)
+	return sameRequiredChangeStamp(expectedStamp, expectedStamp != "", actual.changeStamp, actual.hasChangeStamp)
 }
 
-func fileChangeStamp(info os.FileInfo) (string, bool) {
-	if info == nil {
-		return "", false
+// sameRequiredChangeStamp enforces fail-closed change-stamp comparison: when
+// either side cannot provide a reliable non-empty metadata change stamp, the
+// files are never treated as unchanged.
+func sameRequiredChangeStamp(stampA string, okA bool, stampB string, okB bool) bool {
+	if !okA || !okB || stampA == "" || stampB == "" {
+		return false
 	}
-	stat := reflect.ValueOf(info.Sys())
-	if stat.Kind() == reflect.Pointer && !stat.IsNil() {
-		stat = stat.Elem()
+	return stampA == stampB
+}
+
+func sameInspectionFileStrict(a, b InspectionFile) bool {
+	if !sameInspectionFile(a, b) {
+		return false
 	}
-	if stat.Kind() == reflect.Struct {
-		for _, name := range []string{"Ctim", "Ctimespec"} {
-			if stamp := stat.FieldByName(name); stamp.IsValid() && stamp.CanInterface() {
-				return fmt.Sprint(stamp.Interface()), true
+	if a.State == "present" {
+		return sameRequiredChangeStamp(a.changeStamp, a.hasChangeStamp, b.changeStamp, b.hasChangeStamp)
+	}
+	return true
+}
+
+func sameInspectionFilesStrict(before, after []InspectionFile) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	for i, a := range before {
+		b := after[i]
+		if a.Role != b.Role || !sameInspectionFileStrict(a, b) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameInspectionFilesStrictAllowingSHM verifies that every source asset other
+// than SQLite's transient -shm WAL index (and the parent directory entry
+// timestamp updated when -shm is created) stayed unchanged in identity,
+// metadata, and change stamp across an authorized in-place read-only WAL open.
+func sameInspectionFilesStrictAllowingSHM(before, after []InspectionFile) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	for i, a := range before {
+		b := after[i]
+		if a.Role != b.Role {
+			return false
+		}
+		switch a.Role {
+		case "shm":
+			if b.State != "missing" && b.State != "present" {
+				return false
+			}
+			continue
+		case "source-directory":
+			if a.State != b.State || a.Mode != b.Mode {
+				return false
+			}
+			if a.info != nil && (b.info == nil || !os.SameFile(a.info, b.info)) {
+				return false
+			}
+			continue
+		default:
+			if !sameInspectionFileStrict(a, b) {
+				return false
 			}
 		}
-		if seconds, nanos := stat.FieldByName("Ctime"), stat.FieldByName("Ctimensec"); seconds.IsValid() && nanos.IsValid() && seconds.CanInterface() && nanos.CanInterface() {
-			return fmt.Sprint(seconds.Interface(), ":", nanos.Interface()), true
-		}
 	}
-	return "", false
+	return true
 }
 
-func sameFileChangeStamp(a, b os.FileInfo) bool {
-	stampA, okA := fileChangeStamp(a)
-	stampB, okB := fileChangeStamp(b)
-	if okA != okB {
+func hasRequiredChangeStamps(files []InspectionFile, allowSHM bool) bool {
+	for _, file := range files {
+		if file.State != "present" {
+			continue
+		}
+		if allowSHM && (file.Role == "shm" || file.Role == "source-directory") {
+			continue
+		}
+		if !file.hasChangeStamp || file.changeStamp == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// ObservedSourceVersion binds an earlier verified read (such as recorded
+// Upgrade completion evidence) to the exact database, WAL, rollback journal,
+// and optional data-key file identities and change stamps that produced it.
+// Its fields are unexported so only CaptureObservedSourceVersion can mint one.
+type ObservedSourceVersion struct {
+	databasePath string
+	dataKeyPath  string
+	database     InspectionFile
+	wal          InspectionFile
+	journal      InspectionFile
+	dataKey      InspectionFile
+}
+
+// CaptureObservedSourceVersion snapshots the file identity and metadata change
+// stamp of the database, WAL, rollback journal, and optional data key file. It
+// fails closed whenever any present asset cannot provide a reliable change
+// stamp or is an unsupported file kind.
+func CaptureObservedSourceVersion(databasePath, dataKeyPath string) (*ObservedSourceVersion, error) {
+	canonicalDB, err := canonicalInspectionDatabasePath(databasePath)
+	if err != nil {
+		return nil, err
+	}
+	cleanDataKey := strings.TrimSpace(dataKeyPath)
+	if cleanDataKey != "" {
+		if resolved, resolveErr := canonicalInspectionDatabasePath(cleanDataKey); resolveErr == nil {
+			cleanDataKey = resolved
+		} else {
+			cleanDataKey = filepath.Clean(cleanDataKey)
+		}
+	}
+	files, err := inspectFiles(InspectionPaths{
+		Database: canonicalDB,
+		DataKey:  cleanDataKey,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(files) < 6 {
+		return nil, errors.New("source inventory incomplete")
+	}
+	if files[0].State != "present" || !files[0].hasChangeStamp || files[0].changeStamp == "" {
+		return nil, errors.New("database version witness unavailable")
+	}
+	for _, idx := range []int{1, 3} {
+		if files[idx].State == "unsupported" {
+			return nil, errors.New("source sidecar unsupported")
+		}
+		if files[idx].State == "present" && (!files[idx].hasChangeStamp || files[idx].changeStamp == "") {
+			return nil, errors.New("source sidecar version witness unavailable")
+		}
+	}
+	if cleanDataKey != "" {
+		if files[5].State == "unsupported" {
+			return nil, errors.New("data key version witness unsupported")
+		}
+		if files[5].State == "present" && (!files[5].hasChangeStamp || files[5].changeStamp == "") {
+			return nil, errors.New("data key version witness unavailable")
+		}
+	}
+	return &ObservedSourceVersion{
+		databasePath: canonicalDB,
+		dataKeyPath:  cleanDataKey,
+		database:     files[0],
+		wal:          files[1],
+		journal:      files[3],
+		dataKey:      files[5],
+	}, nil
+}
+
+// Matches reports whether two captured versions describe the exact same
+// database, WAL, rollback journal, and optional data-key files.
+func (v *ObservedSourceVersion) Matches(other *ObservedSourceVersion) bool {
+	if v == nil || other == nil || v.databasePath != other.databasePath || v.dataKeyPath != other.dataKeyPath {
 		return false
 	}
-	if okA && stampA != stampB {
+	if !sameInspectionFileStrict(v.database, other.database) ||
+		!sameInspectionFileStrict(v.wal, other.wal) ||
+		!sameInspectionFileStrict(v.journal, other.journal) {
+		return false
+	}
+	if v.dataKeyPath != "" && !sameInspectionFileStrict(v.dataKey, other.dataKey) {
 		return false
 	}
 	return true
+}
+
+// MatchesInspection reports whether a completed LegacyInspection observed the
+// exact same database, WAL, rollback journal, and optional data-key files as
+// this captured version.
+func (v *ObservedSourceVersion) MatchesInspection(databasePath, dataKeyPath string, observed LegacyInspection) bool {
+	canonicalDB, err := canonicalInspectionDatabasePath(databasePath)
+	if err != nil {
+		return false
+	}
+	return v.matchesCurrent(canonicalDB, dataKeyPath, observed.Files)
+}
+
+func (v *ObservedSourceVersion) matchesCurrent(databasePath, dataKeyPath string, files []InspectionFile) bool {
+	if v == nil || v.databasePath != databasePath || len(files) < 6 {
+		return false
+	}
+	if !sameInspectionFileStrict(v.database, files[0]) ||
+		!sameInspectionFileStrict(v.wal, files[1]) ||
+		!sameInspectionFileStrict(v.journal, files[3]) {
+		return false
+	}
+	if v.dataKeyPath == "" {
+		return true
+	}
+	cleanDataKey := strings.TrimSpace(dataKeyPath)
+	if cleanDataKey != "" {
+		if resolved, err := canonicalInspectionDatabasePath(cleanDataKey); err == nil {
+			cleanDataKey = resolved
+		} else {
+			cleanDataKey = filepath.Clean(cleanDataKey)
+		}
+	}
+	if cleanDataKey == v.dataKeyPath && files[5].State != "not-inspected" {
+		return sameInspectionFileStrict(v.dataKey, files[5])
+	}
+	currentKey, err := inspectOptionalDataKeyFile(v.dataKeyPath)
+	if err != nil {
+		return false
+	}
+	return sameInspectionFileStrict(v.dataKey, currentKey)
+}
+
+func inspectOptionalDataKeyFile(path string) (InspectionFile, error) {
+	file := InspectionFile{Role: "data-key", State: "not-inspected"}
+	if strings.TrimSpace(path) == "" {
+		return file, nil
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		file.State = "missing"
+		return file, nil
+	}
+	if err != nil {
+		return file, err
+	}
+	file.info, file.Size, file.Mode = info, info.Size(), info.Mode().String()
+	file.State = "present"
+	if !info.Mode().IsRegular() {
+		file.State = "unsupported"
+		return file, nil
+	}
+	file.changeStamp, file.hasChangeStamp = resolveFileChangeStampForPath(path, info)
+	return file, nil
 }
 
 // InitializedInspectionOptions configures one bounded, WAL-consistent read of
@@ -93,6 +306,7 @@ type InitializedInspectionOptions struct {
 	AllowInPlaceWALRead bool
 	RequiredTables      []string
 	ValidatedWALWitness *ValidatedWALWitness
+	ExpectedVersion     *ObservedSourceVersion
 }
 
 func canonicalInspectionDatabasePath(databasePath string) (string, error) {
@@ -157,6 +371,11 @@ func InspectInitializedSource(
 		result.Issues = append(result.Issues, "inventory-failed")
 		return result, errors.New("source inventory failed")
 	}
+	if options.ExpectedVersion != nil && !options.ExpectedVersion.matchesCurrent(paths.Database, paths.DataKey, result.Files) {
+		result.Consistency = "changed"
+		result.Issues = append(result.Issues, "source-changed")
+		return result, ErrSourceVersionChanged
+	}
 	for _, file := range result.Files {
 		if file.State == "unsupported" {
 			return result, ErrInitializedInspectionFallback
@@ -176,13 +395,16 @@ func InspectInitializedSource(
 		if !options.AllowInPlaceWALRead {
 			return result, ErrInitializedInspectionFallback
 		}
+		if !hasRequiredChangeStamps(result.Files, true) {
+			return result, ErrInitializedInspectionFallback
+		}
 		if err := auditInspectionSidecars(paths.Database); err != nil {
 			return result, err
 		}
 		if _, err := processlock.InspectDatabaseFile(paths.Database); err != nil {
 			return result, errors.New("inspection source unavailable")
 		}
-		if !options.ValidatedWALWitness.matches(paths.Database, result.Files[0].info, result.Files[1].info) {
+		if !options.ValidatedWALWitness.matches(paths.Database, result.Files[0], result.Files[1]) {
 			if beforeInitializedWALHeaderValidation != nil {
 				beforeInitializedWALHeaderValidation()
 			}
@@ -197,6 +419,9 @@ func InspectInitializedSource(
 		inPlaceWAL = true
 		result.Consistency = "manager-fenced-wal-inplace"
 	} else {
+		if !hasRequiredChangeStamps(result.Files, false) {
+			return result, ErrInitializedInspectionFallback
+		}
 		result.Consistency = "manager-fenced-cold"
 	}
 
@@ -204,9 +429,12 @@ func InspectInitializedSource(
 		after, checkErr := inspectFiles(paths)
 		var stable bool
 		if inPlaceWAL {
-			stable = checkErr == nil && sameInspectionFilesAllowingSHM(result.Files, after)
+			stable = checkErr == nil && sameInspectionFilesStrictAllowingSHM(result.Files, after)
 		} else {
-			stable = checkErr == nil && sameInspectionFiles(result.Files, after)
+			stable = checkErr == nil && sameInspectionFilesStrict(result.Files, after)
+		}
+		if stable && options.ExpectedVersion != nil {
+			stable = options.ExpectedVersion.matchesCurrent(paths.Database, paths.DataKey, after)
 		}
 		if !stable {
 			result.Consistency = "changed"
@@ -271,21 +499,22 @@ func InspectInitializedSource(
 		}
 	}
 
-	// Close an in-place WAL SQLite handle before re-inspecting the source files
-	// or validating the process lock: inspectFiles and lock.Validate open and
+	// Close the SQLite handle before re-inspecting the source files or
+	// validating the process lock: inspectFiles and lock.Validate open and
 	// close descriptors to paths.Database and sidecars, which drops POSIX fcntl
 	// record locks held by any still-open SQLite connection on those inodes.
-	if inPlaceWAL {
-		if closeErr := closeDB(); closeErr != nil {
-			return result, errors.New("SQLite inspection close failed")
-		}
+	if closeErr := closeDB(); closeErr != nil {
+		return result, errors.New("SQLite inspection close failed")
 	}
 	during, checkErr := inspectFiles(paths)
 	var duringStable bool
 	if inPlaceWAL {
-		duringStable = checkErr == nil && sameInspectionFilesAllowingSHM(result.Files, during)
+		duringStable = checkErr == nil && sameInspectionFilesStrictAllowingSHM(result.Files, during)
 	} else {
-		duringStable = checkErr == nil && sameInspectionFiles(result.Files, during)
+		duringStable = checkErr == nil && sameInspectionFilesStrict(result.Files, during)
+	}
+	if duringStable && options.ExpectedVersion != nil {
+		duringStable = options.ExpectedVersion.matchesCurrent(paths.Database, paths.DataKey, during)
 	}
 	if !duringStable {
 		return result, errors.New("source changed while SQLite was open")
@@ -412,13 +641,11 @@ func VerifyInspectionSourceUnchanged(ctx context.Context, paths InspectionPaths,
 	if len(before.Files) != len(after) || len(after) < 8 {
 		return after, false, nil
 	}
-	if !sameInspectionFiles(before.Files[:7], after[:7]) {
+	if !sameInspectionFilesStrict(before.Files[:7], after[:7]) {
 		return after, false, nil
 	}
-	for i := range 7 {
-		if before.Files[i].info != nil && !sameFileChangeStamp(before.Files[i].info, after[i].info) {
-			return after, false, nil
-		}
+	if before.Files[7].State != after[7].State || before.Files[7].Mode != after[7].Mode {
+		return after, false, nil
 	}
 	if before.Files[7].info != nil && (after[7].info == nil || !os.SameFile(before.Files[7].info, after[7].info)) {
 		return after, false, nil

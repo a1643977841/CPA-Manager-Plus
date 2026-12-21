@@ -219,6 +219,7 @@ func inspect(ctx context.Context, paths sqlite.InspectionPaths, options Options,
 // single-pass behavior. Production leaves them nil.
 var (
 	beforeFullSourceInspection         func()
+	beforeInitializedV2Admission       func()
 	afterInitializedV2FastAdmission    func(kind string)
 	beforeUnlockedSourceVerify         func()
 	afterUnlockedInventoryVerification func()
@@ -376,7 +377,7 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 	if bindErr != nil {
 		return nil, bindErr
 	}
-	upgradeStage, upgradeReason, upgradeWALInPlaceOwned, walWitness, upgradeErr := upgradeAdmissionStageAndReasonWithLock(ctx, upgradeReader, lock)
+	upgradeStage, upgradeReason, upgradeEvidence, upgradeErr := upgradeAdmissionStageAndReasonWithLock(ctx, upgradeReader, lock)
 	if upgradeErr != nil {
 		return nil, upgradeErr
 	}
@@ -398,8 +399,11 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 	}
 	allowInPlaceWALRead := lock != nil &&
 		lockMatchesDatabasePath(lock, paths.Database) &&
-		(upgradeWALInPlaceOwned || hasValidFreshReceipt(lock))
-	if fastReport, fastAdmitted, fastErr := admitInitializedV2(ctx, paths, options, lock, upgradeStage, allowInPlaceWALRead, walWitness); fastErr != nil {
+		(upgradeEvidence.inPlaceOwned || hasValidFreshReceipt(lock))
+	if beforeInitializedV2Admission != nil {
+		beforeInitializedV2Admission()
+	}
+	if fastReport, fastAdmitted, fastErr := admitInitializedV2(ctx, paths, options, lock, upgradeStage, allowInPlaceWALRead, upgradeEvidence); fastErr != nil {
 		return nil, fastErr
 	} else if fastAdmitted {
 		if err := lock.Validate(); err != nil {
@@ -420,6 +424,9 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 	before, err := inspectWithInPlaceWAL(ctx, paths, options, lock, false, allowInPlaceWALRead)
 	if err != nil {
 		return nil, err
+	}
+	if upgradeEvidence.sourceVersion != nil && !upgradeEvidence.sourceVersion.MatchesInspection(paths.Database, paths.DataKey, before.Observed) {
+		return nil, errors.New("Manager source changed after Upgrade operation verification")
 	}
 	if !options.FreshAdmission && before.Observed.FreshOwnershipCheckpointPresent {
 		return nil, errors.New("Fresh store requires its product-owned admission path")
@@ -456,8 +463,10 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 			return nil, errors.New("Manager source changed before startup admission")
 		}
 		before.Observed.Files = afterFiles
-		if before.Observed.SQLite == "observed" {
-			before.Observed.Consistency = "manager-fenced-cold"
+		if !fresh {
+			if err := verifyUnlockedDatabaseContent(ctx, paths, options, lock, &before, upgradeStage, upgradeReason, upgradeReader); err != nil {
+				return nil, err
+			}
 		}
 		if afterUnlockedInventoryVerification != nil {
 			afterUnlockedInventoryVerification()
