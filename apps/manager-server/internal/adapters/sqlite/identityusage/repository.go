@@ -493,6 +493,7 @@ func (r *repository) populateWindowDetails(
 		                coalesce(nullif(trim(u.resolved_model), ''), %s) as billing_model_value,
 		                coalesce(u.normalized_total_input_tokens, u.input_tokens, 0) as normalized_input_tokens_value,
 		                coalesce(u.output_tokens, 0) as output_tokens_value,
+		                coalesce(u.reasoning_tokens, 0) as reasoning_tokens_value,
 		                max(
 		                    max(coalesce(u.cached_tokens, 0), coalesce(u.cache_tokens, 0)) -
 		                    max(coalesce(u.cache_read_tokens, 0), 0) -
@@ -542,6 +543,7 @@ func (r *repository) populateWindowDetails(
 		       coalesce(sum(case when e.failed = 0 then 1 else 0 end), 0),
 		       coalesce(sum(e.normalized_input_tokens_value), 0),
 		       coalesce(sum(e.output_tokens_value), 0),
+		       coalesce(sum(e.reasoning_tokens_value), 0),
 		       coalesce(sum(e.compat_cached_tokens_value), 0),
 		       coalesce(sum(e.cache_read_tokens_value), 0),
 		       coalesce(sum(e.cache_creation_tokens_value), 0),
@@ -592,11 +594,11 @@ func (r *repository) populateWindowDetails(
 
 	for modelRows.Next() {
 		var rawID, displayModel, billingModel, pricingModel, serviceTier string
-		var contextThresholdTok, calls, successCalls, inputTok, outputTok, cachedTok, cacheReadTok, cacheCreateTok int64
+		var contextThresholdTok, calls, successCalls, inputTok, outputTok, reasoningTok, cachedTok, cacheReadTok, cacheCreateTok int64
 		var longInputTok, longOutputTok, longCachedTok, longCacheReadTok, longCacheCreateTok, totalTok, lastMS int64
 		if err := modelRows.Scan(
 			&rawID, &displayModel, &billingModel, &pricingModel, &contextThresholdTok, &serviceTier,
-			&calls, &successCalls, &inputTok, &outputTok, &cachedTok, &cacheReadTok, &cacheCreateTok,
+			&calls, &successCalls, &inputTok, &outputTok, &reasoningTok, &cachedTok, &cacheReadTok, &cacheCreateTok,
 			&longInputTok, &longOutputTok, &longCachedTok, &longCacheReadTok, &longCacheCreateTok,
 			&totalTok, &lastMS,
 		); err != nil {
@@ -604,7 +606,7 @@ func (r *repository) populateWindowDetails(
 		}
 		id := identity.APIKeyID(rawID)
 		zeroTokenFailedOnly := successCalls == 0 &&
-			inputTok <= 0 && outputTok <= 0 &&
+			inputTok <= 0 && outputTok <= 0 && reasoningTok <= 0 &&
 			cachedTok <= 0 && cacheReadTok <= 0 && cacheCreateTok <= 0 &&
 			longInputTok <= 0 && longOutputTok <= 0 &&
 			longCachedTok <= 0 && longCacheReadTok <= 0 && longCacheCreateTok <= 0 &&
@@ -617,6 +619,7 @@ func (r *repository) populateWindowDetails(
 				ContextThresholdTokens:  contextThresholdTok,
 				InputTokens:             inputTok,
 				OutputTokens:            outputTok,
+				ReasoningTokens:         reasoningTok,
 				CachedTokens:            cachedTok,
 				CacheReadTokens:         cacheReadTok,
 				CacheCreationTokens:     cacheCreateTok,
