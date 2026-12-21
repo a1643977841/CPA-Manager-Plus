@@ -4,12 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 )
 
 func TestInspectInitializedSourceColdAndInPlaceWALWitness(t *testing.T) {
@@ -104,6 +104,10 @@ func TestInspectInitializedSourceColdAndInPlaceWALWitness(t *testing.T) {
 		if validations != 1 {
 			t.Fatalf("wal validations without witness = %d, want 1", validations)
 		}
+		// Prepare the WAL file before minting the witness so Windows pins
+		// ChangeTime into the past and Unix normalizes stored mtime precision
+		// before baseline metadata is captured.
+		walOrigInfo, walOrigStamp := prepareInPlaceRewrite(t, database+"-wal")
 		// With matching witness minted by ValidateWALHeaderWithWitness: skips
 		// redundant WAL header scan.
 		witness, err := ValidateWALHeaderWithWitness(database)
@@ -136,32 +140,14 @@ func TestInspectInitializedSourceColdAndInPlaceWALWitness(t *testing.T) {
 		}
 
 		// Rewrite the WAL in place with the exact same byte length and restored
-		// mtime, then remove -shm: ctime change must invalidate the witness and
-		// force re-validation before any SQLite open or -shm creation.
+		// mtime, then remove -shm: change-stamp movement must invalidate the
+		// witness and force re-validation before any SQLite open or -shm creation.
 		if err := os.Remove(database + "-shm"); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
-		walOrigInfo, err := os.Lstat(database + "-wal")
-		if err != nil {
-			t.Fatal(err)
-		}
-		walBytes, err := os.ReadFile(database + "-wal")
-		if err != nil {
-			t.Fatal(err)
-		}
-		walBytes[32+16] ^= 0xff
-		walFD, err := os.OpenFile(database+"-wal", os.O_WRONLY, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := walFD.WriteAt(walBytes, 0); err != nil {
-			_ = walFD.Close()
-			t.Fatal(err)
-		}
-		if err := walFD.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(database+"-wal", walOrigInfo.ModTime(), walOrigInfo.ModTime()); err != nil {
+		if err := applyInPlaceRewriteKeepingSizeAndMTime(t, database+"-wal", walOrigInfo, walOrigStamp, func(b []byte) {
+			b[32+16] ^= 0xff
+		}); err != nil {
 			t.Fatal(err)
 		}
 		validations = 0
@@ -347,35 +333,62 @@ func TestVerifyInspectionSourceUnchanged(t *testing.T) {
 	}
 }
 
-func rewriteFileInPlaceKeepingSizeAndMTime(t *testing.T, path string, mutate func([]byte)) {
+func sqlitePathChangeStamp(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	stamp, ok := fileChangeStampForPath(path, info)
+	if !ok || stamp == "" {
+		return "", errors.New("file change stamp unavailable")
+	}
+	return stamp, nil
+}
+
+func prepareInPlaceRewrite(t *testing.T, path string) (os.FileInfo, string) {
 	t.Helper()
+	if err := prepareDetectableRewrite(t, path, sqlitePathChangeStamp); err != nil {
+		t.Fatalf("prepare detectable rewrite for %s: %v", path, err)
+	}
 	origInfo, err := os.Lstat(path)
 	if err != nil {
 		t.Fatalf("lstat %s: %v", path, err)
 	}
+	origStamp, err := sqlitePathChangeStamp(path)
+	if err != nil {
+		t.Fatalf("baseline change stamp for %s: %v", path, err)
+	}
+	return origInfo, origStamp
+}
+
+func applyInPlaceRewriteKeepingSizeAndMTime(t *testing.T, path string, origInfo os.FileInfo, origStamp string, mutate func([]byte)) error {
+	t.Helper()
 	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
+		return fmt.Errorf("read %s: %w", path, err)
 	}
 	origLen := len(data)
 	mutate(data)
 	if len(data) != origLen {
-		t.Fatalf("in-place mutation changed length %d -> %d", origLen, len(data))
+		return fmt.Errorf("in-place mutation changed length %d -> %d", origLen, len(data))
 	}
-	fd, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatalf("open %s for in-place write: %v", path, err)
-	}
-	if _, err := fd.WriteAt(data, 0); err != nil {
-		_ = fd.Close()
-		t.Fatalf("write %s in place: %v", path, err)
-	}
-	if err := fd.Close(); err != nil {
-		t.Fatalf("close %s: %v", path, err)
-	}
-	if err := os.Chtimes(path, origInfo.ModTime(), origInfo.ModTime()); err != nil {
-		t.Fatalf("restore mtime on %s: %v", path, err)
-	}
+	return applyDetectableRewrite(t, path, origStamp, func() error {
+		fd, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			return fmt.Errorf("open %s for in-place write: %w", path, err)
+		}
+		if _, err := fd.WriteAt(data, 0); err != nil {
+			_ = fd.Close()
+			return fmt.Errorf("write %s in place: %w", path, err)
+		}
+		if err := fd.Close(); err != nil {
+			return fmt.Errorf("close %s: %w", path, err)
+		}
+		if err := os.Chtimes(path, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			return fmt.Errorf("restore mtime on %s: %w", path, err)
+		}
+		return nil
+	}, sqlitePathChangeStamp)
 }
 
 func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
@@ -387,14 +400,7 @@ func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
 		if err := os.WriteFile(path, []byte("0123456789abcdef"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		beforeInfo, err := os.Lstat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		beforePathStamp, ok := fileChangeStampForPath(path, beforeInfo)
-		if !ok || beforePathStamp == "" {
-			t.Fatalf("fileChangeStampForPath = (%q, %v), want non-empty true", beforePathStamp, ok)
-		}
+		beforeInfo, beforePathStamp := prepareInPlaceRewrite(t, path)
 		fd, err := os.Open(path)
 		if err != nil {
 			t.Fatal(err)
@@ -410,7 +416,11 @@ func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
 			t.Fatalf("fileChangeStampForFile = (%q, %v), want (%q, true)", beforeFileStamp, ok, beforePathStamp)
 		}
 
-		rewriteFileInPlaceKeepingSizeAndMTime(t, path, func(b []byte) { b[0] ^= 0xff })
+		if err := applyInPlaceRewriteKeepingSizeAndMTime(t, path, beforeInfo, beforePathStamp, func(b []byte) {
+			b[0] ^= 0xff
+		}); err != nil {
+			t.Fatal(err)
+		}
 
 		afterInfo, err := os.Lstat(path)
 		if err != nil {
@@ -427,7 +437,6 @@ func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
 			t.Fatalf("expected change stamp to advance after in-place rewrite with restored mtime: before=%q after=%q", beforePathStamp, afterStamp)
 		}
 	})
-
 	t.Run("same-required-change-stamp-fails-closed-when-unavailable", func(t *testing.T) {
 		if sameRequiredChangeStamp("", false, "", false) {
 			t.Fatal("two unavailable change stamps must never compare equal")
@@ -523,13 +532,20 @@ func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
 	t.Run("validate-wal-header-with-witness-rejects-mid-validation-db-and-wal-drift", func(t *testing.T) {
 		t.Run("wal-mutated-before-post-stat", func(t *testing.T) {
 			_, database, _ := walInPlaceTestCrashFixture(t)
+			origInfo, origStamp := prepareInPlaceRewrite(t, database+"-wal")
+			var hookErr error
 			prevHook := beforeWALValidationPostStat
 			beforeWALValidationPostStat = func(dbPath string) {
-				rewriteFileInPlaceKeepingSizeAndMTime(t, dbPath+"-wal", func(b []byte) { b[len(b)-1] ^= 0xff })
+				hookErr = applyInPlaceRewriteKeepingSizeAndMTime(t, dbPath+"-wal", origInfo, origStamp, func(b []byte) {
+					b[len(b)-1] ^= 0xff
+				})
 			}
 			t.Cleanup(func() { beforeWALValidationPostStat = prevHook })
 
 			witness, err := ValidateWALHeaderWithWitness(database)
+			if hookErr != nil {
+				t.Fatalf("WAL rewrite precondition failed: %v", hookErr)
+			}
 			if err == nil || !strings.Contains(err.Error(), "WAL changed during validation") {
 				t.Fatalf("expected WAL drift error, got witness=%v err=%v", witness, err)
 			}
@@ -540,13 +556,20 @@ func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
 
 		t.Run("database-mutated-before-post-stat", func(t *testing.T) {
 			_, database, _ := walInPlaceTestCrashFixture(t)
+			origInfo, origStamp := prepareInPlaceRewrite(t, database)
+			var hookErr error
 			prevHook := beforeWALValidationPostStat
 			beforeWALValidationPostStat = func(dbPath string) {
-				rewriteFileInPlaceKeepingSizeAndMTime(t, dbPath, func(b []byte) { b[len(b)-1] ^= 0x01 })
+				hookErr = applyInPlaceRewriteKeepingSizeAndMTime(t, dbPath, origInfo, origStamp, func(b []byte) {
+					b[len(b)-1] ^= 0x01
+				})
 			}
 			t.Cleanup(func() { beforeWALValidationPostStat = prevHook })
 
 			witness, err := ValidateWALHeaderWithWitness(database)
+			if hookErr != nil {
+				t.Fatalf("database rewrite precondition failed: %v", hookErr)
+			}
 			if err == nil || !strings.Contains(err.Error(), "database changed during WAL validation") {
 				t.Fatalf("expected database drift error, got witness=%v err=%v", witness, err)
 			}
@@ -555,7 +578,6 @@ func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
 			}
 		})
 	})
-
 	t.Run("inspect-initialized-source-detects-mid-read-same-size-restored-mtime-change", func(t *testing.T) {
 		for _, withWAL := range []bool{false, true} {
 			name := "cold"
@@ -599,15 +621,22 @@ func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
 				if err := os.WriteFile(paths.DataKey, []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
 					t.Fatal(err)
 				}
+				origInfo, origStamp := prepareInPlaceRewrite(t, paths.DataKey)
+				var hookErr error
 
 				result, err := InspectInitializedSource(ctx, paths, InitializedInspectionOptions{
 					ManagerLock:         lock,
 					AllowInPlaceWALRead: withWAL,
 					RequiredTables:      requiredTables,
 				}, func(ctx context.Context, conn *sql.DB, inspected *LegacyInspection) error {
-					rewriteFileInPlaceKeepingSizeAndMTime(t, paths.DataKey, func(b []byte) { b[0] ^= 0x0f })
+					hookErr = applyInPlaceRewriteKeepingSizeAndMTime(t, paths.DataKey, origInfo, origStamp, func(b []byte) {
+						b[0] ^= 0x0f
+					})
 					return nil
 				})
+				if hookErr != nil {
+					t.Fatalf("data.key rewrite precondition failed: %v", hookErr)
+				}
 				if err == nil || !strings.Contains(err.Error(), "source changed") {
 					t.Fatalf("same-size restored-mtime mid-read mutation was not rejected: err=%v consistency=%q", err, result.Consistency)
 				}
@@ -636,6 +665,7 @@ func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
 		if err := os.WriteFile(paths.DataKey, []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		origInfo, origStamp := prepareInPlaceRewrite(t, paths.DataKey)
 		lock, err := processlock.Acquire(dbPath)
 		if err != nil {
 			t.Fatal(err)
@@ -656,7 +686,11 @@ func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
 		}
 
 		// Same-size restored-mtime data.key mutation is rejected with ErrSourceVersionChanged.
-		rewriteFileInPlaceKeepingSizeAndMTime(t, paths.DataKey, func(b []byte) { b[0] = 'b' })
+		if err := applyInPlaceRewriteKeepingSizeAndMTime(t, paths.DataKey, origInfo, origStamp, func(b []byte) {
+			b[0] = 'b'
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := InspectInitializedSource(ctx, paths, InitializedInspectionOptions{
 			ManagerLock:     lock,
 			RequiredTables:  requiredTables,

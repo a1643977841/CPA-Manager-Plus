@@ -287,7 +287,7 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 		return upgradeRecord{}, false, upgradeReadEvidence{}, nil
 	}
 	dataKeyPath := admissionObservedDataKeyPath(a, path)
-	beforeVersion, _ := sqlite.CaptureObservedSourceVersion(path, dataKeyPath)
+	beforeVersion, beforeVersionErr := sqlite.CaptureObservedSourceVersion(path, dataKeyPath)
 	readPath := path
 	useInPlaceWAL := false
 	mainUpgradeProvenance := false
@@ -463,7 +463,13 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 		}
 	}
 	var sourceVersion *sqlite.ObservedSourceVersion
-	if record.Stage == model.UpgradeStageComplete && beforeVersion != nil {
+	if record.Stage == model.UpgradeStageComplete {
+		if beforeVersionErr != nil || beforeVersion == nil {
+			if beforeVersionErr != nil {
+				return upgradeRecord{}, false, upgradeReadEvidence{inPlaceOwned: useInPlaceWAL}, fmt.Errorf("source version witness unavailable: %w", beforeVersionErr)
+			}
+			return upgradeRecord{}, false, upgradeReadEvidence{inPlaceOwned: useInPlaceWAL}, errors.New("source version witness unavailable")
+		}
 		afterVersion, verErr := sqlite.CaptureObservedSourceVersion(path, dataKeyPath)
 		if verErr != nil || !beforeVersion.Matches(afterVersion) {
 			return upgradeRecord{}, false, upgradeReadEvidence{inPlaceOwned: useInPlaceWAL}, errors.New("database changed during recorded operation read")

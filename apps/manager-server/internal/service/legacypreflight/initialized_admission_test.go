@@ -22,6 +22,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade/copyinmarker"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
 
 type admissionPathCounters struct {
@@ -625,29 +626,74 @@ func TestAdmitStartupUnlockedSinglePassEliminatesDuplicateInspect(t *testing.T) 
 		}
 		legacyPreflightCheckpointToMain(t, paths.Database)
 
+		// Prepare an idempotent same-size mutated SQLite payload on a scratch
+		// copy so ApplyDetectableRewrite can write identical bytes across ticks
+		// without altering file size.
+		origBytes, err := os.ReadFile(paths.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scratchDB := filepath.Join(t.TempDir(), "mutated.sqlite")
+		if err := os.WriteFile(scratchDB, origBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		scratchConn, err := sql.Open("sqlite", scratchDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = scratchConn.Exec(`pragma journal_mode = delete`)
+		if _, err := scratchConn.Exec(`update settings set value = 'bbbb' where key = 'in_place_marker'`); err != nil {
+			_ = scratchConn.Close()
+			t.Fatal(err)
+		}
+		if err := scratchConn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		legacyPreflightCheckpointToMain(t, scratchDB)
+		mutatedBytes, err := os.ReadFile(scratchDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(mutatedBytes) != len(origBytes) {
+			t.Fatalf("mutated SQLite size = %d, want identical %d", len(mutatedBytes), len(origBytes))
+		}
+
+		testutil.PrepareDetectableRewrite(t, paths.Database, copyinmarker.ChangeStamp)
 		origInfo, err := os.Lstat(paths.Database)
 		if err != nil {
 			t.Fatal(err)
 		}
+		origStamp, err := copyinmarker.ChangeStamp(paths.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hookErr error
 		prevBeforeVerify := beforeUnlockedSourceVerify
 		beforeUnlockedSourceVerify = func() {
-			conn, openErr := sql.Open("sqlite", paths.Database)
-			if openErr != nil {
-				t.Fatalf("open db for in-place update: %v", openErr)
-			}
-			_, _ = conn.Exec(`pragma journal_mode = delete`)
-			if _, execErr := conn.Exec(`update settings set value = 'bbbb' where key = 'in_place_marker'`); execErr != nil {
-				_ = conn.Close()
-				t.Fatalf("update setting in place: %v", execErr)
-			}
-			if closeErr := conn.Close(); closeErr != nil {
-				t.Fatalf("close db after in-place update: %v", closeErr)
-			}
-			_ = os.Chtimes(paths.Database, origInfo.ModTime(), origInfo.ModTime())
+			hookErr = testutil.ApplyDetectableRewrite(t, paths.Database, origStamp, func() error {
+				fd, openErr := os.OpenFile(paths.Database, os.O_WRONLY, 0)
+				if openErr != nil {
+					return openErr
+				}
+				if _, writeErr := fd.WriteAt(mutatedBytes, 0); writeErr != nil {
+					_ = fd.Close()
+					return writeErr
+				}
+				if closeErr := fd.Close(); closeErr != nil {
+					return closeErr
+				}
+				return os.Chtimes(paths.Database, origInfo.ModTime(), origInfo.ModTime())
+			}, copyinmarker.ChangeStamp)
 		}
 		t.Cleanup(func() { beforeUnlockedSourceVerify = prevBeforeVerify })
 
 		admission, err := AdmitStartup(ctx, paths, Options{})
+		if hookErr != nil {
+			if admission != nil {
+				_ = admission.Close()
+			}
+			t.Fatalf("in-place DB rewrite precondition failed: %v", hookErr)
+		}
 		if err == nil {
 			if admission != nil {
 				_ = admission.Close()
@@ -1689,6 +1735,55 @@ func TestAdmitStartupUpgradeEvidenceVersionBinding(t *testing.T) {
 		}
 		if counters.fastPath != 0 || counters.fullInspect != 0 {
 			t.Fatalf("drifted data.key Upgrade source must fail closed: %+v", counters)
+		}
+	})
+
+	t.Run("upgrade-complete-unavailable-change-stamp-fails-closed-and-never-admits-surface-full", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			withWAL    bool
+			createLock bool
+		}{
+			{name: "locked-cold", withWAL: false, createLock: true},
+			{name: "locked-wal", withWAL: true, createLock: true},
+			{name: "unlocked-cold", withWAL: false, createLock: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				paths := legacyPreflightCompletedUpgradedStore(t, false)
+				if tc.withWAL {
+					legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
+						Query: `insert or replace into settings (key, value, updated_at_ms) values ('wal_stamp_test', 'ok', 2)`,
+					})
+				}
+				if tc.createLock {
+					legacyPreflightCreateLock(t, paths.Database)
+				}
+				restore := sqlite.SetFileChangeStampResolverForTest(
+					func(string, os.FileInfo) (string, bool) { return "", false },
+					func(*os.File, os.FileInfo) (string, bool) { return "", false },
+				)
+				t.Cleanup(restore)
+				counters := installAdmissionCounters(t)
+
+				admission, err := AdmitStartup(ctx, paths, Options{
+					UpgradeAdmission: DatabaseUpgradeAdmission{
+						DatabasePath: paths.Database,
+						DataKeyPath:  paths.DataKey,
+					},
+				})
+				if err == nil {
+					if admission != nil {
+						_ = admission.Close()
+					}
+					t.Fatalf("%s: UpgradeStageComplete with unavailable change stamp unexpectedly admitted", tc.name)
+				}
+				if !strings.Contains(err.Error(), "source version witness unavailable") {
+					t.Fatalf("%s: unexpected error = %v", tc.name, err)
+				}
+				if counters.fastPath != 0 || counters.fullInspect != 0 {
+					t.Fatalf("%s: unavailable change stamp must fail closed before fast/full admission: %+v", tc.name, counters)
+				}
+			})
 		}
 	})
 }

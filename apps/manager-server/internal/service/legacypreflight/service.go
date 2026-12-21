@@ -425,7 +425,14 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 	if err != nil {
 		return nil, err
 	}
-	if upgradeEvidence.sourceVersion != nil && !upgradeEvidence.sourceVersion.MatchesInspection(paths.Database, paths.DataKey, before.Observed) {
+	if _, isDBUpgrade, _ := unwrapDatabaseUpgradeAdmission(upgradeReader); isDBUpgrade && upgradeStage == UpgradeStageComplete {
+		if upgradeEvidence.sourceVersion == nil {
+			return nil, errors.New("Manager source version witness unavailable after Upgrade operation verification")
+		}
+		if !upgradeEvidence.sourceVersion.MatchesInspection(paths.Database, paths.DataKey, before.Observed) {
+			return nil, errors.New("Manager source changed after Upgrade operation verification")
+		}
+	} else if upgradeEvidence.sourceVersion != nil && !upgradeEvidence.sourceVersion.MatchesInspection(paths.Database, paths.DataKey, before.Observed) {
 		return nil, errors.New("Manager source changed after Upgrade operation verification")
 	}
 	if !options.FreshAdmission && before.Observed.FreshOwnershipCheckpointPresent {

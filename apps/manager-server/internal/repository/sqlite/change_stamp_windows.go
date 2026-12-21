@@ -4,8 +4,10 @@ package sqlite
 
 import (
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -29,8 +31,27 @@ func fileChangeStampFromHandle(handle windows.Handle) (string, bool) {
 	return strconv.FormatInt(basic.ChangeTime, 10), true
 }
 
+func normalizeWindowsAPIPath(path string) string {
+	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\??\`) || strings.HasPrefix(path, `\\.\`) {
+		return path
+	}
+	apiPath := filepath.Clean(path)
+	if !filepath.IsAbs(apiPath) {
+		if abs, err := filepath.Abs(apiPath); err == nil {
+			apiPath = abs
+		}
+	}
+	if len(apiPath) >= 248 {
+		if strings.HasPrefix(apiPath, `\\`) {
+			return `\\?\UNC\` + apiPath[2:]
+		}
+		return `\\?\` + apiPath
+	}
+	return apiPath
+}
+
 func fileChangeStampForPath(path string, _ os.FileInfo) (string, bool) {
-	pointer, err := windows.UTF16PtrFromString(path)
+	pointer, err := windows.UTF16PtrFromString(normalizeWindowsAPIPath(path))
 	if err != nil {
 		return "", false
 	}

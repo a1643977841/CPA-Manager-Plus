@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 )
@@ -31,6 +32,34 @@ var (
 	resolveFileChangeStampForPath        = fileChangeStampForPath
 	resolveFileChangeStampForFile        = fileChangeStampForFile
 )
+
+// SetFileChangeStampResolverForTest overrides the path and file change-stamp
+// resolvers during tests and returns a restore callback. It panics outside
+// go test.
+func SetFileChangeStampResolverForTest(
+	pathFn func(string, os.FileInfo) (string, bool),
+	fileFn func(*os.File, os.FileInfo) (string, bool),
+) func() {
+	if !testing.Testing() {
+		panic("sqlite: SetFileChangeStampResolverForTest called outside go test")
+	}
+	prevPath := resolveFileChangeStampForPath
+	prevFile := resolveFileChangeStampForFile
+	if pathFn != nil {
+		resolveFileChangeStampForPath = pathFn
+	} else {
+		resolveFileChangeStampForPath = fileChangeStampForPath
+	}
+	if fileFn != nil {
+		resolveFileChangeStampForFile = fileFn
+	} else {
+		resolveFileChangeStampForFile = fileChangeStampForFile
+	}
+	return func() {
+		resolveFileChangeStampForPath = prevPath
+		resolveFileChangeStampForFile = prevFile
+	}
+}
 
 // ValidatedWALWitness records the database and WAL file identities and change
 // stamps observed directly from the open descriptors validated by
