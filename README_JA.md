@@ -69,7 +69,7 @@
 - **SQLite 永続リクエスト監視とマスク済み診断** — アカウント・キー・トレース・レイテンシ・キャッシュ単位でリアルタイムおよび履歴リクエストを検索し、マスク済み障害診断と JSONL インポート/エクスポートに対応。
 - **トークン内訳とコスト分析** — 入力・出力・推論・キャッシュ・サービスティア・ロングコンテキスト別にコストを集計し、**`models.dev` 優先**で価格同期（LiteLLM・OpenRouter・ローカル上書きに対応）。
 - **クォータウィンドウ・アカウント健全性・自動化** — クォータウィンドウとリセット予測（Codex・Claude・Antigravity・Kimi・xAI）を追跡し、Codex / xAI の定期点検、制御付きクールダウン、異常対応キューを実行。
-- **サードパーティプラグイン生態系と統合ネイティブ OAuth** — 無改変 CPAMC 互換、任意の `schemaVersion: 1` 拡張マニフェスト、**Plugin Host Bridge v1** と `2 MiB` `/v8/management/plugin-routes/*` プロキシ、統合ネイティブ OAuth グリッドを提供。
+- **サードパーティプラグイン生態系と統合ネイティブ OAuth** — CPAMC プラグインの同一オリジンホストと Full Web での宣言済みルート自動転送、任意の `schemaVersion: 1` 拡張マニフェスト、**Plugin Host Bridge v1** と `2 MiB` `/v8/management/plugin-routes/*` プロキシ、統合ネイティブ OAuth グリッドを提供。
 - **テレメトリゼロのセルフホスト運用** — 単一 `/data` ボリューム、Ed25519 署名付き Slot 自己更新と 60 秒トライアル自動ロールバック（Docker / Linux ネイティブ）、上流 CPA の `2027-01-01` `/v0/management` 廃止に先駆けた `/v8/management/*` ネイティブ対応。
 
 <table>

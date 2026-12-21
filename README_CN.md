@@ -69,7 +69,7 @@
 - **SQLite 持久化请求追踪与脱敏排错** — 按账号、密钥、链路、延迟与缓存检索实时与历史请求，查看脱敏失败诊断并支持 JSONL 导入导出。
 - **Token 语义与成本分析** — 按输入、输出、推理、缓存、服务层级与长上下文精确归因费用，优先同步 **`models.dev`** 定价（兼容 LiteLLM、OpenRouter 与本地覆盖）。
 - **配额窗口、账号健康与自动化** — 实时追踪多渠道配额窗口与重置预测（Codex、Claude、Antigravity、Kimi、xAI），定时巡检 Codex & xAI 账号健康，支持受控冷却与异常处置队列。
-- **第三方插件生态与统一原生 OAuth** — 零改造兼容 CPAMC 插件，支持可选 `schemaVersion: 1` 扩展清单、**Plugin Host Bridge v1** 与 `2 MiB` `/v8/management/plugin-routes/*` 代理，以及统一原生 OAuth 登录网格。
+- **第三方插件生态与统一原生 OAuth** — 同源托管 CPAMC 插件并在 Full Web 模式下自动转发已声明插件路由，支持可选 `schemaVersion: 1` 扩展清单、**Plugin Host Bridge v1** 与 `2 MiB` `/v8/management/plugin-routes/*` 代理，以及统一原生 OAuth 登录网格。
 - **零遥测自托管运维** — 单一 `/data` 数据目录，支持 Ed25519 签名 Slot 自更新与 60 秒试用自动回滚（Docker 与 Linux 原生），并已全面迁移至 `/v8/management/*` 以平滑应对上游 `2027-01-01` `/v0/management` 移除。
 
 <table>
