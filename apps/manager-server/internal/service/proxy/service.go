@@ -29,6 +29,7 @@ import (
 	identitystoreports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identitystore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pluginstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
@@ -43,6 +44,8 @@ type Service struct {
 	callerAuthGuard                callerAuthGuard
 	pluginRoutes                   pluginRouteCache
 	pluginExtensionManifestTimeout time.Duration
+	adaptedCache                   atomic.Pointer[pluginstore.AdaptedCache]
+	beforePluginStoreRead          atomic.Pointer[func(context.Context)]
 }
 
 type authFileOwnershipMutation struct {
@@ -217,6 +220,7 @@ func NewWithMutationCoordinator(
 		managerConfigService: managerConfigService,
 		authFileMutations:    coordinator,
 	}
+	service.adaptedCache.Store(pluginstore.NewAdaptedCache())
 	if len(stores) > 0 {
 		service.store = stores[0]
 	}
@@ -279,6 +283,10 @@ func (s *Service) ProxyManagement(w http.ResponseWriter, r *http.Request, writeE
 	}
 	if IsCPAPluginManagementPath(r.URL.Path) {
 		s.ProxyPluginManagement(w, r, writeError)
+		return
+	}
+	if isPluginStoreListRequest(r) {
+		s.proxyPluginStoreList(w, r, writeError)
 		return
 	}
 	s.proxyWithSavedManagementKey(w, r, writeError)
@@ -789,6 +797,7 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		req.Header.Del(authFileWriteContentSHA256Header)
 		if (r.Method == http.MethodGet && IsCPAV8PluginExtensionManifestPath(originalRequestPath)) ||
 			(isPluginResource && shouldPreparePluginResourceShimRequest(r)) ||
+			isPluginStoreListPath(r.Method, originalRequestPath) ||
 			IsCPAV8APIKeysConfigPath(originalRequestPath) || isUncompressedV8ConfigReadPath(originalRequestPath) ||
 			ownershipMutation.clearAll || len(ownershipMutation.fileNames) > 0 || len(ownershipMutation.ownershipTargets) > 0 {
 			// Re-assert identity encoding after sanitizeUpstreamProxyHeaders so a

@@ -692,4 +692,77 @@ describe('native control scripts', () => {
     expect(staticUnit).not.toMatch(/^Environment="CPAMP_DATA_KEY_PATH=/m);
     expect(staticUnit).toMatch(/^EnvironmentFile=-\/opt\/cpamp\/cpamp\.env$/m);
   });
+
+  it('enforces complete Windows V2 shared-asset startup locking, finally release, and lock-checked failure cleanup in cpampctl.ps1', () => {
+    const psScript = readFileSync(windowsControlScript, 'utf8');
+
+    // 1. Authoritative shared-asset inventory covers every Go-locked V2 directory
+    const sharedHelperMatch = psScript.match(/function Get-V2SharedAssetDirectories \{[\s\S]*?\n\}/);
+    expect(sharedHelperMatch).not.toBeNull();
+    const sharedHelper = sharedHelperMatch[0];
+    expect(sharedHelper).toContain('$RunDir');
+    expect(sharedHelper).toContain('$DataDir');
+    expect(sharedHelper).toContain('$LogDir');
+    expect(sharedHelper).toContain('$PidFile');
+    expect(sharedHelper).toContain('$LogFile');
+    expect(sharedHelper).toContain('$ErrLogFile');
+    expect(sharedHelper).toContain('$env:CPAMP_RUNTIME_TOKEN_FILE');
+    expect(sharedHelper).toContain('$env:CPAMP_RUNTIME_JOURNAL_PATH');
+    expect(sharedHelper).toContain('$env:CPAMP_RUNTIME_DATA_DIR');
+    expect(sharedHelper).toContain("Join-Path $DataDir 'runtime'");
+    expect(sharedHelper).toContain("Join-Path $runtimeRoot 'supervisor'");
+    expect(sharedHelper).toContain("Join-Path $runtimeRoot 'gateway'");
+
+    // 2. Instance lock inventory checks launcher.lock, .cpamp-data.lock, and every dir/.cpamp-dir.lock without descendant skipping
+    const lockPathsMatch = psScript.match(/function Get-V2InstanceLockPaths \{[\s\S]*?\n\}/);
+    expect(lockPathsMatch).not.toBeNull();
+    const lockPathsFn = lockPathsMatch[0];
+    expect(lockPathsFn).toContain("Join-Path $RunDir 'launcher.lock'");
+    expect(lockPathsFn).toContain("Join-Path $DataDir '.cpamp-data.lock'");
+    expect(lockPathsFn).toContain("Join-Path $dir '.cpamp-dir.lock'");
+    expect(lockPathsFn).toContain('Get-V2SharedAssetDirectories');
+    expect(lockPathsFn).not.toContain('Test-PathSameOrDescendant');
+
+    // 3. Held .cpamp-ctl-start.lock acquisition checks Go locks before AND after acquiring,
+    //    sorts lock paths culture-invariantly, snapshots pre-existing dirs to harden newly
+    //    created dirs only after lock ownership, and releases in reverse order on error
+    const acquireMatch = psScript.match(/function Acquire-V2CtlStartLocks \{[\s\S]*?\n\}/);
+    expect(acquireMatch).not.toBeNull();
+    const acquireFn = acquireMatch[0];
+    expect(acquireFn).toContain('.cpamp-ctl-start.lock');
+    expect(acquireFn).toContain('[System.IO.FileShare]::None');
+    expect(acquireFn).toContain('[System.IO.FileMode]::OpenOrCreate');
+    expect(acquireFn).toContain('$sortedLockPaths.Sort([System.StringComparer]::OrdinalIgnoreCase)');
+    expect(acquireFn).not.toContain('Sort-Object');
+    expect(acquireFn).toContain('$preExistingDirs');
+    expect(acquireFn).toContain('Set-PrivateAcl -Path $newDir -Directory');
+    expect(acquireFn).toContain('Release-V2Locks -Locks $acquiredLocks.ToArray()');
+    const assertCalls = acquireFn.match(/Assert-NoActiveV2InstanceLocks/g) ?? [];
+    expect(assertCalls.length).toBeGreaterThanOrEqual(2);
+    expect(acquireFn.lastIndexOf('Assert-NoActiveV2InstanceLocks')).toBeLessThan(
+      acquireFn.indexOf('Set-PrivateAcl -Path $newDir -Directory')
+    );
+
+    // 3b. Test-AnyV2InstanceLockHeld treats UnauthorizedAccessException as held
+    const lockHeldMatch = psScript.match(/function Test-AnyV2InstanceLockHeld \{[\s\S]*?\n\}/);
+    expect(lockHeldMatch).not.toBeNull();
+    expect(lockHeldMatch[0]).toContain('[System.UnauthorizedAccessException]');
+
+    // 3c. Lexical relative journal parent helper matches Go filepath.Dir(filepath.Dir(Clean(p)))
+    expect(sharedHelper).toContain('Get-LexicalWindowsCleanPath');
+    expect(sharedHelper).toContain('Get-LexicalWindowsParentPath');
+
+    // 4. Start-V2App holds $ctlLocks across Prepare-RuntimePaths and startup, releases in finally,
+    //    exports resolved absolute CPAMP_NATIVE_* / CPAMP_ERR_LOG_FILE paths, and guards failure cleanup
+    const startV2Match = psScript.match(/function Start-V2App \{[\s\S]*?\n\}/);
+    expect(startV2Match).not.toBeNull();
+    const startV2Fn = startV2Match[0];
+    expect(startV2Fn).toContain('$ctlLocks = Acquire-V2CtlStartLocks');
+    expect(startV2Fn).toContain('Release-V2Locks -Locks $ctlLocks');
+    expect(startV2Fn).toContain('$env:CPAMP_NATIVE_DATA_DIR = Normalize-V2DirectoryPath -Path $DataDir');
+    expect(startV2Fn).toContain('$env:CPAMP_ERR_LOG_FILE = Resolve-NormalizedPath $ErrLogFile');
+    expect(startV2Fn).toContain('Prepare-RuntimePaths -DeferExistingAcl');
+    expect(startV2Fn).toMatch(/if \(-not \(Test-AnyV2InstanceLockHeld\)\) \{\s*Remove-Item -LiteralPath \$PidFile, \$readyFile, \$stopFile/);
+    expect(startV2Fn.indexOf('Acquire-V2CtlStartLocks')).toBeLessThan(startV2Fn.indexOf('Prepare-RuntimePaths -DeferExistingAcl'));
+  });
 });
