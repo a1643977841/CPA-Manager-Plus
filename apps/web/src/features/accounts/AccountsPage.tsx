@@ -2005,8 +2005,37 @@ export function AccountsPage() {
   const listWindowUsageReqIdRef = useRef(0);
   const listWindowUsageAbortRef = useRef<AbortController | null>(null);
   const listWindowUsageAutoLoadKeyRef = useRef<string | null>(null);
+  const quotaSnapshotConnectionGenRef = useRef(0);
   const quotaSnapshotSyncTokenRef = useRef(0);
-  const quotaSnapshotRowSyncSeqRef = useRef<Map<string, number>>(new Map());
+  const quotaSnapshotInFlightRef = useRef<
+    Map<
+      string,
+      {
+        connectionGen: number;
+        startToken: number;
+        signature: string;
+        batchAbortController: AbortController;
+        batchEntries: Array<{ waiters: Set<symbol> }>;
+        waiters: Set<symbol>;
+        promise: Promise<{
+          windows?: AccountQuotaSnapshotWindow[];
+          hasItem: boolean;
+          degraded: boolean;
+        } | null>;
+      }
+    >
+  >(new Map());
+  const lastCommittedQuotaSnapshotRef = useRef<
+    Map<
+      string,
+      {
+        token: number;
+        windows?: AccountQuotaSnapshotWindow[];
+        hasWindows: boolean;
+        degraded: boolean;
+      }
+    >
+  >(new Map());
   const quotaRefreshBatchRef = useRef<{
     connectionFingerprint: string;
     generation: number;
@@ -2709,7 +2738,12 @@ export function AccountsPage() {
     listWindowUsageReqIdRef.current += 1;
     listWindowUsageAbortRef.current?.abort();
     listWindowUsageAbortRef.current = null;
-    quotaSnapshotRowSyncSeqRef.current.clear();
+    quotaSnapshotConnectionGenRef.current += 1;
+    quotaSnapshotInFlightRef.current.forEach((entry) => {
+      entry.batchAbortController.abort();
+    });
+    quotaSnapshotInFlightRef.current.clear();
+    lastCommittedQuotaSnapshotRef.current.clear();
     accountActionCandidatesRef.current = [];
     accountWindowUsageAutoLoadKeyRef.current = null;
     listWindowUsageAutoLoadKeyRef.current = null;
@@ -2760,6 +2794,11 @@ export function AccountsPage() {
       accountHistoryTargetAbortRef.current?.abort();
       accountWindowUsageAbortRef.current?.abort();
       listWindowUsageAbortRef.current?.abort();
+      quotaSnapshotConnectionGenRef.current += 1;
+      quotaSnapshotInFlightRef.current.forEach((entry) => {
+        entry.batchAbortController.abort();
+      });
+      quotaSnapshotInFlightRef.current.clear();
     },
     []
   );
@@ -6791,9 +6830,10 @@ export function AccountsPage() {
 
   // Shared bounded quota-snapshot coordinator (write -> query -> state merge)
   // reused by the detail quota tab and Claude list rows. Respects the Manager
-  // Server batch caps (400 write entries/mutations, 200 queried accounts) and
-  // marks rows degraded when write/query fails so untrusted percentage
-  // extrapolation cannot reopen.
+  // Server batch caps (400 write entries/mutations, 200 queried accounts),
+  // coalesces concurrent same-signature requests per row with ref-counted
+  // cancellation so aborting one caller never cancels another, and commits only
+  // by completion token so a slower request cannot clobber a newer commit.
   const synchronizeAccountQuotaSnapshots = useCallback(
     async (
       rows: AccountRow[],
@@ -6809,24 +6849,29 @@ export function AccountsPage() {
       if (rows.length === 0) {
         return { windowsByRowKey: new Map(), degradedRowKeys: new Set() };
       }
-      const rowSyncTokens = new Map<string, number>();
+
+      const connectionGen = quotaSnapshotConnectionGenRef.current;
+      const waiterToken = Symbol('quota-snapshot-waiter');
+      const isBatchConnectionCurrent = () =>
+        quotaSnapshotConnectionGenRef.current === connectionGen;
+      const uniqueRowsByKey = new Map<string, AccountRow>();
       rows.forEach((row) => {
-        const token = quotaSnapshotSyncTokenRef.current + 1;
-        quotaSnapshotSyncTokenRef.current = token;
-        rowSyncTokens.set(row.selectionKey, token);
-        quotaSnapshotRowSyncSeqRef.current.set(row.selectionKey, token);
+        if (!uniqueRowsByKey.has(row.selectionKey)) {
+          uniqueRowsByKey.set(row.selectionKey, row);
+        }
       });
-      const isRowSyncCurrent = (rowKey: string): boolean =>
-        quotaSnapshotRowSyncSeqRef.current.get(rowKey) === rowSyncTokens.get(rowKey);
-      const writeEntries: AccountQuotaSnapshotWriteEntry[] = [];
-      for (const row of rows) {
+      const uniqueRows = Array.from(uniqueRowsByKey.values());
+
+      const rowWriteEntriesByKey = new Map<string, AccountQuotaSnapshotWriteEntry[]>();
+      for (const row of uniqueRows) {
         const localDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? [];
         if (row.provider === CODEX_CONFIG.type) {
+          const entries: AccountQuotaSnapshotWriteEntry[] = [];
           const activeQuota = getActiveCodexQuota(row.raw);
           const apiObservation = getQuotaSnapshotObservation(row);
           if (apiObservation) {
             const apiDefinitions = buildCodexSnapshotDefinitions(row, activeQuota);
-            writeEntries.push(
+            entries.push(
               ...buildAccountQuotaSnapshotWriteEntries(
                 [row],
                 new Map([[row.selectionKey, apiDefinitions]]),
@@ -6846,7 +6891,7 @@ export function AccountsPage() {
               headerSnapshotGeneratedAtMs
             );
             const headerDefinitions = buildCodexSnapshotDefinitions(row, headerQuota);
-            writeEntries.push(
+            entries.push(
               ...buildAccountQuotaSnapshotWriteEntries(
                 [row],
                 new Map([[row.selectionKey, headerDefinitions]]),
@@ -6857,9 +6902,11 @@ export function AccountsPage() {
               )
             );
           }
+          rowWriteEntriesByKey.set(row.selectionKey, entries);
         } else {
-          writeEntries.push(
-            ...buildAccountQuotaSnapshotWriteEntries(
+          rowWriteEntriesByKey.set(
+            row.selectionKey,
+            buildAccountQuotaSnapshotWriteEntries(
               [row],
               new Map([[row.selectionKey, localDefinitions]]),
               {
@@ -6872,126 +6919,320 @@ export function AccountsPage() {
         }
       }
 
-      const failedWriteRowKeys = new Set<string>();
-      if (writeEntries.length > 0) {
-        let batch: AccountQuotaSnapshotWriteEntry[] = [];
-        let batchMutations = 0;
-        const flushWriteBatch = async () => {
-          if (batch.length === 0) return;
-          const currentBatch = batch;
-          batch = [];
-          batchMutations = 0;
+      const queryAccounts = buildAccountQuotaSnapshotQueryAccounts(uniqueRows);
+      const queryAccountByRowKey = new Map(
+        queryAccounts.map((account) => [account.row_key, account] as const)
+      );
+      type RowOutcome = {
+        windows?: AccountQuotaSnapshotWindow[];
+        hasItem: boolean;
+        degraded: boolean;
+      } | null;
+      type InFlightEntry = {
+        connectionGen: number;
+        startToken: number;
+        signature: string;
+        batchAbortController: AbortController;
+        batchEntries: Array<{ waiters: Set<symbol> }>;
+        waiters: Set<symbol>;
+        promise: Promise<RowOutcome>;
+      };
+
+      const joinedEntries: Array<{ rowKey: string; entry: InFlightEntry }> = [];
+      const newRows: AccountRow[] = [];
+      const newRowEntries = new Map<
+        string,
+        { entry: InFlightEntry; resolve: (outcome: RowOutcome) => void }
+      >();
+      const batchAbortController = new AbortController();
+      const batchEntries: Array<{ waiters: Set<symbol> }> = [];
+
+      for (const row of uniqueRows) {
+        const rowKey = row.selectionKey;
+        const signature = JSON.stringify({
+          writeEntries: rowWriteEntriesByKey.get(rowKey) ?? [],
+          queryAccount: queryAccountByRowKey.get(rowKey) ?? null,
+        });
+        const existing = quotaSnapshotInFlightRef.current.get(rowKey);
+        if (
+          existing &&
+          existing.connectionGen === connectionGen &&
+          existing.signature === signature &&
+          !existing.batchAbortController.signal.aborted
+        ) {
+          existing.waiters.add(waiterToken);
+          joinedEntries.push({ rowKey, entry: existing });
+          continue;
+        }
+        const startToken = quotaSnapshotSyncTokenRef.current + 1;
+        quotaSnapshotSyncTokenRef.current = startToken;
+        let resolveOutcome!: (outcome: RowOutcome) => void;
+        const promise = new Promise<RowOutcome>((resolve) => {
+          resolveOutcome = resolve;
+        });
+        const entry: InFlightEntry = {
+          connectionGen,
+          startToken,
+          signature,
+          batchAbortController,
+          batchEntries,
+          waiters: new Set([waiterToken]),
+          promise,
+        };
+        batchEntries.push(entry);
+        quotaSnapshotInFlightRef.current.set(rowKey, entry);
+        newRows.push(row);
+        newRowEntries.set(rowKey, { entry, resolve: resolveOutcome });
+        joinedEntries.push({ rowKey, entry });
+      }
+
+      const releaseWaiter = () => {
+        const seenBatches = new Set<AbortController>();
+        joinedEntries.forEach(({ entry }) => {
+          entry.waiters.delete(waiterToken);
+          if (
+            !seenBatches.has(entry.batchAbortController) &&
+            entry.batchEntries.every((candidate) => candidate.waiters.size === 0)
+          ) {
+            seenBatches.add(entry.batchAbortController);
+            entry.batchAbortController.abort();
+          }
+        });
+      };
+      if (controller.signal.aborted) {
+        releaseWaiter();
+        return null;
+      }
+      controller.signal.addEventListener('abort', releaseWaiter, { once: true });
+
+      if (newRows.length > 0) {
+        void (async () => {
+          const batchSignal = batchAbortController.signal;
+          const isBatchActive = () => isBatchConnectionCurrent() && !batchSignal.aborted;
+          const batchWriteEntries = newRows.flatMap(
+            (row) => rowWriteEntriesByKey.get(row.selectionKey) ?? []
+          );
+          const failedWriteRowKeys = new Set<string>();
+          const outcomes = new Map<string, Exclude<RowOutcome, null>>();
+
           try {
-            await accountQuotaSnapshotApi.write(
-              featureAvailability.managerServiceBase,
-              managementKey,
-              currentBatch,
-              controller.signal
-            );
-          } catch {
-            if (controller.signal.aborted || !isCurrentRequest()) return;
-            currentBatch.forEach((entry) => {
-              if (entry.row_key) {
-                failedWriteRowKeys.add(entry.row_key);
+            if (batchWriteEntries.length > 0) {
+              let batch: AccountQuotaSnapshotWriteEntry[] = [];
+              let batchMutations = 0;
+              const flushWriteBatch = async () => {
+                if (batch.length === 0) return;
+                const currentBatch = batch;
+                batch = [];
+                batchMutations = 0;
+                try {
+                  await accountQuotaSnapshotApi.write(
+                    featureAvailability.managerServiceBase,
+                    managementKey,
+                    currentBatch,
+                    batchSignal
+                  );
+                } catch {
+                  if (!isBatchActive()) return;
+                  currentBatch.forEach((entry) => {
+                    if (entry.row_key) {
+                      failedWriteRowKeys.add(entry.row_key);
+                    }
+                  });
+                  // Snapshot persistence is additive. A write failure must not
+                  // block reading previously persisted lifecycle evidence.
+                }
+              };
+              for (const entry of batchWriteEntries) {
+                const entryMutations = Math.max(
+                  1,
+                  entry.windows.length + (entry.removed_windows?.length ?? 0)
+                );
+                if (
+                  batch.length > 0 &&
+                  (batch.length >= MAX_WRITE_ENTRIES ||
+                    batchMutations + entryMutations > MAX_WRITE_MUTATIONS)
+                ) {
+                  await flushWriteBatch();
+                  if (!isBatchActive()) return;
+                }
+                batch.push(entry);
+                batchMutations += entryMutations;
+              }
+              await flushWriteBatch();
+              if (!isBatchActive()) return;
+            }
+
+            const batchQueryAccounts = newRows
+              .map((row) => queryAccountByRowKey.get(row.selectionKey))
+              .filter(
+                (account): account is NonNullable<typeof account> => account !== undefined
+              );
+            for (let offset = 0; offset < batchQueryAccounts.length; offset += MAX_QUERY_ACCOUNTS) {
+              const batch = batchQueryAccounts.slice(offset, offset + MAX_QUERY_ACCOUNTS);
+              try {
+                const snapshotResponse = await accountQuotaSnapshotApi.query(
+                  featureAvailability.managerServiceBase,
+                  managementKey,
+                  batch,
+                  { includeInactive: true },
+                  batchSignal
+                );
+                if (!isBatchActive()) return;
+                for (const account of batch) {
+                  const item = snapshotResponse.items.find(
+                    (candidate) => candidate.row_key === account.row_key
+                  );
+                  if (item) {
+                    outcomes.set(account.row_key, {
+                      windows: item.windows,
+                      hasItem: true,
+                      degraded: failedWriteRowKeys.has(account.row_key),
+                    });
+                  } else {
+                    // Missing row item preserves any cached evidence while
+                    // preventing unverified extrapolation from reopening.
+                    outcomes.set(account.row_key, {
+                      hasItem: false,
+                      degraded: true,
+                    });
+                  }
+                }
+              } catch {
+                if (!isBatchActive()) return;
+                batch.forEach((account) => {
+                  outcomes.set(account.row_key, {
+                    hasItem: false,
+                    degraded: true,
+                  });
+                });
+                // Older Manager Server versions or transient query failures must
+                // not block the existing usage query path.
+              }
+            }
+
+            if (!isBatchActive()) return;
+
+            // Rows that had no query account still propagate write failures.
+            newRows.forEach((row) => {
+              if (!outcomes.has(row.selectionKey) && failedWriteRowKeys.has(row.selectionKey)) {
+                outcomes.set(row.selectionKey, {
+                  hasItem: false,
+                  degraded: true,
+                });
               }
             });
-            // Snapshot persistence is additive. A write failure must not block
-            // reading previously persisted lifecycle evidence.
-          }
-        };
-        for (const entry of writeEntries) {
-          const entryMutations = Math.max(
-            1,
-            entry.windows.length + (entry.removed_windows?.length ?? 0)
-          );
-          if (
-            batch.length > 0 &&
-            (batch.length >= MAX_WRITE_ENTRIES ||
-              batchMutations + entryMutations > MAX_WRITE_MUTATIONS)
-          ) {
-            await flushWriteBatch();
-            if (!isCurrentRequest()) return null;
-          }
-          batch.push(entry);
-          batchMutations += entryMutations;
-        }
-        await flushWriteBatch();
-        if (!isCurrentRequest()) return null;
-      }
 
-      const windowsByRowKey = new Map<string, AccountQuotaSnapshotWindow[]>();
-      const degradedRowKeys = new Set<string>(failedWriteRowKeys);
-      const queryAccounts = buildAccountQuotaSnapshotQueryAccounts(rows);
-      for (let offset = 0; offset < queryAccounts.length; offset += MAX_QUERY_ACCOUNTS) {
-        const batch = queryAccounts.slice(offset, offset + MAX_QUERY_ACCOUNTS);
-        try {
-          const snapshotResponse = await accountQuotaSnapshotApi.query(
-            featureAvailability.managerServiceBase,
-            managementKey,
-            batch,
-            { includeInactive: true },
-            controller.signal
-          );
-          if (!isCurrentRequest()) return null;
-          for (const account of batch) {
-            const item = snapshotResponse.items.find(
-              (candidate) => candidate.row_key === account.row_key
-            );
-            if (item) {
-              windowsByRowKey.set(account.row_key, item.windows);
-            } else {
-              // Missing row item preserves any cached evidence while preventing
-              // unverified extrapolation from reopening.
-              degradedRowKeys.add(account.row_key);
+            const windowsToCommit = new Map<string, AccountQuotaSnapshotWindow[]>();
+            const degradedDelta = new Map<string, boolean>();
+            const resolvedOutcomes = new Map<string, RowOutcome>();
+
+            newRowEntries.forEach(({ entry }, rowKey) => {
+              const outcome = outcomes.get(rowKey);
+              if (!outcome) {
+                resolvedOutcomes.set(rowKey, null);
+                return;
+              }
+              const prevCommitted = lastCommittedQuotaSnapshotRef.current.get(rowKey);
+              if (entry.startToken >= (prevCommitted?.token ?? 0)) {
+                const resolvedWindows = outcome.hasItem
+                  ? outcome.windows
+                  : prevCommitted?.windows;
+                const hasWindows = outcome.hasItem || Boolean(prevCommitted?.hasWindows);
+                lastCommittedQuotaSnapshotRef.current.set(rowKey, {
+                  token: entry.startToken,
+                  windows: resolvedWindows,
+                  hasWindows,
+                  degraded: outcome.degraded,
+                });
+                if (outcome.hasItem && outcome.windows) {
+                  windowsToCommit.set(rowKey, outcome.windows);
+                }
+                degradedDelta.set(rowKey, outcome.degraded);
+                resolvedOutcomes.set(rowKey, {
+                  windows: resolvedWindows,
+                  hasItem: hasWindows,
+                  degraded: outcome.degraded,
+                });
+              } else if (prevCommitted) {
+                // A newer sync already committed; return the winning snapshot so
+                // callers do not drop back to stale initial definitions.
+                resolvedOutcomes.set(rowKey, {
+                  windows: prevCommitted.windows,
+                  hasItem: prevCommitted.hasWindows,
+                  degraded: prevCommitted.degraded,
+                });
+              } else {
+                resolvedOutcomes.set(rowKey, outcome);
+              }
+            });
+
+            if (windowsToCommit.size > 0) {
+              setQuotaSnapshotWindowsByRowKey((current) => {
+                const next = new Map(current);
+                windowsToCommit.forEach((windows, rowKey) => {
+                  next.set(rowKey, windows);
+                });
+                return next;
+              });
             }
+            if (degradedDelta.size > 0) {
+              setQuotaSnapshotDegradedRowKeys((current) => {
+                let changed = false;
+                const next = new Set(current);
+                degradedDelta.forEach((shouldDegrade, rowKey) => {
+                  if (shouldDegrade !== current.has(rowKey)) {
+                    changed = true;
+                  }
+                  if (shouldDegrade) next.add(rowKey);
+                  else next.delete(rowKey);
+                });
+                return changed ? next : current;
+              });
+            }
+
+            newRowEntries.forEach(({ entry, resolve }, rowKey) => {
+              if (quotaSnapshotInFlightRef.current.get(rowKey) === entry) {
+                quotaSnapshotInFlightRef.current.delete(rowKey);
+              }
+              resolve(resolvedOutcomes.get(rowKey) ?? null);
+            });
+          } finally {
+            newRowEntries.forEach(({ entry, resolve }, rowKey) => {
+              if (quotaSnapshotInFlightRef.current.get(rowKey) === entry) {
+                quotaSnapshotInFlightRef.current.delete(rowKey);
+              }
+              resolve(null);
+            });
           }
-        } catch {
-          if (controller.signal.aborted || !isCurrentRequest()) return null;
-          batch.forEach((account) => {
-            degradedRowKeys.add(account.row_key);
-          });
-          // Older Manager Server versions or transient query failures must not
-          // block the existing usage query path.
-        }
+        })();
       }
 
-      if (!isCurrentRequest()) return null;
-      const currentWindowsByRowKey = new Map<string, AccountQuotaSnapshotWindow[]>();
-      windowsByRowKey.forEach((windows, rowKey) => {
-        if (isRowSyncCurrent(rowKey)) {
-          currentWindowsByRowKey.set(rowKey, windows);
+      try {
+        const settled = await Promise.all(
+          joinedEntries.map(async ({ rowKey, entry }) => ({
+            rowKey,
+            outcome: await entry.promise,
+          }))
+        );
+        if (!isCurrentRequest() || !isBatchConnectionCurrent()) {
+          return null;
         }
-      });
-      const currentDegradedRowKeys = new Set<string>();
-      degradedRowKeys.forEach((rowKey) => {
-        if (isRowSyncCurrent(rowKey)) {
-          currentDegradedRowKeys.add(rowKey);
-        }
-      });
-      if (currentWindowsByRowKey.size > 0) {
-        setQuotaSnapshotWindowsByRowKey((current) => {
-          const next = new Map(current);
-          currentWindowsByRowKey.forEach((windows, rowKey) => {
-            next.set(rowKey, windows);
-          });
-          return next;
-        });
-      }
-      setQuotaSnapshotDegradedRowKeys((current) => {
-        let changed = false;
-        const next = new Set(current);
-        rows.forEach((row) => {
-          if (!isRowSyncCurrent(row.selectionKey)) return;
-          const shouldDegrade = currentDegradedRowKeys.has(row.selectionKey);
-          if (shouldDegrade !== current.has(row.selectionKey)) {
-            changed = true;
+        const windowsByRowKey = new Map<string, AccountQuotaSnapshotWindow[]>();
+        const degradedRowKeys = new Set<string>();
+        settled.forEach(({ rowKey, outcome }) => {
+          if (!outcome) return;
+          if (outcome.hasItem && outcome.windows) {
+            windowsByRowKey.set(rowKey, outcome.windows);
           }
-          if (shouldDegrade) next.add(row.selectionKey);
-          else next.delete(row.selectionKey);
+          if (outcome.degraded) {
+            degradedRowKeys.add(rowKey);
+          }
         });
-        return changed ? next : current;
-      });
-      return { windowsByRowKey: currentWindowsByRowKey, degradedRowKeys: currentDegradedRowKeys };
+        return { windowsByRowKey, degradedRowKeys };
+      } finally {
+        controller.signal.removeEventListener('abort', releaseWaiter);
+        releaseWaiter();
+      }
     },
     [
       baseQuotaStores.genericQuota,
@@ -13109,16 +13350,15 @@ export function AccountsPage() {
             refreshQuotaForRow(row, 'detail'),
             loadFiles({ silent: true, throwOnError: true }),
           ]);
-          if (
-            quota.status !== 'fulfilled' ||
-            quota.value.status !== 'success' ||
-            files.status !== 'fulfilled'
-          ) {
-            throw new Error('refresh_failed');
+          const quotaRefreshed = quota.status === 'fulfilled' && quota.value.status === 'success';
+          if (quotaRefreshed) {
+            setListWindowUsageRefreshRevision((current) => current + 1);
+            if (selectedRowKeyRef.current === row.selectionKey) {
+              setAccountQuotaRefreshRevision((current) => current + 1);
+            }
           }
-          setListWindowUsageRefreshRevision((current) => current + 1);
-          if (selectedRowKeyRef.current === row.selectionKey) {
-            setAccountQuotaRefreshRevision((current) => current + 1);
+          if (!quotaRefreshed || files.status !== 'fulfilled') {
+            throw new Error('refresh_failed');
           }
         }}
       />

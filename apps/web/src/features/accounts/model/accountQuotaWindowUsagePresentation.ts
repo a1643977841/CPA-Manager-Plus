@@ -167,10 +167,42 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
       typeof currentCycle.scheduledEndMs === 'number' &&
       Number.isFinite(currentCycle.scheduledEndMs)
     : !hasLifecycleEvidence && !requiresLifecycleEvidence;
+  const hasCompleteScheduledPreviousCycle = (cycle: AccountQuotaCycleDefinition): boolean => {
+    if (
+      cycle.forecastEligible !== true ||
+      cycle.endReason !== 'scheduled' ||
+      !isReliableLifecycleAccuracy(cycle.boundaryAccuracy)
+    ) {
+      return false;
+    }
+    // On Claude, an early_reset creates a truncated successor cycle whose
+    // natural expiry is later recorded as endReason='scheduled'. Codex
+    // response_header windows can start after scheduledStartMs during normal
+    // idle rollovers, so only enforce full scheduled coverage on Claude.
+    if (row.provider === 'claude') {
+      if (
+        cycle.scheduledStartMs === null ||
+        cycle.scheduledEndMs === null ||
+        cycle.actualEndMs === null ||
+        cycle.scheduledEndMs <= cycle.scheduledStartMs ||
+        cycle.actualStartMs !== cycle.scheduledStartMs ||
+        cycle.actualEndMs < cycle.scheduledEndMs
+      ) {
+        return false;
+      }
+      if (
+        typeof cycle.durationSeconds === 'number' &&
+        Number.isFinite(cycle.durationSeconds) &&
+        cycle.durationSeconds > 0 &&
+        cycle.scheduledEndMs - cycle.scheduledStartMs < cycle.durationSeconds * 1000 * 0.9
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
   const previousForecastEligible = previousCycle
-    ? previousCycle.forecastEligible === true &&
-      previousCycle.endReason === 'scheduled' &&
-      isReliableLifecycleAccuracy(previousCycle.boundaryAccuracy)
+    ? hasCompleteScheduledPreviousCycle(previousCycle)
     : !hasLifecycleEvidence && !requiresLifecycleEvidence;
   const hasFiniteWindowMode =
     window.windowMode === 'fixed' || window.windowMode === 'calendar';

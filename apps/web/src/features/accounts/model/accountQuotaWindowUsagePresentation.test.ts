@@ -908,5 +908,172 @@ describe('accountQuotaWindowUsagePresentation', () => {
       expect(laggingPrev.forecast).toBeNull();
       expect(laggingPrev.forecastState).toBe('insufficient_evidence');
     });
+
+    it('does not fall back to a truncated Claude previous cycle later closed as scheduled', () => {
+      const row = makeClaudeRow();
+      const prevScheduledStartMs = naturalStartMs - 7 * 24 * 3600 * 1000;
+      const prevEarlyResetAtMs = naturalStartMs - 2 * 24 * 3600 * 1000;
+      const result = resolveAccountQuotaWindowUsageAndForecast(
+        row,
+        {
+          key: 'seven-day',
+          providerWindowId: 'seven-day',
+          windowMode: 'fixed',
+          availability: 'active',
+          usedPercent: 0.5,
+          remainingPercent: 99.5,
+          cycleStartMs: naturalStartMs,
+          cycleEndMs: naturalEndMs,
+          observedAtMs: naturalStartMs + 60_000,
+          quotaProgressObservedAtMs: naturalStartMs + 60_000,
+          currentCycle: {
+            id: 3,
+            activationId: 1,
+            state: 'active',
+            scheduledStartMs: naturalStartMs,
+            scheduledEndMs: naturalEndMs,
+            actualStartMs: naturalStartMs,
+            actualEndMs: null,
+            durationSeconds: 7 * 24 * 3600,
+            boundaryAccuracy: 'exact',
+            endReason: '',
+            parentCycleId: 2,
+            forecastEligible: true,
+          },
+          previousCycle: {
+            id: 2,
+            activationId: 1,
+            state: 'closed',
+            scheduledStartMs: prevScheduledStartMs,
+            scheduledEndMs: naturalStartMs,
+            actualStartMs: prevEarlyResetAtMs,
+            actualEndMs: naturalStartMs,
+            durationSeconds: 7 * 24 * 3600,
+            boundaryAccuracy: 'exact',
+            endReason: 'scheduled',
+            parentCycleId: 1,
+            forecastEligible: true,
+          },
+        },
+        new Map([
+          [
+            accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'current'),
+            makeUsageItem({
+              row_key: row.selectionKey,
+              window_key: 'seven-day',
+              from_ms: naturalStartMs,
+              to_ms: naturalStartMs + 60_000,
+              total_requests: 1,
+              total_tokens: 10_000,
+              total_cost: 0.5,
+              last_seen_ms: naturalStartMs + 30_000,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'previous'),
+            makeUsageItem({
+              row_key: row.selectionKey,
+              window_key: 'seven-day',
+              from_ms: prevEarlyResetAtMs,
+              to_ms: naturalStartMs,
+              total_requests: 90,
+              total_tokens: 900_000,
+              total_cost: 42,
+              last_seen_ms: naturalStartMs - 1_000,
+            }),
+          ],
+        ])
+      );
+      expect(result.forecast).toBeNull();
+      expect(result.forecastCost).toBeNull();
+      expect(result.forecastState).toBe('insufficient_evidence');
+    });
+
+    it('keeps Codex response_header delayed-rollover scheduled previous cycle eligible for fallback', () => {
+      const row = makeAccountRow({
+        key: 'codex.json\u0000codex-1',
+        selectionKey: 'codex.json\u0000codex-1',
+        fileName: 'codex.json',
+        provider: 'codex',
+        authIndex: 'codex-1',
+        raw: { name: 'codex.json', type: 'codex', provider: 'codex' },
+      });
+      const prevScheduledStartMs = naturalStartMs - 5 * 3600 * 1000;
+      const prevDelayedActualStartMs = prevScheduledStartMs + 2 * 3600 * 1000;
+      const currentEndMs = naturalStartMs + 5 * 3600 * 1000;
+      const result = resolveAccountQuotaWindowUsageAndForecast(
+        row,
+        {
+          key: 'five-hour',
+          providerWindowId: 'five-hour',
+          windowMode: 'fixed',
+          availability: 'active',
+          usedPercent: 0,
+          remainingPercent: 100,
+          cycleStartMs: naturalStartMs,
+          cycleEndMs: currentEndMs,
+          observedAtMs: naturalStartMs + 60_000,
+          quotaProgressObservedAtMs: naturalStartMs + 60_000,
+          currentCycle: {
+            id: 2,
+            activationId: 1,
+            state: 'active',
+            scheduledStartMs: naturalStartMs,
+            scheduledEndMs: currentEndMs,
+            actualStartMs: naturalStartMs,
+            actualEndMs: null,
+            durationSeconds: 5 * 3600,
+            boundaryAccuracy: 'derived',
+            endReason: '',
+            parentCycleId: 1,
+            forecastEligible: true,
+          },
+          previousCycle: {
+            id: 1,
+            activationId: 1,
+            state: 'closed',
+            scheduledStartMs: prevScheduledStartMs,
+            scheduledEndMs: naturalStartMs,
+            actualStartMs: prevDelayedActualStartMs,
+            actualEndMs: naturalStartMs,
+            durationSeconds: 5 * 3600,
+            boundaryAccuracy: 'derived',
+            endReason: 'scheduled',
+            parentCycleId: null,
+            forecastEligible: true,
+          },
+        },
+        new Map([
+          [
+            accountWindowUsageRequestKey(row.selectionKey, 'five-hour', 'current'),
+            makeUsageItem({
+              row_key: row.selectionKey,
+              window_key: 'five-hour',
+              from_ms: naturalStartMs,
+              to_ms: naturalStartMs + 60_000,
+              total_requests: 0,
+              total_tokens: 0,
+              total_cost: 0,
+              last_seen_ms: null,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(row.selectionKey, 'five-hour', 'previous'),
+            makeUsageItem({
+              row_key: row.selectionKey,
+              window_key: 'five-hour',
+              from_ms: prevDelayedActualStartMs,
+              to_ms: naturalStartMs,
+              total_requests: 80,
+              total_tokens: 800_000,
+              total_cost: 40,
+              last_seen_ms: naturalStartMs - 1_000,
+            }),
+          ],
+        ])
+      );
+      expect(result.forecast).toMatchObject({ basis: 'previous', cost: 40, tokens: 800_000 });
+      expect(result.forecastState).toBe('ready');
+    });
   });
 });
