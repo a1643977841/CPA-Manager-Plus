@@ -70,8 +70,8 @@ func rejectReparsePointAncestors(path string) error {
 	}
 }
 
-func ensureWindowsPrivateDir(dir string) error {
-	clean := filepath.Clean(dir)
+func bootstrapWindowsLockDir(runDir string) error {
+	clean := filepath.Clean(runDir)
 	if err := rejectReparsePointAncestors(clean); err != nil {
 		return err
 	}
@@ -87,6 +87,14 @@ func ensureWindowsPrivateDir(dir string) error {
 	}
 	if !st.IsDir() {
 		return fmt.Errorf("expected directory at %s", clean)
+	}
+	return nil
+}
+
+func ensureWindowsPrivateDir(dir string) error {
+	clean := filepath.Clean(dir)
+	if err := bootstrapWindowsLockDir(clean); err != nil {
+		return err
 	}
 	return applyPrivatePathACL(clean, true)
 }
@@ -197,28 +205,69 @@ func runNativeLauncherWindows(opts LauncherCLIOptions, args []string, environ []
 		filepath.Dir(paths.LogFile),
 		paths.RuntimeRoot,
 		supervisorDir,
+		gatewayDir,
+		filepath.Dir(paths.TokenFile),
+	}
+	extraSharedDirs := []string{
+		paths.LogDir,
+		filepath.Dir(paths.TokenFile),
+		paths.RuntimeRoot,
+		supervisorDir,
+		gatewayDir,
+		filepath.Dir(paths.PIDFile),
+		filepath.Dir(paths.LogFile),
+	}
+	if errLogFile := strings.TrimSpace(envMap["CPAMP_ERR_LOG_FILE"]); errLogFile != "" {
+		errLogDir := filepath.Dir(filepath.Clean(errLogFile))
+		extraSharedDirs = append(extraSharedDirs, errLogDir)
+		privateDirs = append(privateDirs, errLogDir)
+	}
+	absRunDir, absDataDir, absExtraDirs, absPrivateDirs, err := normalizeWindowsLockInputsWithAbs(
+		paths.RunDir,
+		paths.DataDir,
+		extraSharedDirs,
+		privateDirs,
+		filepath.Abs,
+	)
+	if err != nil {
+		return err
+	}
+	instanceLock, err := prepareWindowsPrivateDirsUnderLock(
+		absRunDir,
+		absDataDir,
+		absExtraDirs,
+		absPrivateDirs,
+		windowsStartupLockOps{
+			BootstrapLockDir: bootstrapWindowsLockDir,
+			AcquireLock: func(lockPath string) (io.Closer, error) {
+				return acquireWindowsExclusiveLock(lockPath)
+			},
+			EnsurePrivateDir: ensureWindowsPrivateDir,
+		},
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = instanceLock.Close() }()
+
+	// Internal leaf directories live exclusively under the already-locked
+	// supervisorDir and gatewayDir roots; keep lock files out of them so
+	// gateway/auth stays empty for Fresh destination staging (gatewayAuthEmpty)
+	// and CPA plugin/artifact directories stay free of lock artifacts.
+	internalSubdirs := []string{
 		filepath.Join(supervisorDir, "artifacts"),
 		filepath.Join(supervisorDir, "artifacts", "cpa"),
 		filepath.Join(supervisorDir, "active"),
 		filepath.Join(supervisorDir, "active", "cpa"),
-		gatewayDir,
 		filepath.Join(gatewayDir, "auth"),
 		filepath.Join(gatewayDir, "logs"),
 		filepath.Join(gatewayDir, "plugins"),
-		filepath.Dir(paths.TokenFile),
 	}
-	for _, d := range privateDirs {
-		if err := ensureWindowsPrivateDir(d); err != nil {
+	for _, dir := range internalSubdirs {
+		if err := ensureWindowsPrivateDir(dir); err != nil {
 			return err
 		}
 	}
-
-	instanceLock, err := acquireWindowsExclusiveLock(filepath.Join(paths.RunDir, "launcher.lock"))
-	if err != nil {
-		return fmt.Errorf("another cpamp-launcher instance is already running: %w", err)
-	}
-	defer func() { _ = instanceLock.Close() }()
-
 	if err := checkNativePortsAvailable(paths); err != nil {
 		return err
 	}
@@ -272,9 +321,23 @@ func runStorageCheckWindows(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := ensureWindowsPrivateDir(absDir); err != nil {
-		return err
+	storageLock, err := prepareWindowsPrivateDirsUnderLock(
+		"",
+		absDir,
+		nil,
+		[]string{absDir},
+		windowsStartupLockOps{
+			BootstrapLockDir: bootstrapWindowsLockDir,
+			AcquireLock: func(lockPath string) (io.Closer, error) {
+				return acquireWindowsExclusiveLock(lockPath)
+			},
+			EnsurePrivateDir: ensureWindowsPrivateDir,
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("data directory is locked by an active cpamp-launcher instance (%s): %w", absDir, err)
 	}
+	defer func() { _ = storageLock.Close() }()
 	probeLock, err := acquireWindowsExclusiveLock(filepath.Join(absDir, ".cpamp-storage-probe.lock"))
 	if err != nil {
 		return err
