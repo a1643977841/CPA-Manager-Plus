@@ -203,7 +203,7 @@ func (a DatabaseUpgradeAdmission) Admitted(ctx context.Context) (UpgradeStage, e
 	}
 	// A committing marker can outlive its published database. The row then
 	// remains the stronger evidence; CopyIn owns verification and cleanup.
-	record, found, _, err := readRecordedUpgradeWithOptions(ctx, a, nil)
+	record, found, _, _, err := readRecordedUpgradeWithOptions(ctx, a, nil)
 	if err != nil {
 		return UpgradeStageNone, err
 	}
@@ -231,27 +231,27 @@ func (a DatabaseUpgradeAdmission) Admitted(ctx context.Context) (UpgradeStage, e
 // large databases avoid full-file temp copies while still evaluating WAL-aware
 // current state. Sources without persisted v2 ownership evidence keep the
 // private-copy path and never touch the source tree.
-func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmission, lock *processlock.Lock) (upgradeRecord, bool, bool, error) {
+func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmission, lock *processlock.Lock) (upgradeRecord, bool, bool, *sqlite.ValidatedWALWitness, error) {
 	path, err := canonicalAdmissionDatabasePath(a.DatabasePath)
 	if err != nil {
-		return upgradeRecord{}, false, false, err
+		return upgradeRecord{}, false, false, nil, err
 	}
 	a.DatabasePath = path
 	info, err := processlock.InspectSourceFile(path)
 	if os.IsNotExist(err) {
 		if sideErr := copyinmarker.DatabaseSidecarsAbsent(path); sideErr != nil {
-			return upgradeRecord{}, false, false, sideErr
+			return upgradeRecord{}, false, false, nil, sideErr
 		}
-		return upgradeRecord{}, false, false, nil
+		return upgradeRecord{}, false, false, nil, nil
 	}
 	if err != nil {
-		return upgradeRecord{}, false, false, err
+		return upgradeRecord{}, false, false, nil, err
 	}
 	if info.Size() == 0 {
 		if sideErr := copyinmarker.DatabaseSidecarsAbsent(path); sideErr != nil {
-			return upgradeRecord{}, false, false, sideErr
+			return upgradeRecord{}, false, false, nil, sideErr
 		}
-		return upgradeRecord{}, false, false, nil
+		return upgradeRecord{}, false, false, nil, nil
 	}
 	// The operation table is looked up in the database file alone first when no
 	// journal is pending, bracketed by before/after file and sidecar identity. An
@@ -265,41 +265,44 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 	// or created during the immutable probe) forces a WAL-aware read below.
 	inFile, walPending, baseline, err := recordedOperationEvidenceWithBaseline(ctx, path)
 	if err != nil {
-		return upgradeRecord{}, false, false, err
+		return upgradeRecord{}, false, false, nil, err
 	}
 	if !inFile && !walPending {
-		return upgradeRecord{}, false, false, nil
+		return upgradeRecord{}, false, false, nil, nil
 	}
 	readPath := path
 	useInPlaceWAL := false
 	mainUpgradeProvenance := false
+	var walWitness *sqlite.ValidatedWALWitness
 	if walPending {
 		inPlaceAllowed, mainProven, proofErr := allowInPlaceWALReadForUpgrade(ctx, path, baseline, lock)
 		if proofErr != nil {
-			return upgradeRecord{}, false, false, proofErr
+			return upgradeRecord{}, false, false, nil, proofErr
 		}
 		mainUpgradeProvenance = mainProven
 		if inPlaceAllowed {
 			if err := auditAdmissionSidecars(path); err != nil {
-				return upgradeRecord{}, false, false, err
+				return upgradeRecord{}, false, false, nil, err
 			}
 			if _, err := processlock.InspectDatabaseFile(path); err != nil {
-				return upgradeRecord{}, false, false, err
+				return upgradeRecord{}, false, false, nil, err
 			}
-			if err := sqlite.ValidateWALHeader(path); err != nil {
-				return upgradeRecord{}, false, false, err
+			witness, err := sqlite.ValidateWALHeaderWithWitness(path)
+			if err != nil {
+				return upgradeRecord{}, false, false, nil, err
 			}
 			if err := sqlite.PlatformVFSReady(); err != nil {
-				return upgradeRecord{}, false, false, err
+				return upgradeRecord{}, false, false, nil, err
 			}
 			useInPlaceWAL = true
+			walWitness = witness
 		} else {
 			copied, cleanup, copyErr := sqlite.CopySourceForRead(ctx, sqlite.InspectionPaths{
 				Database: path,
 				DataKey:  a.DataKeyPath,
 			}, "-wal")
 			if copyErr != nil {
-				return upgradeRecord{}, false, false, copyErr
+				return upgradeRecord{}, false, false, nil, copyErr
 			}
 			defer cleanup()
 			readPath = copied
@@ -307,7 +310,7 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 	}
 	db, err := sql.Open("sqlite", admissionDataSourceName(readPath, !walPending))
 	if err != nil {
-		return upgradeRecord{}, false, false, err
+		return upgradeRecord{}, false, false, nil, err
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
@@ -325,21 +328,21 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 	if !inFile {
 		present, probeErr := recordedTablePresent(ctx, db)
 		if probeErr != nil {
-			return upgradeRecord{}, false, useInPlaceWAL, probeErr
+			return upgradeRecord{}, false, useInPlaceWAL, nil, probeErr
 		}
 		if !present {
 			if err := closeDB(); err != nil {
-				return upgradeRecord{}, false, useInPlaceWAL, err
+				return upgradeRecord{}, false, useInPlaceWAL, nil, err
 			}
 			if useInPlaceWAL {
 				if err := verifyInPlaceWALStability(path, baseline, lock); err != nil {
-					return upgradeRecord{}, false, useInPlaceWAL, err
+					return upgradeRecord{}, false, useInPlaceWAL, nil, err
 				}
 			}
 			if mainUpgradeProvenance {
-				return upgradeRecord{}, false, useInPlaceWAL, errors.New("recorded Upgrade operation missing from WAL-aware database state")
+				return upgradeRecord{}, false, useInPlaceWAL, nil, errors.New("recorded Upgrade operation missing from WAL-aware database state")
 			}
-			return upgradeRecord{}, false, useInPlaceWAL, nil
+			return upgradeRecord{}, false, useInPlaceWAL, walWitness, nil
 		}
 	}
 	// The columns a reader may select depend on the build that wrote the table:
@@ -348,7 +351,7 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 	// instead of failing on SQL.
 	columns, err := recordedUpgradeColumns(ctx, db)
 	if err != nil {
-		return upgradeRecord{}, false, useInPlaceWAL, err
+		return upgradeRecord{}, false, useInPlaceWAL, nil, err
 	}
 	var (
 		stage                                                           string
@@ -373,27 +376,27 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 		` from upgrade_operations where id = 1`).Scan(destinations...)
 	if errors.Is(err, sql.ErrNoRows) {
 		if err := closeDB(); err != nil {
-			return upgradeRecord{}, false, useInPlaceWAL, err
+			return upgradeRecord{}, false, useInPlaceWAL, nil, err
 		}
 		if !walPending {
 			if after, stateErr := inspectOperationEvidenceState(path); stateErr != nil || after != baseline {
 				if stateErr != nil {
-					return upgradeRecord{}, false, false, stateErr
+					return upgradeRecord{}, false, false, nil, stateErr
 				}
-				return upgradeRecord{}, false, false, errors.New("database changed during recorded operation read")
+				return upgradeRecord{}, false, false, nil, errors.New("database changed during recorded operation read")
 			}
 		} else if useInPlaceWAL {
 			if err := verifyInPlaceWALStability(path, baseline, lock); err != nil {
-				return upgradeRecord{}, false, useInPlaceWAL, err
+				return upgradeRecord{}, false, useInPlaceWAL, nil, err
 			}
 		}
 		if mainUpgradeProvenance {
-			return upgradeRecord{}, false, useInPlaceWAL, errors.New("recorded Upgrade operation missing from WAL-aware database state")
+			return upgradeRecord{}, false, useInPlaceWAL, nil, errors.New("recorded Upgrade operation missing from WAL-aware database state")
 		}
-		return upgradeRecord{}, false, useInPlaceWAL, nil
+		return upgradeRecord{}, false, useInPlaceWAL, walWitness, nil
 	}
 	if err != nil {
-		return upgradeRecord{}, false, useInPlaceWAL, err
+		return upgradeRecord{}, false, useInPlaceWAL, nil, err
 	}
 	record := upgradeRecord{
 		Stage:                   model.UpgradeStage(stage),
@@ -407,7 +410,7 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 	if record.Stage == model.UpgradeStageComplete {
 		binding, err := readRecordedExternalBinding(ctx, db)
 		if err != nil {
-			return upgradeRecord{}, false, useInPlaceWAL, err
+			return upgradeRecord{}, false, useInPlaceWAL, nil, err
 		}
 		record.Binding = binding
 		// The verification the gate writes names a binding, but it never carries
@@ -417,31 +420,31 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 		// that column existed carries none, and it is refused here instead of
 		// unlocking a product whose next start would meet 401.
 		if err := requireSealedBindingAuthority(ctx, db, a, record); err != nil {
-			return upgradeRecord{}, false, useInPlaceWAL, err
+			return upgradeRecord{}, false, useInPlaceWAL, nil, err
 		}
 		// A Managed completion has no External binding; the handoff it rests on is
 		// the import's recorded destination and the Manager's own sealed connection
 		// for it. Both are read here, before the row can unlock the product.
 		if err := requireManagedDestinationAuthority(ctx, db, a, record); err != nil {
-			return upgradeRecord{}, false, useInPlaceWAL, err
+			return upgradeRecord{}, false, useInPlaceWAL, nil, err
 		}
 	}
 	if err := closeDB(); err != nil {
-		return upgradeRecord{}, false, useInPlaceWAL, err
+		return upgradeRecord{}, false, useInPlaceWAL, nil, err
 	}
 	if !walPending {
 		if after, stateErr := inspectOperationEvidenceState(path); stateErr != nil || after != baseline {
 			if stateErr != nil {
-				return upgradeRecord{}, false, false, stateErr
+				return upgradeRecord{}, false, false, nil, stateErr
 			}
-			return upgradeRecord{}, false, false, errors.New("database changed during recorded operation read")
+			return upgradeRecord{}, false, false, nil, errors.New("database changed during recorded operation read")
 		}
 	} else if useInPlaceWAL {
 		if err := verifyInPlaceWALStability(path, baseline, lock); err != nil {
-			return upgradeRecord{}, false, useInPlaceWAL, err
+			return upgradeRecord{}, false, useInPlaceWAL, nil, err
 		}
 	}
-	return record, true, useInPlaceWAL, nil
+	return record, true, useInPlaceWAL, walWitness, nil
 }
 
 // allowInPlaceWALReadForUpgrade decides Tier-1 permission ONLY: whether SQLite

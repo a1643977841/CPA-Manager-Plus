@@ -923,19 +923,27 @@ func openRegularSingleLinkReadOnly(path string) (*os.File, error) {
 // read. A malformed, truncated, or corrupted active WAL header or frame must
 // fail closed rather than silently falling back to pre-WAL main-database pages.
 func ValidateWALHeader(databasePath string) error {
+	_, err := ValidateWALHeaderWithWitness(databasePath)
+	return err
+}
+
+// ValidateWALHeaderWithWitness performs the same active WAL header and frame
+// verification as ValidateWALHeader and returns an opaque witness captured
+// directly from the validated database and WAL file descriptors.
+func ValidateWALHeaderWithWitness(databasePath string) (*ValidatedWALWitness, error) {
 	wal, err := openRegularSingleLinkReadOnly(databasePath + "-wal")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer wal.Close()
 	var header [32]byte
 	if _, err := io.ReadFull(wal, header[:]); err != nil {
-		return err
+		return nil, err
 	}
 	magic := binary.BigEndian.Uint32(header[:4])
 	pageSize := binary.BigEndian.Uint32(header[8:12])
 	if (magic != 0x377f0682 && magic != 0x377f0683) || binary.BigEndian.Uint32(header[4:8]) != 3007000 || pageSize < 512 || pageSize > 65536 || pageSize&(pageSize-1) != 0 {
-		return errors.New("invalid WAL header")
+		return nil, errors.New("invalid WAL header")
 	}
 	var order binary.ByteOrder = binary.LittleEndian
 	if magic&1 != 0 {
@@ -947,27 +955,31 @@ func ValidateWALHeader(databasePath string) error {
 		s2 += order.Uint32(header[i+4:i+8]) + s1
 	}
 	if s1 != binary.BigEndian.Uint32(header[24:28]) || s2 != binary.BigEndian.Uint32(header[28:32]) {
-		return errors.New("invalid WAL header checksum")
+		return nil, errors.New("invalid WAL header checksum")
 	}
 	db, err := openRegularSingleLinkReadOnly(databasePath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var dbHeader [18]byte
 	_, dbReadErr := io.ReadFull(db, dbHeader[:])
+	dbInfo, dbStatErr := db.Stat()
 	_ = db.Close()
 	if dbReadErr != nil {
-		return dbReadErr
+		return nil, dbReadErr
+	}
+	if dbStatErr != nil {
+		return nil, dbStatErr
 	}
 	if string(dbHeader[:16]) != "SQLite format 3\x00" {
-		return errors.New("SQLite header invalid")
+		return nil, errors.New("SQLite header invalid")
 	}
 	dbPageSize := uint32(binary.BigEndian.Uint16(dbHeader[16:18]))
 	if dbPageSize == 1 {
 		dbPageSize = 65536
 	}
 	if dbPageSize != pageSize {
-		return errors.New("WAL/database page size mismatch")
+		return nil, errors.New("WAL/database page size mismatch")
 	}
 
 	salt1 := binary.BigEndian.Uint32(header[16:20])
@@ -981,24 +993,24 @@ func ValidateWALHeader(databasePath string) error {
 		}
 		if errors.Is(err, io.ErrUnexpectedEOF) {
 			if n < 12 {
-				return errors.New("truncated WAL frame header")
+				return nil, errors.New("truncated WAL frame header")
 			}
 			if binary.BigEndian.Uint32(frame[8:12]) == salt1 || (n >= 16 && binary.BigEndian.Uint32(frame[12:16]) == salt2) {
-				return errors.New("truncated active WAL frame")
+				return nil, errors.New("truncated active WAL frame")
 			}
 			break
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		frameSalt1 := binary.BigEndian.Uint32(frame[8:12])
 		frameSalt2 := binary.BigEndian.Uint32(frame[12:16])
 		if frameSalt1 == salt1 && frameSalt2 != salt2 {
-			return errors.New("corrupt WAL frame")
+			return nil, errors.New("corrupt WAL frame")
 		}
 		if frameSalt1 != salt1 {
 			if frameSalt2 == salt2 {
-				return errors.New("corrupt WAL frame")
+				return nil, errors.New("corrupt WAL frame")
 			}
 			var hdr [24]byte
 			for {
@@ -1008,25 +1020,25 @@ func ValidateWALHeader(databasePath string) error {
 				}
 				if errors.Is(herr, io.ErrUnexpectedEOF) {
 					if (hn >= 12 && binary.BigEndian.Uint32(hdr[8:12]) == salt1) || (hn >= 16 && binary.BigEndian.Uint32(hdr[12:16]) == salt2) {
-						return errors.New("corrupt WAL frame")
+						return nil, errors.New("corrupt WAL frame")
 					}
 					break
 				}
 				if herr != nil {
-					return herr
+					return nil, herr
 				}
 				if binary.BigEndian.Uint32(hdr[8:12]) == salt1 || binary.BigEndian.Uint32(hdr[12:16]) == salt2 {
-					return errors.New("corrupt WAL frame")
+					return nil, errors.New("corrupt WAL frame")
 				}
 				if _, serr := wal.Seek(int64(pageSize), io.SeekCurrent); serr != nil {
-					return serr
+					return nil, serr
 				}
 			}
 			break
 		}
 		pageNumber := binary.BigEndian.Uint32(frame[:4])
 		if pageNumber == 0 {
-			return errors.New("corrupt WAL frame")
+			return nil, errors.New("corrupt WAL frame")
 		}
 		s1 += order.Uint32(frame[0:4]) + s2
 		s2 += order.Uint32(frame[4:8]) + s1
@@ -1036,10 +1048,22 @@ func ValidateWALHeader(databasePath string) error {
 			s2 += order.Uint32(page[i+4:i+8]) + s1
 		}
 		if s1 != binary.BigEndian.Uint32(frame[16:20]) || s2 != binary.BigEndian.Uint32(frame[20:24]) {
-			return errors.New("corrupt WAL frame")
+			return nil, errors.New("corrupt WAL frame")
 		}
 	}
-	return nil
+	walInfo, walStatErr := wal.Stat()
+	if walStatErr != nil {
+		return nil, walStatErr
+	}
+	canonicalDB, canonErr := canonicalInspectionDatabasePath(databasePath)
+	if canonErr != nil {
+		return nil, canonErr
+	}
+	return &ValidatedWALWitness{
+		databasePath: canonicalDB,
+		databaseInfo: dbInfo,
+		walInfo:      walInfo,
+	}, nil
 }
 
 func validateInspectionWALHeader(databasePath string) error {
