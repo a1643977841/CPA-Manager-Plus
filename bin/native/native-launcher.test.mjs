@@ -5435,16 +5435,43 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       writeFileSync(pidPath, '999999\n');
       expectLockRefusal();
 
-      // Valid dead positive integer PID ignores swapping_flag and proceeds past check_upgrade_swap_lock
+      // Symlinked .upgrade.lock WITHOUT swapping marker must still fail closed
+      rmSync(lockDir, { recursive: true, force: true });
+      const realLockDir = path.join(baseDir, 'real-upgrade-lock');
+      mkdirSync(realLockDir, { mode: 0o700 });
+      symlinkSync(realLockDir, lockDir);
+      const symLockRes = spawnSync('bash', [path.join(binDir, 'cpamp-native-launcher')], {
+        env: { ...env, CPAMP_NATIVE_ENGINE: 'bash' },
+        encoding: 'utf8',
+      });
+      assert.notEqual(symLockRes.status, 0);
+      assert.match(symLockRes.stderr, /upgrade lock path .*\.upgrade\.lock is not a regular directory/);
+      rmSync(lockDir, { recursive: true, force: true });
+
+      // Dead positive integer PID with swapping flag must FAIL CLOSED with recovery guidance
+      // in both explicit CPAMP_NATIVE_ENGINE=bash and automatic fallback (--engine=auto)
       const deadPid = spawnSync('bash', ['-c', 'echo $$'], { encoding: 'utf8' }).stdout.trim();
+      const leftoverBackup = path.join(homeDir, '.upgrade-backup.99999');
+      mkdirSync(leftoverBackup, { mode: 0o700 });
       resetLockDir();
       writeFileSync(swappingPath, `${deadPid}\n`);
       writeFileSync(pidPath, `${deadPid}\n`);
-      const deadRes = spawnSync('bash', [path.join(binDir, 'cpamp-native-launcher')], {
-        env,
-        encoding: 'utf8',
-      });
-      assert.doesNotMatch(deadRes.stderr, /Refusing to start launcher while upgrade file swap is in progress/);
+
+      for (const modeCase of [
+        { label: 'explicit bash', extraEnv: { CPAMP_NATIVE_ENGINE: 'bash' }, args: [] },
+        { label: 'auto fallback', extraEnv: { CPAMP_NATIVE_ENGINE: 'auto' }, args: ['--engine=auto'] },
+      ]) {
+        const deadRes = spawnSync('bash', [path.join(binDir, 'cpamp-native-launcher'), ...modeCase.args], {
+          env: { ...env, ...modeCase.extraEnv },
+          encoding: 'utf8',
+        });
+        assert.notEqual(deadRes.status, 0, `${modeCase.label} must fail closed on dead-PID swapping marker`);
+        assert.match(deadRes.stderr, new RegExp(`exited pid ${deadPid}`));
+        assert.match(deadRes.stderr, /\.upgrade-backup\.99999/);
+        assert.match(deadRes.stderr, /slot-state\.json/);
+        assert.match(deadRes.stderr, /\.upgrade\.lock/);
+      }
+      rmSync(leftoverBackup, { recursive: true, force: true });
     }
 
     // 3. Opus L2: SIGTERM mid-swap triggers clean rollback of target_home and unit
@@ -5674,6 +5701,979 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       symlinkSync(symTarget, path.join(autoHome, 'bin/cpamp-launcher'));
       spawnSync('bash', [autoLauncherScript], { env: { ...autoEnv, CPAMP_RUNTIME_ADDR: '0.0.0.0:9081' }, encoding: 'utf8' });
       assert.equal(existsSync(goHandoffLog), false);
+    }
+  });
+
+  it('protects unfinished trial and recovery_required slot transactions during cpampctl upgrade while preserving committed Base>=Slot reset/prune', async () => {
+    const createBundleDir = (parentDir, name, versionTag) => {
+      const { homeDir: bundleDir } = createMockNativeHome(path.join(parentDir, name));
+      mkdirSync(path.join(bundleDir, 'share/cpamp'), { recursive: true });
+      mkdirSync(path.join(bundleDir, 'licenses'), { recursive: true });
+      mkdirSync(path.join(bundleDir, 'docs'), { recursive: true });
+      writeFileSync(path.join(bundleDir, 'share/cpamp/provenance.json'), JSON.stringify({ version: versionTag }) + '\n');
+      writeFileSync(path.join(bundleDir, 'share/cpamp/runtime/seed-lineage.json'), JSON.stringify({ seed: versionTag }) + '\n');
+      writeFileSync(path.join(bundleDir, 'README.md'), `release ${versionTag}\n`);
+      writeFileSync(path.join(bundleDir, 'LICENSE'), 'MIT\n');
+      writeFileSync(path.join(bundleDir, 'THIRD_PARTY_NOTICES.txt'), `notices ${versionTag}\n`);
+      writeFileSync(path.join(bundleDir, 'licenses/app.txt'), `license ${versionTag}\n`);
+      writeFileSync(path.join(bundleDir, 'docs/notes.md'), `docs ${versionTag}\n`);
+      return bundleDir;
+    };
+
+    const runUpgradeScenario = async (slotStateDoc, targetVersion, bundleVersion, extras = {}) => {
+      const baseDir = makeTempDir(`cpamp-upgrade-nl02-${slotStateDoc.state}-`);
+      const targetHome = createBundleDir(baseDir, 'target', targetVersion);
+      const bundleDir = createBundleDir(baseDir, 'bundle', bundleVersion);
+      const systemdDir = path.join(baseDir, 'systemd');
+      mkdirSync(systemdDir, { recursive: true });
+
+      const cpampDir = path.join(targetHome, 'data/runtime/cpamp');
+      const slotsDir = path.join(cpampDir, 'slots');
+      const snapDir = extras.snapshotDir ? path.join(targetHome, 'data', extras.snapshotDir) : path.join(targetHome, 'data/pre-migrate-snap');
+      mkdirSync(path.join(slotsDir, 'v2.0.0-beta.2/bin'), { recursive: true });
+      mkdirSync(path.join(slotsDir, 'v2.0.0-beta.3/bin'), { recursive: true });
+      mkdirSync(snapDir, { recursive: true });
+      writeFileSync(path.join(slotsDir, 'v2.0.0-beta.2/bin/marker'), 'slot-beta2', { mode: 0o444 });
+      chmodSync(path.join(slotsDir, 'v2.0.0-beta.2/bin'), 0o555);
+      writeFileSync(path.join(slotsDir, 'v2.0.0-beta.3/bin/marker'), 'slot-beta3');
+      writeFileSync(path.join(snapDir, 'manifest.json'), '{"snapshot":"keep"}\n');
+
+      const slotStatePath = path.join(cpampDir, 'slot-state.json');
+      const finalStateDoc = {
+        schema_version: 1,
+        previous_slot: '',
+        base_version_at_switch: targetVersion,
+        trial_id: '',
+        snapshot_dir: snapDir,
+        schema_generation: 1,
+        previous_schema_generation: 1,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        updated_at: '2026-12-21T00:00:00Z',
+        ...slotStateDoc,
+      };
+      if (extras.symlinkSlotState) {
+        // Place a symlink at slot-state.json pointing at a real state document
+        // stored elsewhere in the target home.
+        const realStatePath = path.join(targetHome, 'data/real-slot-state.json');
+        writeFileSync(realStatePath, JSON.stringify(finalStateDoc, null, 2) + '\n', { mode: 0o600 });
+        symlinkSync(realStatePath, slotStatePath);
+      } else {
+        writeFileSync(slotStatePath, JSON.stringify(finalStateDoc, null, 2) + '\n', { mode: 0o600 });
+      }
+
+      const rawEnv = await buildPortEnv(targetHome, {
+        CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+      });
+      const { _ports: _ports, ...env } = rawEnv;
+      const res = spawnSync(
+        'bash',
+        [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+        { env, encoding: 'utf8' }
+      );
+      return { res, targetHome, slotStatePath, slotsDir, snapDir, bundleDir };
+    };
+
+    const assertTrialRefusedWithoutSwap = ({ res, targetHome, slotStatePath, slotsDir, snapDir, bundleDir }, expectedBundleVersion) => {
+      assert.notEqual(res.status, 0, `expected cpampctl upgrade to fail closed on unfinished trial (${expectedBundleVersion})`);
+      assert.match(res.stderr, /unfinished slot trial v2\.0\.0-beta\.3/);
+      assert.match(res.stderr, new RegExp(`cpamp restore-pre-migrate --snapshot-dir ${snapDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} --confirm`));
+      // Target home must be intact: no provenance change and no stale temp dirs.
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+      const keptState = JSON.parse(readFileSync(slotStatePath, 'utf8'));
+      assert.equal(keptState.state, 'trial');
+      assert.equal(keptState.active_slot, 'v2.0.0-beta.3');
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.2')), true);
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.3')), true);
+      assert.equal(readFileSync(path.join(snapDir, 'manifest.json'), 'utf8'), '{"snapshot":"keep"}\n');
+      assert.equal(existsSync(path.join(targetHome, '.upgrade.lock')), false);
+      assert.equal(existsSync(path.join(bundleDir, 'bin/cpamp')), true);
+    };
+
+    // 1a. state=trial + Base>=Slot -> fails closed before swap, preserving targetHome, slot-state.json, slots/, and snapshot
+    {
+      const scenario = await runUpgradeScenario(
+        { state: 'trial', active_slot: 'v2.0.0-beta.2', trial_id: 'trial-nl02-1' },
+        'v2.0.0-beta.1',
+        'v2.0.0-beta.2'
+      );
+      const { res, targetHome, slotStatePath, slotsDir, snapDir } = scenario;
+      assert.notEqual(res.status, 0, 'expected cpampctl upgrade to fail closed on unfinished trial');
+      assert.match(res.stderr, /unfinished slot trial v2\.0\.0-beta\.2/);
+      assert.match(res.stderr, new RegExp(`cpamp restore-pre-migrate --snapshot-dir ${snapDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} --confirm`));
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+      const keptState = JSON.parse(readFileSync(slotStatePath, 'utf8'));
+      assert.equal(keptState.state, 'trial');
+      assert.equal(keptState.active_slot, 'v2.0.0-beta.2');
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.2')), true);
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.3')), true);
+      assert.equal(readFileSync(path.join(snapDir, 'manifest.json'), 'utf8'), '{"snapshot":"keep"}\n');
+      assert.equal(existsSync(path.join(targetHome, '.upgrade.lock')), false);
+      chmodSync(path.join(slotsDir, 'v2.0.0-beta.2/bin'), 0o755);
+    }
+
+    // 1b. state=trial + staged bundle version < active_slot (v2.0.0-beta.2 < v2.0.0-beta.3) -> still fails closed unconditionally
+    {
+      const scenario = await runUpgradeScenario(
+        { state: 'trial', active_slot: 'v2.0.0-beta.3', trial_id: 'trial-nl02-lower' },
+        'v2.0.0-beta.1',
+        'v2.0.0-beta.2'
+      );
+      assertTrialRefusedWithoutSwap(scenario, 'v2.0.0-beta.2');
+      chmodSync(path.join(scenario.slotsDir, 'v2.0.0-beta.2/bin'), 0o755);
+    }
+
+    // 1c. state=trial + non-SemVer staged bundle version (dev) -> fails closed unconditionally
+    {
+      const scenario = await runUpgradeScenario(
+        { state: 'trial', active_slot: 'v2.0.0-beta.3', trial_id: 'trial-nl02-devbundle' },
+        'v2.0.0-beta.1',
+        'dev'
+      );
+      assertTrialRefusedWithoutSwap(scenario, 'dev');
+      chmodSync(path.join(scenario.slotsDir, 'v2.0.0-beta.2/bin'), 0o755);
+    }
+
+    // 2. state=recovery_required + Base>=Slot -> fails closed before swap, preserving targetHome, slot-state.json, slots/, and snapshot
+    {
+      const { res, targetHome, slotStatePath, slotsDir, snapDir } = await runUpgradeScenario(
+        { state: 'recovery_required', active_slot: 'v2.0.0-beta.2', last_failure_code: 'snapshot_restore_failed' },
+        'v2.0.0-beta.1',
+        'v2.0.0-beta.2'
+      );
+      assert.notEqual(res.status, 0, 'expected cpampctl upgrade to fail closed on recovery_required');
+      assert.match(res.stderr, /recovery_required for slot v2\.0\.0-beta\.2/);
+      assert.match(res.stderr, new RegExp(`cpamp restore-pre-migrate --snapshot-dir ${snapDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} --confirm`));
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+      const keptState = JSON.parse(readFileSync(slotStatePath, 'utf8'));
+      assert.equal(keptState.state, 'recovery_required');
+      assert.equal(keptState.active_slot, 'v2.0.0-beta.2');
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.2')), true);
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.3')), true);
+      assert.equal(readFileSync(path.join(snapDir, 'manifest.json'), 'utf8'), '{"snapshot":"keep"}\n');
+      assert.equal(existsSync(path.join(targetHome, '.upgrade.lock')), false);
+      chmodSync(path.join(slotsDir, 'v2.0.0-beta.2/bin'), 0o755);
+    }
+
+    // 3. state=committed + Base>=Slot -> resets slot-state.json to none and prunes superseded slots/v*
+    {
+      const { res, targetHome, slotStatePath, slotsDir } = await runUpgradeScenario(
+        { state: 'committed', active_slot: 'v2.0.0-beta.2', snapshot_dir: '' },
+        'v2.0.0-beta.1',
+        'v2.0.0-beta.2'
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.2');
+      const updatedState = JSON.parse(readFileSync(slotStatePath, 'utf8'));
+      assert.equal(updatedState.state, 'none');
+      assert.equal(updatedState.active_slot, '');
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.2')), false);
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.3')), true);
+    }
+
+    // 4. Symlinked slot-state.json fails closed before stopping services or swapping any file
+    {
+      const scenario = await runUpgradeScenario(
+        { state: 'committed', active_slot: 'v2.0.0-beta.2', snapshot_dir: '' },
+        'v2.0.0-beta.1',
+        'v2.0.0-beta.2',
+        { symlinkSlotState: true }
+      );
+      const { res, targetHome, slotsDir, snapDir, bundleDir } = scenario;
+      assert.notEqual(res.status, 0, 'expected cpampctl upgrade to fail closed on symlinked slot-state.json');
+      assert.match(res.stderr, /Refusing upgrade: slot-state path is a symlink/);
+      assert.equal(lstatSync(scenario.slotStatePath).isSymbolicLink(), true);
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.2')), true);
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.3')), true);
+      assert.equal(readFileSync(path.join(snapDir, 'manifest.json'), 'utf8'), '{"snapshot":"keep"}\n');
+      assert.equal(existsSync(path.join(targetHome, '.upgrade.lock')), false);
+      assert.equal(existsSync(path.join(bundleDir, 'bin/cpamp')), true);
+      chmodSync(path.join(slotsDir, 'v2.0.0-beta.2/bin'), 0o755);
+    }
+
+    // 5. snapshot_dir containing a single quote is POSIX-shell-quoted correctly (Bash 3.2 compatible)
+    {
+      const scenario = await runUpgradeScenario(
+        { state: 'trial', active_slot: 'v2.0.0-beta.3', trial_id: 'trial-nl02-quote' },
+        'v2.0.0-beta.1',
+        'v2.0.0-beta.2',
+        { snapshotDir: "it's-snap" }
+      );
+      const { res, snapDir } = scenario;
+      assert.notEqual(res.status, 0, 'expected cpampctl upgrade to fail closed on unfinished trial with quoted snapshot_dir');
+      assert.match(res.stderr, /unfinished slot trial v2\.0\.0-beta\.3/);
+      const expectedQuoted = `'${snapDir.replace(/'/g, `'\\''`)}'`;
+      assert.ok(
+        res.stderr.includes(`cpamp restore-pre-migrate --snapshot-dir ${expectedQuoted} --confirm`),
+        `expected stderr to include ${expectedQuoted}, got: ${res.stderr}`
+      );
+      assert.equal(JSON.parse(readFileSync(scenario.slotStatePath, 'utf8')).state, 'trial');
+      assert.equal(existsSync(path.join(scenario.targetHome, '.upgrade.lock')), false);
+      chmodSync(path.join(scenario.slotsDir, 'v2.0.0-beta.2/bin'), 0o755);
+    }
+
+    // 6. H2 / R2-M1: Explicit journal path with literal './' segment, relative override, bare filename journal,
+    // and installed-unit vs caller-override divergence match Go runtime root and catch unfinished trial
+    for (const overrideCase of [
+      {
+        name: 'journal_with_dot_segment',
+        makeEnv: (targetHome) => ({
+          CPAMP_RUNTIME_JOURNAL_PATH: `${targetHome}/data/runtime/supervisor/./operations.sqlite`,
+        }),
+        slotStateRel: 'data/runtime/cpamp/slot-state.json',
+      },
+      {
+        name: 'relative_journal_path',
+        makeEnv: () => ({
+          CPAMP_RUNTIME_JOURNAL_PATH: 'data/runtime/supervisor/operations.sqlite',
+        }),
+        slotStateRel: 'data/runtime/cpamp/slot-state.json',
+      },
+      {
+        name: 'bare_filename_relative_journal_path',
+        makeEnv: () => ({
+          CPAMP_RUNTIME_JOURNAL_PATH: 'operations.sqlite',
+        }),
+        slotStateRel: 'cpamp/slot-state.json',
+      },
+      {
+        name: 'relative_runtime_data_dir',
+        makeEnv: () => ({
+          CPAMP_RUNTIME_DATA_DIR: 'data/./runtime',
+        }),
+        slotStateRel: 'data/runtime/cpamp/slot-state.json',
+      },
+    ]) {
+      const baseDir = makeTempDir(`cpamp-upgrade-h2-${overrideCase.name}-`);
+      const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+      const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+      const systemdDir = path.join(baseDir, 'systemd');
+      mkdirSync(systemdDir, { recursive: true });
+      const slotStateFullPath = path.join(targetHome, overrideCase.slotStateRel);
+      mkdirSync(path.dirname(slotStateFullPath), { recursive: true });
+      writeFileSync(
+        slotStateFullPath,
+        JSON.stringify({
+          schema_version: 1,
+          state: 'trial',
+          active_slot: 'v2.0.0-beta.3',
+          base_version_at_switch: 'v2.0.0-beta.1',
+          snapshot_dir: '',
+        }) + '\n',
+        { mode: 0o600 }
+      );
+      const rawEnv = await buildPortEnv(targetHome, {
+        CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+        ...overrideCase.makeEnv(targetHome),
+      });
+      const { _ports: _ports, ...env } = rawEnv;
+      const res = spawnSync(
+        'bash',
+        [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+        { env, encoding: 'utf8' }
+      );
+      assert.notEqual(res.status, 0, `${overrideCase.name} must resolve canonical runtime root and refuse unfinished trial`);
+      assert.match(res.stderr, /unfinished slot trial v2\.0\.0-beta\.3/);
+      assert.match(res.stderr, /refusing before stopping services or modifying installation files/);
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+    }
+
+    // 6b. R2-M1: Installed systemd unit runtime root with unfinished trial is still checked even when caller overrides CPAMP_RUNTIME_DATA_DIR
+    {
+      const baseDir = makeTempDir('cpamp-upgrade-r2m1-inst-unit-');
+      const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+      const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+      const systemdDir = path.join(baseDir, 'systemd');
+      mkdirSync(systemdDir, { recursive: true });
+      const installedRtDir = path.join(baseDir, 'installed-runtime');
+      const callerRtDir = path.join(baseDir, 'caller-empty-runtime');
+      mkdirSync(path.join(installedRtDir, 'cpamp'), { recursive: true });
+      mkdirSync(callerRtDir, { recursive: true });
+      writeFileSync(
+        path.join(installedRtDir, 'cpamp/slot-state.json'),
+        JSON.stringify({
+          schema_version: 1,
+          state: 'trial',
+          active_slot: 'v2.0.0-beta.3',
+          base_version_at_switch: 'v2.0.0-beta.1',
+          snapshot_dir: '',
+        }) + '\n',
+        { mode: 0o600 }
+      );
+      writeFileSync(
+        path.join(systemdDir, 'cpamp.service'),
+        `[Service]\nWorkingDirectory=${targetHome}\nExecStart=${targetHome}/bin/cpamp-native-launcher\nEnvironment="CPAMP_RUNTIME_DATA_DIR=${installedRtDir}"\n`
+      );
+      const rawEnv = await buildPortEnv(targetHome, {
+        CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+        CPAMP_RUNTIME_DATA_DIR: callerRtDir,
+      });
+      const { _ports: _ports, ...env } = rawEnv;
+      const res = spawnSync(
+        'bash',
+        [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+        { env, encoding: 'utf8' }
+      );
+      assert.notEqual(res.status, 0, 'installed unit runtime root trial must fail closed even when caller overrides CPAMP_RUNTIME_DATA_DIR');
+      assert.match(res.stderr, /unfinished slot trial v2\.0\.0-beta\.3/);
+    }
+    // 7. H3: Strict JSON validation rejects truncated/malformed JSON and duplicate keys, and handles multiline + escaped quotes (both python3 and node fallback)
+    {
+      const runRawSlotState = async (rawJson, extraEnv = {}) => {
+        const baseDir = makeTempDir('cpamp-upgrade-h3-');
+        const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+        const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+        const systemdDir = path.join(baseDir, 'systemd');
+        mkdirSync(systemdDir, { recursive: true });
+        const cpampDir = path.join(targetHome, 'data/runtime/cpamp');
+        mkdirSync(cpampDir, { recursive: true });
+        writeFileSync(path.join(cpampDir, 'slot-state.json'), rawJson, { mode: 0o600 });
+        const rawEnv = await buildPortEnv(targetHome, {
+          CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+          ...extraEnv,
+        });
+        const { _ports: _ports, ...env } = rawEnv;
+        const res = spawnSync(
+          'bash',
+          [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+          { env, encoding: 'utf8' }
+        );
+        return { res, targetHome };
+      };
+
+      // Build a PATH that hides python3 while keeping node and standard POSIX tools so we also exercise the Node fallback parser.
+      const nodeOnlyPathDir = makeTempDir('cpamp-node-only-path-');
+      const noParserPathDir = makeTempDir('cpamp-no-parser-path-');
+      const nodeBin = process.execPath;
+      symlinkSync(nodeBin, path.join(nodeOnlyPathDir, 'node'));
+      for (const tool of [
+        'bash', 'sh', 'dirname', 'basename', 'mkdir', 'rm', 'cp', 'mv', 'chmod', 'chown',
+        'find', 'sed', 'awk', 'head', 'tail', 'tr', 'cat', 'date', 'id', 'uname', 'ps',
+        'kill', 'grep', 'sort', 'uniq', 'wc', 'env', 'ls', 'ln', 'touch', 'od', 'stat',
+        'mktemp', 'readlink', 'realpath', 'cut', 'sleep', 'printf', 'test', 'dd',
+      ]) {
+        const found = spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim();
+        if (found && existsSync(found)) {
+          try { symlinkSync(found, path.join(nodeOnlyPathDir, tool)); } catch {}
+          try { symlinkSync(found, path.join(noParserPathDir, tool)); } catch {}
+        }
+      }
+
+      for (const parserEnv of [{ label: 'default', env: {} }, { label: 'node-fallback', env: { PATH: nodeOnlyPathDir } }]) {
+        // Truncated JSON -> fails closed
+        const trunc = await runRawSlotState('{"schema_version": 1, "state": "committed", "active_slot": "v2.0.0-beta.2"', parserEnv.env);
+        assert.notEqual(trunc.res.status, 0, `${parserEnv.label}: truncated JSON must fail closed`);
+        assert.match(trunc.res.stderr, /malformed or invalid slot-state\.json/);
+
+        // Duplicate keys ("committed" first, "trial" second) -> fails closed
+        const dup = await runRawSlotState(
+          '{"schema_version":1,"state":"committed","state":"trial","active_slot":"v2.0.0-beta.2"}',
+          parserEnv.env
+        );
+        assert.notEqual(dup.res.status, 0, `${parserEnv.label}: duplicate JSON keys must fail closed`);
+        assert.match(dup.res.stderr, /duplicate JSON key/);
+
+        // Case-variant duplicate keys ("state": "committed", "State": "trial") -> fails closed
+        const ciDup = await runRawSlotState(
+          '{"schema_version":1,"state":"committed","State":"trial","active_slot":"v2.0.0-beta.2"}',
+          parserEnv.env
+        );
+        assert.notEqual(ciDup.res.status, 0, `${parserEnv.label}: case-variant duplicate JSON keys must fail closed`);
+        assert.match(ciDup.res.stderr, /duplicate JSON key/);
+
+        // Unrecognized field -> fails closed
+        const unknownField = await runRawSlotState(
+          '{"schema_version":1,"state":"committed","active_slot":"v2.0.0-beta.2","extra_field":"x"}',
+          parserEnv.env
+        );
+        assert.notEqual(unknownField.res.status, 0, `${parserEnv.label}: unrecognized field must fail closed`);
+        assert.match(unknownField.res.stderr, /unrecognized slot-state field/);
+
+        // Invalid active_slot (numeric prerelease leading zero / non-canonical) -> fails closed
+        const badSlot = await runRawSlotState(
+          '{"schema_version":1,"state":"committed","active_slot":"v2.0.0-01"}',
+          parserEnv.env
+        );
+        assert.notEqual(badSlot.res.status, 0, `${parserEnv.label}: invalid active_slot must fail closed`);
+        assert.match(badSlot.res.stderr, /invalid active_slot/);
+
+        // Provenance.json case-variant duplicate ("version" + "Version") and wrong-case ("Version" only) -> fails closed
+        for (const provCase of [
+          { name: 'ci_dup_version', raw: '{"version":"v2.0.0-beta.2","Version":"v2.0.0-beta.1"}\n' },
+          { name: 'wrong_case_version', raw: '{"Version":"v2.0.0-beta.2"}\n' },
+        ]) {
+          const baseDir = makeTempDir(`cpamp-upgrade-prov-${provCase.name}-`);
+          const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+          const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+          const systemdDir = path.join(baseDir, 'systemd');
+          mkdirSync(systemdDir, { recursive: true });
+          writeFileSync(path.join(bundleDir, 'share/cpamp/provenance.json'), provCase.raw);
+          const rawEnv = await buildPortEnv(targetHome, {
+            CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+            ...parserEnv.env,
+          });
+          const { _ports: _ports, ...env } = rawEnv;
+          const provRes = spawnSync(
+            'bash',
+            [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+            { env, encoding: 'utf8' }
+          );
+          assert.notEqual(provRes.status, 0, `${parserEnv.label}/${provCase.name}: malformed provenance.json must fail closed before swap`);
+          assert.match(provRes.stderr, /malformed or invalid staged provenance\.json/);
+          assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+        }
+
+        // R3-M5: Prototype keys ("constructor", "toString") and out-of-range ints rejected in BOTH Python and Node
+        for (const r3m5Case of [
+          {
+            name: 'constructor_proto_key',
+            raw: '{"schema_version":1,"state":"committed","active_slot":"v2.0.0-beta.2","constructor":{}}\n',
+            pattern: /unrecognized slot-state field/,
+          },
+          {
+            name: 'toString_proto_key',
+            raw: '{"schema_version":1,"state":"committed","active_slot":"v2.0.0-beta.2","toString":"x"}\n',
+            pattern: /unrecognized slot-state field/,
+          },
+          {
+            name: 'overflowing_int',
+            raw: '{"schema_version":1,"state":"committed","active_slot":"v2.0.0-beta.2","trial_boot_count":99999999999999999999}\n',
+            pattern: /must be integer in range 0\.\.2147483647/,
+          },
+          {
+            name: 'negative_int',
+            raw: '{"schema_version":1,"state":"committed","active_slot":"v2.0.0-beta.2","trial_boot_count":-1}\n',
+            pattern: /must be integer in range 0\.\.2147483647/,
+          },
+        ]) {
+          const r3m5Res = await runRawSlotState(r3m5Case.raw, parserEnv.env);
+          assert.notEqual(r3m5Res.res.status, 0, `${parserEnv.label}/${r3m5Case.name} must fail closed`);
+          assert.match(r3m5Res.res.stderr, r3m5Case.pattern);
+        }
+
+        // R3-M4: Provenance version contract parity with Go readBaseVersionFromProvenance in BOTH Python and Node
+        for (const badProvVer of ['unknown', 'v2.0', '1.2', 'v2.0.0-01']) {
+          const baseDir = makeTempDir(`cpamp-upgrade-r3m4-badprov-`);
+          const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+          const bundleDir = createBundleDir(baseDir, 'bundle', badProvVer);
+          const systemdDir = path.join(baseDir, 'systemd');
+          mkdirSync(systemdDir, { recursive: true });
+          const rawEnv = await buildPortEnv(targetHome, {
+            CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+            ...parserEnv.env,
+          });
+          const { _ports: _ports, ...env } = rawEnv;
+          const badProvRes = spawnSync(
+            'bash',
+            [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+            { env, encoding: 'utf8' }
+          );
+          assert.notEqual(badProvRes.status, 0, `${parserEnv.label}/version=${badProvVer}: invalid provenance version must fail closed`);
+          assert.match(badProvRes.stderr, /invalid provenance version/);
+          assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+        }
+        {
+          // Valid non-SemVer build label "dev" must be accepted in BOTH Python and Node when no slot-state blocks it
+          const baseDir = makeTempDir('cpamp-upgrade-r3m4-devprov-');
+          const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+          const bundleDir = createBundleDir(baseDir, 'bundle', 'dev');
+          const systemdDir = path.join(baseDir, 'systemd');
+          mkdirSync(systemdDir, { recursive: true });
+          const rawEnv = await buildPortEnv(targetHome, {
+            CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+            ...parserEnv.env,
+          });
+          const { _ports: _ports, ...env } = rawEnv;
+          const devProvRes = spawnSync(
+            'bash',
+            [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+            { env, encoding: 'utf8' }
+          );
+          assert.equal(devProvRes.status, 0, `${parserEnv.label}/version=dev must be accepted: ${devProvRes.stderr}`);
+          assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'dev');
+        }
+
+        // R3-M1: Exact 0600 mode on slot-state.json and non-group/world-writable cpamp/ enforced in BOTH Python and Node
+        {
+          const baseDir = makeTempDir('cpamp-upgrade-r3m1-mode0644-');
+          const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+          const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+          const systemdDir = path.join(baseDir, 'systemd');
+          mkdirSync(systemdDir, { recursive: true });
+          const cpampDir = path.join(targetHome, 'data/runtime/cpamp');
+          mkdirSync(cpampDir, { recursive: true, mode: 0o700 });
+          const stPath = path.join(cpampDir, 'slot-state.json');
+          writeFileSync(
+            stPath,
+            JSON.stringify({ schema_version: 1, state: 'committed', active_slot: 'v2.0.0-beta.2', snapshot_dir: '' }) + '\n',
+            { mode: 0o644 }
+          );
+          chmodSync(stPath, 0o644);
+          const rawEnv = await buildPortEnv(targetHome, {
+            CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+            ...parserEnv.env,
+          });
+          const { _ports: _ports, ...env } = rawEnv;
+          const modeRes = spawnSync(
+            'bash',
+            [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+            { env, encoding: 'utf8' }
+          );
+          assert.notEqual(modeRes.status, 0, `${parserEnv.label}: 0644 slot-state.json must fail closed`);
+          assert.match(modeRes.stderr, /must have exact mode 0600/);
+        }
+        {
+          const baseDir = makeTempDir('cpamp-upgrade-r3m1-cpamp0777-');
+          const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+          const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+          const systemdDir = path.join(baseDir, 'systemd');
+          mkdirSync(systemdDir, { recursive: true });
+          const cpampDir = path.join(targetHome, 'data/runtime/cpamp');
+          mkdirSync(cpampDir, { recursive: true });
+          chmodSync(cpampDir, 0o777);
+          const stPath = path.join(cpampDir, 'slot-state.json');
+          writeFileSync(
+            stPath,
+            JSON.stringify({ schema_version: 1, state: 'committed', active_slot: 'v2.0.0-beta.2', snapshot_dir: '' }) + '\n',
+            { mode: 0o600 }
+          );
+          chmodSync(stPath, 0o600);
+          try {
+            const rawEnv = await buildPortEnv(targetHome, {
+              CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+              ...parserEnv.env,
+            });
+            const { _ports: _ports, ...env } = rawEnv;
+            const dirRes = spawnSync(
+              'bash',
+              [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+              { env, encoding: 'utf8' }
+            );
+            assert.notEqual(dirRes.status, 0, `${parserEnv.label}: group/world-writable cpamp/ must fail closed`);
+            assert.match(dirRes.stderr, /cpamp directory must not be group\/world writable/);
+          } finally {
+            chmodSync(cpampDir, 0o700);
+          }
+        }
+
+        // Multiline JSON + escaped quotes in snapshot_dir -> decodes accurately and refuses trial
+        const multi = await runRawSlotState(
+          '{\n  "schema_version": 1,\n  "state":\n    "trial",\n  "active_slot":\n    "v2.0.0-beta.3",\n  "snapshot_dir": "/tmp/snap \\"quoted\\" dir"\n}\n',
+          parserEnv.env
+        );
+        assert.notEqual(multi.res.status, 0, `${parserEnv.label}: multiline trial JSON must fail closed`);
+        assert.match(multi.res.stderr, /unfinished slot trial v2\.0\.0-beta\.3/);
+        assert.ok(
+          multi.res.stderr.includes('/tmp/snap "quoted" dir'),
+          `${parserEnv.label}: expected decoded escaped quote in snapshot_dir, got: ${multi.res.stderr}`
+        );
+      }
+      // Neither python3 nor node available when slot-state.json EXISTS -> must fail closed (never fall back to regex sed|head)
+      const noParser = await runRawSlotState(
+        '{"schema_version":1,"state":"committed","active_slot":"v2.0.0-beta.2","snapshot_dir":""}\n',
+        { PATH: noParserPathDir }
+      );
+      assert.notEqual(noParser.res.status, 0, 'missing both python3 and node must fail closed when slot-state.json exists');
+      assert.match(noParser.res.stderr, /strict JSON parser unavailable/);
+
+      // R2-M2: Neither python3 nor node available when slot-state.json is ABSENT -> clean upgrade succeeds with zero rollback!
+      {
+        const baseDir = makeTempDir('cpamp-upgrade-r2m2-no-parser-clean-');
+        const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+        const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+        const systemdDir = path.join(baseDir, 'systemd');
+        mkdirSync(systemdDir, { recursive: true });
+        const rawEnv = await buildPortEnv(targetHome, {
+          CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+          PATH: noParserPathDir,
+        });
+        const { _ports: _ports, ...env } = rawEnv;
+        const cleanRes = spawnSync(
+          'bash',
+          [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+          { env, encoding: 'utf8' }
+        );
+        assert.equal(cleanRes.status, 0, `clean upgrade without slot-state.json must succeed without python3/node: ${cleanRes.stderr}`);
+        assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.2');
+      }
+    }
+
+    // 8. M2: Symlinked runtime root and unreadable runtime directory fail closed
+    {
+      // 8a. Symlinked runtime root
+      const baseDir1 = makeTempDir('cpamp-upgrade-m2-symlink-rt-');
+      const targetHome1 = createBundleDir(baseDir1, 'target', 'v2.0.0-beta.1');
+      const bundleDir1 = createBundleDir(baseDir1, 'bundle', 'v2.0.0-beta.2');
+      const systemdDir1 = path.join(baseDir1, 'systemd');
+      mkdirSync(systemdDir1, { recursive: true });
+      const outsideRt = path.join(baseDir1, 'outside-runtime');
+      mkdirSync(path.join(outsideRt, 'cpamp'), { recursive: true });
+      mkdirSync(path.join(targetHome1, 'data'), { recursive: true });
+      rmSync(path.join(targetHome1, 'data/runtime'), { recursive: true, force: true });
+      symlinkSync(outsideRt, path.join(targetHome1, 'data/runtime'));
+      const rawEnv1 = await buildPortEnv(targetHome1, { CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1' });
+      const { _ports: _p1, ...env1 } = rawEnv1;
+      const res1 = spawnSync(
+        'bash',
+        [path.join(bundleDir1, 'cpampctl'), 'upgrade', '--home', targetHome1, '--unit-dir', systemdDir1, '--no-systemctl', '--no-restart'],
+        { env: env1, encoding: 'utf8' }
+      );
+      assert.notEqual(res1.status, 0, 'symlinked runtime root must fail closed');
+      assert.match(res1.stderr, /runtime path component is a symlink/);
+
+      // 8b. Unreadable runtime directory (skip only when running as root uid 0)
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const baseDir2 = makeTempDir('cpamp-upgrade-m2-unreadable-rt-');
+        const targetHome2 = createBundleDir(baseDir2, 'target', 'v2.0.0-beta.1');
+        const bundleDir2 = createBundleDir(baseDir2, 'bundle', 'v2.0.0-beta.2');
+        const systemdDir2 = path.join(baseDir2, 'systemd');
+        mkdirSync(systemdDir2, { recursive: true });
+        const rtDir2 = path.join(targetHome2, 'data/runtime');
+        mkdirSync(path.join(rtDir2, 'cpamp'), { recursive: true });
+        chmodSync(rtDir2, 0o000);
+        try {
+          const rawEnv2 = await buildPortEnv(targetHome2, { CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1' });
+          const { _ports: _p2, ...env2 } = rawEnv2;
+          const res2 = spawnSync(
+            'bash',
+            [path.join(bundleDir2, 'cpampctl'), 'upgrade', '--home', targetHome2, '--unit-dir', systemdDir2, '--no-systemctl', '--no-restart'],
+            { env: env2, encoding: 'utf8' }
+          );
+          assert.notEqual(res2.status, 0, 'unreadable runtime directory must fail closed');
+          assert.match(res2.stderr, /not readable or searchable/);
+        } finally {
+          chmodSync(rtDir2, 0o755);
+        }
+      }
+    }
+
+    // 9. L1: State mutating to trial during systemctl stop is caught by second preflight with phase-aware post_stop message and clean EXIT trap
+    {
+      const baseDir = makeTempDir('cpamp-upgrade-l1-poststop-');
+      const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+      const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+      const systemdDir = path.join(baseDir, 'systemd');
+      mkdirSync(systemdDir, { recursive: true });
+      const unitPath = path.join(systemdDir, 'cpamp.service');
+      writeFileSync(
+        unitPath,
+        `[Service]\nWorkingDirectory=${targetHome}\nExecStart=${targetHome}/bin/cpamp-native-launcher\n`
+      );
+      const cpampDir = path.join(targetHome, 'data/runtime/cpamp');
+      mkdirSync(cpampDir, { recursive: true });
+      const slotStatePath = path.join(cpampDir, 'slot-state.json');
+      writeFileSync(
+        slotStatePath,
+        JSON.stringify({ schema_version: 1, state: 'committed', active_slot: 'v2.0.0-beta.2', snapshot_dir: '' }) + '\n',
+        { mode: 0o600 }
+      );
+
+      const stateMarker = path.join(baseDir, 'unit-stopped');
+      const fakeSystemctl = path.join(baseDir, 'fake-systemctl');
+      writeFileSync(
+        fakeSystemctl,
+        [
+          '#!/usr/bin/env bash',
+          'set -euo pipefail',
+          'cmd="${1:-}"',
+          'case "${cmd}" in',
+          '  show)',
+          `    if [ -f "${stateMarker}" ]; then`,
+          '      printf "loaded\\ninactive\\ndead\\n"',
+          '    else',
+          '      printf "loaded\\nactive\\nrunning\\n"',
+          '    fi',
+          '    exit 0',
+          '    ;;',
+          '  is-active)',
+          `    if [ -f "${stateMarker}" ]; then echo inactive; exit 3; else echo active; exit 0; fi`,
+          '    ;;',
+          '  stop)',
+          `    touch "${stateMarker}"`,
+          `    cat >"${slotStatePath}" <<'JSON'`,
+          '{"schema_version":1,"state":"trial","active_slot":"v2.0.0-beta.3","snapshot_dir":""}',
+          'JSON',
+          '    exit 0',
+          '    ;;',
+          '  *)',
+          '    exit 0',
+          '    ;;',
+          'esac',
+          '',
+        ].join('\n'),
+        { mode: 0o755 }
+      );
+      chmodSync(fakeSystemctl, 0o755);
+
+      const rawEnv = await buildPortEnv(targetHome, {
+        CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+        CPAMP_SYSTEMCTL_BIN: fakeSystemctl,
+      });
+      const { _ports: _ports, ...env } = rawEnv;
+      const res = spawnSync(
+        'bash',
+        [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-restart'],
+        { env, encoding: 'utf8' }
+      );
+      assert.notEqual(res.status, 0, 'second preflight must fail closed when state transitions to trial during stop');
+      assert.match(res.stderr, /unfinished slot trial v2\.0\.0-beta\.3/);
+      assert.match(res.stderr, /services were already stopped for quiescence; installation files were NOT replaced and the previously running service remains stopped pending manual recovery/);
+      // Target home binaries/provenance remain untouched, and EXIT trap cleans .upgrade.lock & .upgrade-stage.*
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+      assert.equal(existsSync(path.join(targetHome, '.upgrade.lock')), false);
+      assert.equal(readdirSync(targetHome).filter((n) => n.startsWith('.upgrade-stage.')).length, 0);
+    }
+
+    // 10. R2-H5: Symlinked ancestor above external CPAMP_RUNTIME_DATA_DIR and external CPAMP_DATA_DIR fails closed
+    for (const extCase of [
+      { name: 'external_runtime_data_dir', envKey: 'CPAMP_RUNTIME_DATA_DIR', leaf: 'runtime' },
+      { name: 'external_data_dir', envKey: 'CPAMP_DATA_DIR', leaf: 'data' },
+    ]) {
+      const baseDir = makeTempDir(`cpamp-upgrade-r2h5-${extCase.name}-`);
+      const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+      const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+      const systemdDir = path.join(baseDir, 'systemd');
+      mkdirSync(systemdDir, { recursive: true });
+      const realRoot = path.join(baseDir, 'real-external-root');
+      const symlinkAncestor = path.join(baseDir, 'cpamp-alias');
+      mkdirSync(path.join(realRoot, extCase.leaf, 'cpamp'), { recursive: true });
+      symlinkSync(realRoot, symlinkAncestor);
+      const rawEnv = await buildPortEnv(targetHome, {
+        CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+        [extCase.envKey]: path.join(symlinkAncestor, extCase.leaf),
+      });
+      const { _ports: _ports, ...env } = rawEnv;
+      const res = spawnSync(
+        'bash',
+        [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+        { env, encoding: 'utf8' }
+      );
+      assert.notEqual(res.status, 0, `${extCase.name} with symlinked ancestor must fail closed`);
+      assert.match(res.stderr, /runtime path component is a symlink/);
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+    }
+
+    // 11. R2-M4: Unsearchable (chmod 000) .upgrade.lock directory fails closed in cpamp-native-launcher (non-root)
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const baseDir = makeTempDir('cpamp-launcher-r2m4-unsearchable-lock-');
+      const { homeDir } = createMockNativeHome(path.join(baseDir, 'inst'));
+      const lockDir = path.join(homeDir, '.upgrade.lock');
+      mkdirSync(lockDir, { mode: 0o700 });
+      writeFileSync(path.join(lockDir, 'swapping'), `${process.pid}\n`);
+      writeFileSync(path.join(lockDir, 'pid'), `${process.pid}\n`);
+      chmodSync(lockDir, 0o000);
+      try {
+        const rawEnv = await buildPortEnv(homeDir);
+        const { _ports: _ports, ...env } = rawEnv;
+        const launcherRes = spawnSync('bash', [path.join(homeDir, 'bin/cpamp-native-launcher'), '--engine=bash'], {
+          env,
+          encoding: 'utf8',
+        });
+        assert.notEqual(launcherRes.status, 0, 'unsearchable .upgrade.lock must fail closed in cpamp-native-launcher');
+        assert.match(launcherRes.stderr, /upgrade lock directory .* is not searchable/);
+      } finally {
+        chmodSync(lockDir, 0o700);
+      }
+
+      // R3-L1: Searchable-only (chmod 0100) .upgrade.lock allows stat of swapping (absent -> allowed, present -> refused)
+      const baseDir0100 = makeTempDir('cpamp-launcher-r3l1-searchable-lock-');
+      const { homeDir: home0100 } = createMockNativeHome(path.join(baseDir0100, 'inst'));
+      // Remove supervisor executable so the launcher exits immediately right AFTER check_upgrade_swap_lock succeeds.
+      rmSync(path.join(home0100, 'bin/cpamp-runtime-supervisor'), { force: true });
+      const lockDir0100 = path.join(home0100, '.upgrade.lock');
+      mkdirSync(lockDir0100, { mode: 0o700 });
+      chmodSync(lockDir0100, 0o100);
+      try {
+        const rawEnv = await buildPortEnv(home0100);
+        const { _ports: _ports, ...env } = rawEnv;
+        const emptyRes = spawnSync('bash', [path.join(home0100, 'bin/cpamp-native-launcher'), '--engine=bash'], {
+          env,
+          encoding: 'utf8',
+        });
+        assert.doesNotMatch(emptyRes.stderr, /upgrade lock directory .* is not searchable/);
+        assert.doesNotMatch(emptyRes.stderr, /upgrade file swap is in progress/);
+        assert.match(emptyRes.stderr, /Binary for runtime-supervisor is missing or not executable/);
+
+        chmodSync(lockDir0100, 0o700);
+        writeFileSync(path.join(lockDir0100, 'swapping'), `${process.pid}\n`);
+        chmodSync(lockDir0100, 0o100);
+        const swappingRes = spawnSync('bash', [path.join(home0100, 'bin/cpamp-native-launcher'), '--engine=bash'], {
+          env,
+          encoding: 'utf8',
+        });
+        assert.notEqual(swappingRes.status, 0);
+        assert.match(swappingRes.stderr, /upgrade file swap is in progress/);
+      } finally {
+        chmodSync(lockDir0100, 0o700);
+      }
+    }
+
+    // 12. R2-L2 + R3-L2 + R3-M1: Non-canonical slots/v* (including trailing newline) and untrusted slots/ are skipped during prune
+    {
+      const baseDir = makeTempDir('cpamp-upgrade-r2l2-noncanonical-slot-');
+      const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+      const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+      const systemdDir = path.join(baseDir, 'systemd');
+      mkdirSync(systemdDir, { recursive: true });
+      const cpampDir = path.join(targetHome, 'data/runtime/cpamp');
+      const slotsDir = path.join(cpampDir, 'slots');
+      mkdirSync(path.join(slotsDir, 'v2.0.0-beta.2/bin'), { recursive: true });
+      mkdirSync(path.join(slotsDir, 'v2.0.0-beta.2\n/bin'), { recursive: true });
+      mkdirSync(path.join(slotsDir, 'v2.0.0-01/bin'), { recursive: true });
+      mkdirSync(path.join(slotsDir, 'v1.9.0/bin'), { recursive: true });
+      writeFileSync(
+        path.join(cpampDir, 'slot-state.json'),
+        JSON.stringify({ schema_version: 1, state: 'committed', active_slot: 'v2.0.0-beta.2', snapshot_dir: '' }) + '\n',
+        { mode: 0o600 }
+      );
+      const rawEnv = await buildPortEnv(targetHome, { CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1' });
+      const { _ports: _ports, ...env } = rawEnv;
+      const res = spawnSync(
+        'bash',
+        [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+        { env, encoding: 'utf8' }
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.2')), false);
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.2\n')), true, 'slot dir with trailing newline must not be pruned');
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-01')), true, 'non-canonical leading-zero slot dir must not be pruned');
+      assert.equal(existsSync(path.join(slotsDir, 'v1.9.0')), true, 'non-v2 slot dir must not be pruned');
+    }
+    {
+      // R3-M1: Untrusted group/world-writable slots/ directory skips pruning
+      const baseDir = makeTempDir('cpamp-upgrade-r3m1-untrusted-slots-');
+      const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+      const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+      const systemdDir = path.join(baseDir, 'systemd');
+      mkdirSync(systemdDir, { recursive: true });
+      const cpampDir = path.join(targetHome, 'data/runtime/cpamp');
+      const slotsDir = path.join(cpampDir, 'slots');
+      mkdirSync(path.join(slotsDir, 'v2.0.0-beta.2/bin'), { recursive: true });
+      chmodSync(slotsDir, 0o777);
+      writeFileSync(
+        path.join(cpampDir, 'slot-state.json'),
+        JSON.stringify({ schema_version: 1, state: 'committed', active_slot: 'v2.0.0-beta.2', snapshot_dir: '' }) + '\n',
+        { mode: 0o600 }
+      );
+      try {
+        const rawEnv = await buildPortEnv(targetHome, { CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1' });
+        const { _ports: _ports, ...env } = rawEnv;
+        const res = spawnSync(
+          'bash',
+          [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+          { env, encoding: 'utf8' }
+        );
+        assert.equal(res.status, 0, res.stderr);
+        assert.match(res.stderr, /skipping post-install slot pruning/);
+        assert.equal(existsSync(path.join(slotsDir, 'v2.0.0-beta.2')), true, 'untrusted slots/ directory must not be pruned');
+      } finally {
+        chmodSync(slotsDir, 0o700);
+      }
+    }
+
+    // 13. R3-M2: Portable install with caller-overridden CPAMP_RUNTIME_DATA_DIR still catches trial in default ${target_home}/data/runtime;
+    // and base unit direct Environment=CPAMP_RUNTIME_DATA_DIR=... fails closed before stopping services unless mirrored in drop-in/cpamp.env.
+    {
+      const baseDir = makeTempDir('cpamp-upgrade-r3m2-portable-default-rt-');
+      const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+      const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+      const systemdDir = path.join(baseDir, 'systemd');
+      const callerRtDir = path.join(baseDir, 'caller-empty-rt');
+      mkdirSync(systemdDir, { recursive: true });
+      mkdirSync(callerRtDir, { recursive: true });
+      const defaultCpampDir = path.join(targetHome, 'data/runtime/cpamp');
+      mkdirSync(defaultCpampDir, { recursive: true, mode: 0o700 });
+      writeFileSync(
+        path.join(defaultCpampDir, 'slot-state.json'),
+        JSON.stringify({
+          schema_version: 1,
+          state: 'trial',
+          active_slot: 'v2.0.0-beta.3',
+          snapshot_dir: path.join(targetHome, 'data/snapshots/pre-portable'),
+        }) + '\n',
+        { mode: 0o600 }
+      );
+      const rawEnv = await buildPortEnv(targetHome, {
+        CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+        CPAMP_RUNTIME_DATA_DIR: callerRtDir,
+      });
+      const { _ports: _ports, ...env } = rawEnv;
+      const res = spawnSync(
+        'bash',
+        [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+        { env, encoding: 'utf8' }
+      );
+      assert.notEqual(res.status, 0, 'portable install default runtime root trial must fail closed even when caller overrides CPAMP_RUNTIME_DATA_DIR');
+      assert.match(res.stderr, /unfinished slot trial v2\.0\.0-beta\.3/);
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+    }
+    {
+      const baseDir = makeTempDir('cpamp-upgrade-r3m2-direct-unit-rt-env-');
+      const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+      const bundleDir = createBundleDir(baseDir, 'bundle', 'v2.0.0-beta.2');
+      const systemdDir = path.join(baseDir, 'systemd');
+      const customRtDir = path.join(baseDir, 'custom-unit-rt');
+      mkdirSync(systemdDir, { recursive: true });
+      mkdirSync(customRtDir, { recursive: true });
+      writeFileSync(
+        path.join(systemdDir, 'cpamp.service'),
+        `[Service]\nWorkingDirectory=${targetHome}\nExecStart=${targetHome}/bin/cpamp-native-launcher\nEnvironment="CPAMP_RUNTIME_DATA_DIR=${customRtDir}"\n`
+      );
+      const rawEnv = await buildPortEnv(targetHome, { CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1' });
+      const { _ports: _ports, ...env } = rawEnv;
+      const res = spawnSync(
+        'bash',
+        [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+        { env, encoding: 'utf8' }
+      );
+      assert.notEqual(res.status, 0, 'base unit direct Environment=CPAMP_RUNTIME_DATA_DIR must fail closed before stopping services');
+      assert.match(res.stderr, /directly declares CPAMP_RUNTIME_DATA_DIR\/CPAMP_RUNTIME_JOURNAL_PATH/);
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+
+      // When mirrored into a drop-in, the override survives unit refresh and upgrade succeeds.
+      const dropInDir = path.join(systemdDir, 'cpamp.service.d');
+      mkdirSync(dropInDir, { recursive: true });
+      writeFileSync(
+        path.join(dropInDir, '10-runtime.conf'),
+        `[Service]\nEnvironment="CPAMP_RUNTIME_DATA_DIR=${customRtDir}"\n`
+      );
+      const okRes = spawnSync(
+        'bash',
+        [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+        { env, encoding: 'utf8' }
+      );
+      assert.equal(okRes.status, 0, `drop-in-backed runtime override must allow upgrade: ${okRes.stderr}`);
+      assert.equal(JSON.parse(readFileSync(path.join(targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.2');
+    }
+
+    // 14. R3-M3: Committed Base adoption with optional leading 'v' ("2.0.0") and "+build" metadata ("v2.0.0+build.7", "v2.1.0+build.7")
+    for (const baseVer of ['2.0.0', 'v2.0.0+build.7', 'v2.1.0+build.7']) {
+      const baseDir = makeTempDir('cpamp-upgrade-r3m3-base-semver-');
+      const targetHome = createBundleDir(baseDir, 'target', 'v2.0.0-beta.1');
+      const bundleDir = createBundleDir(baseDir, 'bundle', baseVer);
+      const systemdDir = path.join(baseDir, 'systemd');
+      mkdirSync(systemdDir, { recursive: true });
+      const cpampDir = path.join(targetHome, 'data/runtime/cpamp');
+      const slotsDir = path.join(cpampDir, 'slots');
+      mkdirSync(path.join(slotsDir, 'v2.0.0/bin'), { recursive: true });
+      writeFileSync(
+        path.join(cpampDir, 'slot-state.json'),
+        JSON.stringify({ schema_version: 1, state: 'committed', active_slot: 'v2.0.0', snapshot_dir: '' }) + '\n',
+        { mode: 0o600 }
+      );
+      const rawEnv = await buildPortEnv(targetHome, { CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1' });
+      const { _ports: _ports, ...env } = rawEnv;
+      const res = spawnSync(
+        'bash',
+        [path.join(bundleDir, 'cpampctl'), 'upgrade', '--home', targetHome, '--unit-dir', systemdDir, '--no-systemctl', '--no-restart'],
+        { env, encoding: 'utf8' }
+      );
+      assert.equal(res.status, 0, `base version ${baseVer} >= active_slot v2.0.0 must succeed: ${res.stderr}`);
+      const resetState = JSON.parse(readFileSync(path.join(cpampDir, 'slot-state.json'), 'utf8'));
+      assert.equal(resetState.state, 'none', `base version ${baseVer} must reset committed v2.0.0 slot-state to none`);
+      assert.equal(resetState.active_slot, '');
+      assert.equal(existsSync(path.join(slotsDir, 'v2.0.0')), false, `base version ${baseVer} must prune superseded v2.0.0 slot`);
     }
   });
 });
