@@ -2660,7 +2660,11 @@
     "detail_plugin_tab_load_failed": "無法載入外掛分頁",
     "detail_plugin_tab_load_failed_desc": "外掛擴充頁面載入失敗。",
     "runtime_only_reauth_unavailable": "執行階段憑證暫不支援重新認證",
-    "reauth_select_oauth_entry": "此提供方存在多個 OAuth 登入入口，請在 OAuth 頁面手動選擇"
+    "reauth_select_oauth_entry": "此提供方存在多個 OAuth 登入入口，請在 OAuth 頁面手動選擇",
+    "quota_forecast_state_recalibrating": "校準中",
+    "quota_forecast_state_insufficient_evidence": "證據不足",
+    "detail_forecast_state_recalibrating": "提前重置後正在校準，暫不按百分比預測",
+    "detail_forecast_state_insufficient_evidence": "觀測證據不足或未對齊，暫不預測"
   },
   "auth_files": {
     "model_aliases_label": "模型別名",
