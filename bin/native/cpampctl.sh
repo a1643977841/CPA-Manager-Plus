@@ -3631,10 +3631,106 @@ _compare_decimal_digits() {
   fi
 }
 
-# semver_v2_gte returns 0 (true) when SemVer 2.0 version $1 >= $2 (ignoring leading 'v' and '+build').
+_is_valid_semver_ident_list() {
+  local LC_ALL=C
+  local raw="${1:-}"
+  local reject_numeric_leading_zero="${2:-0}"
+  if [ -z "${raw}" ]; then
+    return 1
+  fi
+  case "${raw}" in
+    .* | *. | *..*) return 1 ;;
+  esac
+  local IFS='.'
+  local parts=()
+  read -r -a parts <<<"${raw}"
+  if [ "${#parts[@]}" -eq 0 ]; then
+    return 1
+  fi
+  local part=""
+  for part in "${parts[@]}"; do
+    if [ -z "${part}" ] || ! [[ "${part}" =~ ^[0-9A-Za-z-]+$ ]]; then
+      return 1
+    fi
+    if [ "${reject_numeric_leading_zero}" -eq 1 ] && [[ "${part}" =~ ^[0-9]+$ ]] && [[ "${part}" =~ ^0[0-9]+$ ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# _is_valid_base_semver_v2 matches Go ParseSemVerV2 / NormalizeVersionTag:
+# optional leading 'v', valid SemVer 2.0 core MAJOR.MINOR.PATCH, optional
+# valid SemVer 2.0 prerelease (no leading-zero numeric identifiers), and
+# optional valid SemVer 2.0 '+build' metadata; length <= 128.
+_is_valid_base_semver_v2() {
+  local LC_ALL=C
+  local ver="${1:-}"
+  if [ -z "${ver}" ] || [ "${#ver}" -gt 128 ]; then
+    return 1
+  fi
+  case "${ver}" in
+    *$'\n'* | *[[:space:]]* | *[[:cntrl:]]* | */* | *\\*) return 1 ;;
+  esac
+  local body="${ver}"
+  case "${body}" in
+    v*) body="${body#v}" ;;
+  esac
+  if [ -z "${body}" ]; then
+    return 1
+  fi
+  local build=""
+  if [[ "${body}" == *+* ]]; then
+    build="${body#*+}"
+    body="${body%%+*}"
+    _is_valid_semver_ident_list "${build}" 0 || return 1
+  fi
+  local pre=""
+  if [[ "${body}" == *-* ]]; then
+    pre="${body#*-}"
+    body="${body%%-*}"
+    _is_valid_semver_ident_list "${pre}" 1 || return 1
+  fi
+  if ! [[ "${body}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# _is_valid_canonical_slot_version matches Go ValidateCanonicalSlotVersion:
+# leading 'v', major == "2", valid SemVer 2.0, no '+' build metadata, no
+# leading zeros in numeric prerelease identifiers, length <= 128.
+_is_valid_canonical_slot_version() {
+  local LC_ALL=C
+  local ver="${1:-}"
+  if [ -z "${ver}" ] || [ "${#ver}" -gt 128 ]; then
+    return 1
+  fi
+  case "${ver}" in
+    v2.*) ;;
+    *) return 1 ;;
+  esac
+  case "${ver}" in
+    *$'\n'* | *[[:space:]]* | *[[:cntrl:]]* | */* | *\\* | *+* | *..*) return 1 ;;
+  esac
+  _is_valid_base_semver_v2 "${ver}"
+}
+
+_ascii_lt() {
+  local LC_ALL=C
+  [[ "$1" < "$2" ]]
+}
+
+# semver_v2_gte returns 0 (true) when SemVer 2.0 tag $1 >= $2 (matching Go
+# CompareSemVerV2: optional leading 'v' and validated '+build' metadata ignored
+# in precedence). Validates BOTH inputs completely up front before comparing.
 semver_v2_gte() {
+  local LC_ALL=C
   local raw_a="${1:-}"
   local raw_b="${2:-}"
+  if ! _is_valid_base_semver_v2 "${raw_a}" || ! _is_valid_base_semver_v2 "${raw_b}"; then
+    return 1
+  fi
   raw_a="${raw_a#v}"
   raw_b="${raw_b#v}"
   raw_a="${raw_a%%+*}"
@@ -3650,19 +3746,12 @@ semver_v2_gte() {
   if [[ "${raw_b}" == *-* ]]; then
     pre_b="${raw_b#*-}"
   fi
-
   local IFS='.'
   local parts_a=() parts_b=()
   read -r -a parts_a <<<"${core_a}"
   read -r -a parts_b <<<"${core_b}"
-  if [ "${#parts_a[@]}" -ne 3 ] || [ "${#parts_b[@]}" -ne 3 ]; then
-    return 1
-  fi
   local idx cmp_res
   for idx in 0 1 2; do
-    if ! [[ "${parts_a[${idx}]}" =~ ^(0|[1-9][0-9]*)$ ]] || ! [[ "${parts_b[${idx}]}" =~ ^(0|[1-9][0-9]*)$ ]]; then
-      return 1
-    fi
     cmp_res="$(_compare_decimal_digits "${parts_a[${idx}]}" "${parts_b[${idx}]}")"
     if [ "${cmp_res}" = "1" ]; then
       return 0
@@ -3710,7 +3799,7 @@ semver_v2_gte() {
         [ "${a_num}" -eq 0 ]
         return $?
       else
-        if [[ "${pa}" < "${pb}" ]]; then
+        if _ascii_lt "${pa}" "${pb}"; then
           return 1
         fi
         return 0
@@ -3719,6 +3808,1146 @@ semver_v2_gte() {
     idx=$((idx + 1))
   done
   return 0
+}
+
+_trim_ws() {
+  local val="${1:-}"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  printf '%s\n' "${val}"
+}
+
+# _go_clean_path matches Go filepath.Clean lexical semantics for both absolute
+# and relative paths.
+_go_clean_path() {
+  local raw="${1:-}"
+  if [ -z "${raw}" ]; then
+    printf '.\n'
+    return 0
+  fi
+  local rooted=0
+  case "${raw}" in
+    /*) rooted=1 ;;
+  esac
+  local rem="${raw}/"
+  local seg=""
+  local parts=()
+  local count=0
+  while [ -n "${rem}" ]; do
+    seg="${rem%%/*}"
+    rem="${rem#*/}"
+    if [ -z "${seg}" ] || [ "${seg}" = "." ]; then
+      continue
+    elif [ "${seg}" = ".." ]; then
+      if [ "${count}" -gt 0 ] && [ "${parts[$((count - 1))]}" != ".." ]; then
+        count=$((count - 1))
+        unset "parts[${count}]"
+      elif [ "${rooted}" -eq 0 ]; then
+        parts[${count}]=".."
+        count=$((count + 1))
+      fi
+    else
+      parts[${count}]="${seg}"
+      count=$((count + 1))
+    fi
+  done
+  if [ "${count}" -eq 0 ]; then
+    if [ "${rooted}" -eq 1 ]; then
+      printf '/\n'
+    else
+      printf '.\n'
+    fi
+    return 0
+  fi
+  local out="" idx=0
+  if [ "${rooted}" -eq 1 ]; then
+    while [ "${idx}" -lt "${count}" ]; do
+      out="${out}/${parts[${idx}]}"
+      idx=$((idx + 1))
+    done
+  else
+    out="${parts[0]}"
+    idx=1
+    while [ "${idx}" -lt "${count}" ]; do
+      out="${out}/${parts[${idx}]}"
+      idx=$((idx + 1))
+    done
+  fi
+  printf '%s\n' "${out}"
+}
+
+# _go_dirname matches Go filepath.Dir semantics for both absolute and relative paths.
+_go_dirname() {
+  local cleaned
+  cleaned="$(_go_clean_path "${1:-}")"
+  if [ "${cleaned}" = "/" ]; then
+    printf '/\n'
+    return 0
+  fi
+  case "${cleaned}" in
+    */*)
+      local dir="${cleaned%/*}"
+      if [ -z "${dir}" ]; then
+        printf '/\n'
+      else
+        printf '%s\n' "${dir}"
+      fi
+      ;;
+    *)
+      printf '.\n'
+      ;;
+  esac
+}
+
+_lexical_clean_abs_path() {
+  local base_dir="$1"
+  local raw_path="$2"
+  local combined="${raw_path}"
+  case "${combined}" in
+    /*) ;;
+    *)
+      if [ "${base_dir}" = "/" ]; then
+        combined="/${combined}"
+      else
+        combined="${base_dir%/}/${combined}"
+      fi
+      ;;
+  esac
+  _go_clean_path "${combined}"
+}
+
+_normalize_os_root_symlinks() {
+  local p="$1"
+  if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
+    case "${p}" in
+      /var) printf '/private/var\n'; return 0 ;;
+      /var/*) printf '/private%s\n' "${p}"; return 0 ;;
+      /tmp) printf '/private/tmp\n'; return 0 ;;
+      /tmp/*) printf '/private%s\n' "${p}"; return 0 ;;
+      /etc) printf '/private/etc\n'; return 0 ;;
+      /etc/*) printf '/private%s\n' "${p}"; return 0 ;;
+    esac
+  fi
+  printf '%s\n' "${p}"
+}
+
+_upgrade_refusal_phase_note() {
+  local phase="${1:-pre_stop}"
+  case "${phase}" in
+    quiesced_before_swap)
+      printf '%s' "services were already stopped for quiescence; installation files were NOT replaced and the previously running service remains stopped pending manual recovery"
+      ;;
+    post_swap_before_restart)
+      printf '%s' "installation files were swapped; rolling back before restarting services"
+      ;;
+    post_install_cleanup)
+      printf '%s' "upgrade already completed; skipping post-install slot cleanup"
+      ;;
+    *)
+      printf '%s' "refusing before stopping services or modifying installation files"
+      ;;
+  esac
+}
+
+_eff_runtime_root=""
+_eff_cpamp_dir=""
+_eff_slot_state_file=""
+_eff_slots_dir=""
+
+_validate_runtime_dir_chain() {
+  local target_dir="$1"
+  local phase_note="$2"
+  local norm_target
+  norm_target="$(_normalize_os_root_symlinks "${target_dir}")"
+  if [ -z "${norm_target}" ] || [ "${norm_target}" = "/" ]; then
+    echo "Refusing upgrade: runtime root '${target_dir}' is invalid; ${phase_note}." >&2
+    return 1
+  fi
+  case "${norm_target}" in
+    /*) ;;
+    *)
+      echo "Refusing upgrade: runtime root '${target_dir}' must be an absolute path; ${phase_note}." >&2
+      return 1
+      ;;
+  esac
+  local rel="${norm_target#/}"
+  local cur=""
+  local rem="${rel}/"
+  local seg=""
+  while [ -n "${rem}" ]; do
+    seg="${rem%%/*}"
+    rem="${rem#*/}"
+    [ -z "${seg}" ] && continue
+    cur="${cur}/${seg}"
+    if [ -L "${cur}" ]; then
+      echo "Refusing upgrade: runtime path component is a symlink (${cur}); ${phase_note}." >&2
+      return 1
+    fi
+    if [ ! -e "${cur}" ]; then
+      break
+    fi
+    if [ ! -d "${cur}" ]; then
+      echo "Refusing upgrade: runtime path component ${cur} is not a directory; ${phase_note}." >&2
+      return 1
+    fi
+    if [ ! -x "${cur}" ]; then
+      echo "Refusing upgrade: runtime path component ${cur} is not readable or searchable; ${phase_note}." >&2
+      return 1
+    fi
+    if [ "${cur}" = "${norm_target}" ] && [ ! -r "${cur}" ]; then
+      echo "Refusing upgrade: runtime path component ${cur} is not readable or searchable; ${phase_note}." >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+_resolve_canonical_runtime_root() {
+  local target_home="$1"
+  local eff_data_dir="$2"
+  local eff_runtime_data_dir="$3"
+  local eff_journal_path="$4"
+  local phase="${5:-pre_stop}"
+  local phase_note
+  phase_note="$(_upgrade_refusal_phase_note "${phase}")"
+
+  _eff_runtime_root=""
+  _eff_cpamp_dir=""
+  _eff_slot_state_file=""
+  _eff_slots_dir=""
+
+  eff_data_dir="$(_trim_ws "${eff_data_dir}")"
+  eff_runtime_data_dir="$(_trim_ws "${eff_runtime_data_dir}")"
+  eff_journal_path="$(_trim_ws "${eff_journal_path}")"
+
+  local clean_home clean_data_dir raw_rt rel_or_abs_rt
+  clean_home="$(_lexical_clean_abs_path "/" "${target_home}")"
+  if [ -z "${eff_data_dir}" ]; then
+    eff_data_dir="${clean_home}/data"
+  fi
+  clean_data_dir="$(_lexical_clean_abs_path "${clean_home}" "${eff_data_dir}")"
+
+  if [ -n "${eff_journal_path}" ]; then
+    # Match Go resolveNativePathsAndAddrs exactly:
+    # runtimeRoot = filepath.Dir(filepath.Dir(filepath.Clean(journalPath)))
+    # BEFORE anchoring relative results against target_home (WorkingDirectory).
+    rel_or_abs_rt="$(_go_dirname "$(_go_dirname "$(_go_clean_path "${eff_journal_path}")")")"
+    _eff_runtime_root="$(_lexical_clean_abs_path "${clean_home}" "${rel_or_abs_rt}")"
+  else
+    raw_rt="${eff_runtime_data_dir:-"${clean_data_dir}/runtime"}"
+    _eff_runtime_root="$(_lexical_clean_abs_path "${clean_home}" "${raw_rt}")"
+  fi
+
+  if [ -z "${_eff_runtime_root}" ] || [ "${_eff_runtime_root}" = "/" ]; then
+    echo "Refusing upgrade: resolved runtime root '${_eff_runtime_root}' is invalid; ${phase_note}." >&2
+    return 1
+  fi
+
+  if ! _validate_runtime_dir_chain "${_eff_runtime_root}" "${phase_note}"; then
+    return 1
+  fi
+
+  _eff_cpamp_dir="${_eff_runtime_root}/cpamp"
+  _eff_slot_state_file="${_eff_cpamp_dir}/slot-state.json"
+  _eff_slots_dir="${_eff_cpamp_dir}/slots"
+
+  if [ -L "${_eff_cpamp_dir}" ]; then
+    echo "Refusing upgrade: slot-state path is a symlink (${_eff_slot_state_file}); ${phase_note}." >&2
+    return 1
+  fi
+  if [ -e "${_eff_cpamp_dir}" ]; then
+    if [ ! -d "${_eff_cpamp_dir}" ] || [ ! -r "${_eff_cpamp_dir}" ] || [ ! -x "${_eff_cpamp_dir}" ]; then
+      echo "Refusing upgrade: slot metadata directory ${_eff_cpamp_dir} is not a readable/searchable directory; ${phase_note}." >&2
+      return 1
+    fi
+  fi
+  if [ -L "${_eff_slot_state_file}" ]; then
+    echo "Refusing upgrade: slot-state path is a symlink (${_eff_slot_state_file}); ${phase_note}." >&2
+    return 1
+  fi
+  if [ -e "${_eff_slot_state_file}" ]; then
+    if [ ! -f "${_eff_slot_state_file}" ]; then
+      echo "Refusing upgrade: slot-state path ${_eff_slot_state_file} exists but is not a regular file; ${phase_note}." >&2
+      return 1
+    fi
+    if [ ! -r "${_eff_slot_state_file}" ]; then
+      echo "Refusing upgrade: slot-state file ${_eff_slot_state_file} is not readable; ${phase_note}." >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+_has_strict_json_parser() {
+  command -v python3 >/dev/null 2>&1 || command -v node >/dev/null 2>&1
+}
+
+_parse_slot_state_json_strict() {
+  local json_file="$1"
+  if [ -L "${json_file}" ] || [ ! -f "${json_file}" ] || [ ! -r "${json_file}" ]; then
+    echo "Strict JSON parse failed: unreadable or non-regular file ${json_file}" >&2
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${json_file}" <<'PY'
+import json, os, re, stat, sys
+
+MAX_SLOT_STATE_BYTES = 256 * 1024
+INT32_MAX = 2147483647
+ALLOWED_FIELDS = {
+    "schema_version": "int",
+    "state": "str",
+    "active_slot": "str",
+    "previous_slot": "str",
+    "base_version_at_switch": "str",
+    "trial_id": "str",
+    "trial_boot_count": "int",
+    "active_attempt_id": "str",
+    "last_attempt_id": "str",
+    "snapshot_dir": "str",
+    "schema_generation": "int",
+    "previous_schema_generation": "int",
+    "last_failure_code": "str",
+    "last_rolled_back_slot": "str",
+    "updated_at": "str",
+}
+SLOT_VER_RE = re.compile(r"^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$", re.ASCII)
+ASCII_DIGITS_RE = re.compile(r"^[0-9]+$", re.ASCII)
+
+def is_valid_canonical_slot_version(ver):
+    if not ver or len(ver) > 128 or ver.strip() != ver:
+        return False
+    if "/" in ver or "\\" in ver or "+" in ver or ".." in ver:
+        return False
+    if not SLOT_VER_RE.match(ver):
+        return False
+    if "-" in ver:
+        pre = ver.split("-", 1)[1]
+        for ident in pre.split("."):
+            if ASCII_DIGITS_RE.match(ident) and len(ident) > 1 and ident[0] == "0":
+                return False
+    return True
+
+def no_dup_pairs_ci(pairs):
+    obj = {}
+    seen_lower = set()
+    for k, v in pairs:
+        kl = k.lower()
+        if kl in seen_lower:
+            raise ValueError("duplicate JSON key: " + k)
+        seen_lower.add(kl)
+        obj[k] = v
+    return obj
+
+def reject_const(val):
+    raise ValueError("invalid JSON constant: " + val)
+
+def has_ctrl(s):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s)
+
+try:
+    path = sys.argv[1]
+    euid = os.geteuid()
+    parent_dir = os.path.dirname(path) or "."
+    parent_st = os.lstat(parent_dir)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError("cpamp directory must be a non-symlink directory")
+    if parent_st.st_uid != euid:
+        raise ValueError("untrusted owner uid on cpamp directory")
+    if euid == 0 and parent_st.st_gid != 0:
+        raise ValueError("untrusted owner gid on cpamp directory")
+    if (stat.S_IMODE(parent_st.st_mode) & 0o022) != 0:
+        raise ValueError("cpamp directory must not be group/world writable")
+
+    st_info = os.lstat(path)
+    if not stat.S_ISREG(st_info.st_mode):
+        raise ValueError("slot-state.json must be a regular non-symlink file")
+    if st_info.st_uid != euid:
+        raise ValueError("untrusted owner uid on slot-state.json")
+    if euid == 0 and st_info.st_gid != 0:
+        raise ValueError("untrusted owner gid on slot-state.json")
+    if (stat.S_IMODE(st_info.st_mode) & 0o7777) != 0o600:
+        raise ValueError("slot-state.json must have exact mode 0600")
+    if st_info.st_size > MAX_SLOT_STATE_BYTES:
+        raise ValueError("slot-state.json exceeds maximum size")
+    with open(path, "rb") as fh:
+        raw_bytes = fh.read(MAX_SLOT_STATE_BYTES + 1)
+    if len(raw_bytes) > MAX_SLOT_STATE_BYTES:
+        raise ValueError("slot-state.json exceeds maximum size")
+    raw = raw_bytes.decode("utf-8")
+    doc = json.loads(raw, object_pairs_hook=no_dup_pairs_ci, parse_constant=reject_const)
+    if not isinstance(doc, dict):
+        raise ValueError("root must be JSON object")
+    for k, v in doc.items():
+        expected_type = ALLOWED_FIELDS.get(k)
+        if expected_type is None:
+            raise ValueError("unrecognized slot-state field: " + k)
+        if expected_type == "int":
+            if type(v) is not int or v < 0 or v > INT32_MAX:
+                raise ValueError("field " + k + " must be integer in range 0..2147483647")
+        elif expected_type == "str":
+            if type(v) is not str:
+                raise ValueError("field " + k + " must be string")
+            if has_ctrl(v):
+                raise ValueError("control character in slot-state field: " + k)
+    sv = doc.get("schema_version")
+    if type(sv) is not int or sv != 1:
+        raise ValueError("schema_version must be integer 1")
+    st = doc.get("state")
+    if type(st) is not str or st not in ("none", "trial", "committed", "rolled_back", "recovery_required"):
+        raise ValueError("invalid state")
+    active = doc.get("active_slot", "")
+    prev = doc.get("previous_slot", "")
+    last_rb = doc.get("last_rolled_back_slot", "")
+    if active != "" and not is_valid_canonical_slot_version(active):
+        raise ValueError("invalid active_slot: " + active)
+    if prev != "" and not is_valid_canonical_slot_version(prev):
+        raise ValueError("invalid previous_slot: " + prev)
+    if last_rb != "" and not is_valid_canonical_slot_version(last_rb):
+        raise ValueError("invalid last_rolled_back_slot: " + last_rb)
+    if st in ("trial", "committed", "recovery_required") and active == "":
+        raise ValueError("active_slot is required for state " + st)
+    if st == "none" and active != "":
+        raise ValueError("active_slot must be empty for state none")
+    snap = doc.get("snapshot_dir", "")
+    sys.stdout.write("1:" + st + "\n2:" + active + "\n3:" + snap + "\n")
+except Exception as exc:
+    sys.stderr.write("slot-state.json validation failed: " + str(exc) + "\n")
+    sys.exit(1)
+PY
+    return $?
+  elif command -v node >/dev/null 2>&1; then
+    node - "${json_file}" <<'JS'
+const fs = require('fs');
+const pathMod = require('path');
+const MAX_SLOT_STATE_BYTES = 256 * 1024;
+const INT32_MAX = 2147483647;
+const ALLOWED_FIELDS = Object.assign(Object.create(null), {
+  schema_version: 'int',
+  state: 'str',
+  active_slot: 'str',
+  previous_slot: 'str',
+  base_version_at_switch: 'str',
+  trial_id: 'str',
+  trial_boot_count: 'int',
+  active_attempt_id: 'str',
+  last_attempt_id: 'str',
+  snapshot_dir: 'str',
+  schema_generation: 'int',
+  previous_schema_generation: 'int',
+  last_failure_code: 'str',
+  last_rolled_back_slot: 'str',
+  updated_at: 'str',
+});
+const SLOT_VER_RE = /^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
+function fail(msg) {
+  process.stderr.write('slot-state.json validation failed: ' + msg + '\n');
+  process.exit(1);
+}
+function isValidCanonicalSlotVersion(ver) {
+  if (!ver || ver.length > 128 || ver.trim() !== ver) return false;
+  if (ver.includes('/') || ver.includes('\\') || ver.includes('+') || ver.includes('..')) return false;
+  if (!SLOT_VER_RE.test(ver)) return false;
+  const dashIdx = ver.indexOf('-');
+  if (dashIdx >= 0) {
+    const pre = ver.slice(dashIdx + 1);
+    for (const ident of pre.split('.')) {
+      if (/^[0-9]+$/.test(ident) && ident.length > 1 && ident[0] === '0') return false;
+    }
+  }
+  return true;
+}
+const filePath = process.argv[2];
+const euid = typeof process.geteuid === 'function' ? process.geteuid() : 0;
+const parentDir = pathMod.dirname(filePath);
+let parentSt;
+try { parentSt = fs.lstatSync(parentDir); } catch (e) { fail('parent lstat failed: ' + e.message); }
+if (!parentSt.isDirectory() || parentSt.isSymbolicLink()) fail('cpamp directory must be a non-symlink directory');
+if (parentSt.uid !== euid) fail('untrusted owner uid on cpamp directory');
+if (euid === 0 && parentSt.gid !== 0) fail('untrusted owner gid on cpamp directory');
+if ((parentSt.mode & 0o022) !== 0) fail('cpamp directory must not be group/world writable');
+
+let stInfo;
+try { stInfo = fs.lstatSync(filePath); } catch (e) { fail('lstat failed: ' + e.message); }
+if (!stInfo.isFile() || stInfo.isSymbolicLink()) fail('slot-state.json must be a regular non-symlink file');
+if (stInfo.uid !== euid) fail('untrusted owner uid on slot-state.json');
+if (euid === 0 && stInfo.gid !== 0) fail('untrusted owner gid on slot-state.json');
+if ((stInfo.mode & 0o7777) !== 0o600) fail('slot-state.json must have exact mode 0600');
+if (stInfo.size > MAX_SLOT_STATE_BYTES) fail('slot-state.json exceeds maximum size');
+let rawBuf;
+try { rawBuf = fs.readFileSync(filePath); } catch (e) { fail('read failed: ' + e.message); }
+if (rawBuf.length > MAX_SLOT_STATE_BYTES) fail('slot-state.json exceeds maximum size');
+const src = rawBuf.toString('utf8');
+let i = 0;
+const n = src.length;
+let depth = 0;
+function ws() {
+  while (i < n && (src[i] === ' ' || src[i] === '\t' || src[i] === '\r' || src[i] === '\n')) i++;
+}
+function parseString() {
+  if (src[i] !== '"') fail('expected string');
+  i++;
+  let out = '';
+  while (i < n) {
+    const ch = src[i++];
+    if (ch === '"') return out;
+    const code = ch.charCodeAt(0);
+    if (code < 0x20) fail('unescaped control char');
+    if (ch === '\\') {
+      if (i >= n) fail('unterminated escape');
+      const e = src[i++];
+      if (e === '"' || e === '\\' || e === '/') out += e;
+      else if (e === 'b') out += '\b';
+      else if (e === 'f') out += '\f';
+      else if (e === 'n') out += '\n';
+      else if (e === 'r') out += '\r';
+      else if (e === 't') out += '\t';
+      else if (e === 'u') {
+        const hex = src.slice(i, i + 4);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail('invalid unicode escape');
+        i += 4;
+        out += String.fromCharCode(parseInt(hex, 16));
+      } else {
+        fail('invalid escape');
+      }
+    } else {
+      out += ch;
+    }
+  }
+  fail('unterminated string');
+}
+function parseNumber() {
+  const start = i;
+  if (src[i] === '-') i++;
+  if (i >= n) fail('invalid number');
+  if (src[i] === '0') {
+    i++;
+  } else if (src[i] >= '1' && src[i] <= '9') {
+    while (i < n && src[i] >= '0' && src[i] <= '9') i++;
+  } else {
+    fail('invalid number');
+  }
+  let isFloat = false;
+  if (i < n && src[i] === '.') {
+    isFloat = true;
+    i++;
+    if (i >= n || src[i] < '0' || src[i] > '9') fail('invalid fraction');
+    while (i < n && src[i] >= '0' && src[i] <= '9') i++;
+  }
+  if (i < n && (src[i] === 'e' || src[i] === 'E')) {
+    isFloat = true;
+    i++;
+    if (i < n && (src[i] === '+' || src[i] === '-')) i++;
+    if (i >= n || src[i] < '0' || src[i] > '9') fail('invalid exponent');
+    while (i < n && src[i] >= '0' && src[i] <= '9') i++;
+  }
+  const val = Number(src.slice(start, i));
+  if (!Number.isFinite(val)) fail('non-finite number');
+  return { __num: true, val, isFloat };
+}
+function parseArray() {
+  if (++depth > 64) fail('nesting too deep');
+  i++; ws();
+  const arr = [];
+  if (i < n && src[i] === ']') { i++; depth--; return arr; }
+  while (true) {
+    arr.push(parseValue());
+    ws();
+    if (i < n && src[i] === ',') { i++; ws(); continue; }
+    if (i < n && src[i] === ']') { i++; depth--; return arr; }
+    fail('expected , or ]');
+  }
+}
+function parseObject() {
+  if (++depth > 64) fail('nesting too deep');
+  i++; ws();
+  const obj = Object.create(null);
+  const seenLower = new Set();
+  if (i < n && src[i] === '}') { i++; depth--; return obj; }
+  while (true) {
+    ws();
+    if (src[i] !== '"') fail('expected key');
+    const k = parseString();
+    const kl = k.toLowerCase();
+    if (seenLower.has(kl)) fail('duplicate JSON key: ' + k);
+    seenLower.add(kl);
+    ws();
+    if (src[i] !== ':') fail('expected :');
+    i++;
+    obj[k] = parseValue();
+    ws();
+    if (i < n && src[i] === ',') { i++; continue; }
+    if (i < n && src[i] === '}') { i++; depth--; return obj; }
+    fail('expected , or }');
+  }
+}
+function parseValue() {
+  ws();
+  if (i >= n) fail('unexpected end of JSON');
+  const ch = src[i];
+  if (ch === '{') return parseObject();
+  if (ch === '[') return parseArray();
+  if (ch === '"') return parseString();
+  if (ch === '-' || (ch >= '0' && ch <= '9')) return parseNumber();
+  if (src.startsWith('true', i)) { i += 4; return true; }
+  if (src.startsWith('false', i)) { i += 5; return false; }
+  if (src.startsWith('null', i)) { i += 4; return null; }
+  fail('unexpected token');
+}
+const root = parseValue();
+ws();
+if (i !== n) fail('trailing bytes after JSON document');
+if (!root || typeof root !== 'object' || Array.isArray(root) || root.__num) fail('root must be JSON object');
+for (const k of Object.keys(root)) {
+  if (!Object.prototype.hasOwnProperty.call(ALLOWED_FIELDS, k)) {
+    fail('unrecognized slot-state field: ' + k);
+  }
+  const expectedType = ALLOWED_FIELDS[k];
+  const v = root[k];
+  if (expectedType === 'int') {
+    if (
+      !v ||
+      typeof v !== 'object' ||
+      v.__num !== true ||
+      v.isFloat ||
+      !Number.isSafeInteger(v.val) ||
+      v.val < 0 ||
+      v.val > INT32_MAX
+    ) {
+      fail('field ' + k + ' must be integer in range 0..2147483647');
+    }
+  } else if (expectedType === 'str') {
+    if (typeof v !== 'string') fail('field ' + k + ' must be string');
+    if (/[\x00-\x1f\x7f]/.test(v)) fail('control character in slot-state field: ' + k);
+  }
+}
+const sv = root.schema_version;
+if (!sv || typeof sv !== 'object' || sv.__num !== true || sv.isFloat || sv.val !== 1) fail('schema_version must be integer 1');
+const st = root.state;
+const validStates = new Set(['none', 'trial', 'committed', 'rolled_back', 'recovery_required']);
+if (typeof st !== 'string' || !validStates.has(st)) fail('invalid state');
+const active = Object.prototype.hasOwnProperty.call(root, 'active_slot') ? root.active_slot : '';
+const prev = Object.prototype.hasOwnProperty.call(root, 'previous_slot') ? root.previous_slot : '';
+const lastRb = Object.prototype.hasOwnProperty.call(root, 'last_rolled_back_slot') ? root.last_rolled_back_slot : '';
+if (active !== '' && !isValidCanonicalSlotVersion(active)) fail('invalid active_slot: ' + active);
+if (prev !== '' && !isValidCanonicalSlotVersion(prev)) fail('invalid previous_slot: ' + prev);
+if (lastRb !== '' && !isValidCanonicalSlotVersion(lastRb)) fail('invalid last_rolled_back_slot: ' + lastRb);
+if ((st === 'trial' || st === 'committed' || st === 'recovery_required') && active === '') fail('active_slot required');
+if (st === 'none' && active !== '') fail('active_slot must be empty for none');
+const snap = Object.prototype.hasOwnProperty.call(root, 'snapshot_dir') ? root.snapshot_dir : '';
+process.stdout.write('1:' + st + '\n2:' + active + '\n3:' + snap + '\n');
+JS
+    return $?
+  else
+    echo "Refusing upgrade: strict JSON parser unavailable (requires python3 or node) to validate ${json_file}." >&2
+    return 1
+  fi
+}
+
+_parse_provenance_version_strict() {
+  local json_file="$1"
+  if [ -L "${json_file}" ] || [ ! -f "${json_file}" ] || [ ! -r "${json_file}" ]; then
+    echo "Strict JSON parse failed: unreadable or non-regular file ${json_file}" >&2
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${json_file}" <<'PY'
+import json, os, re, stat, sys
+
+MAX_PROVENANCE_BYTES = 256 * 1024
+CORE_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$", re.ASCII)
+IDENT_RE = re.compile(r"^[0-9A-Za-z-]+$", re.ASCII)
+DIGITS_RE = re.compile(r"^[0-9]+$", re.ASCII)
+NON_SEMVER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$", re.ASCII)
+
+def is_valid_ident_list(raw, reject_numeric_leading_zero):
+    if not raw:
+        return False
+    parts = raw.split(".")
+    for p in parts:
+        if not p or not IDENT_RE.match(p):
+            return False
+        if reject_numeric_leading_zero and DIGITS_RE.match(p) and len(p) > 1 and p[0] == "0":
+            return False
+    return True
+
+def is_valid_semver_v2(raw):
+    if not raw or len(raw) > 128:
+        return False
+    body = raw[1:] if raw[0] == "v" else raw
+    if not body:
+        return False
+    if "+" in body:
+        body, build_meta = body.split("+", 1)
+        if not is_valid_ident_list(build_meta, False):
+            return False
+    if "-" in body:
+        body, pre = body.split("-", 1)
+        if not is_valid_ident_list(pre, True):
+            return False
+    return bool(CORE_RE.match(body))
+
+def is_valid_non_semver_build_label(raw):
+    if not raw or len(raw) > 128 or raw.lower() == "unknown":
+        return False
+    if "0" <= raw[0] <= "9":
+        return False
+    if raw[0] in ("v", "V") and len(raw) > 1 and ("0" <= raw[1] <= "9"):
+        return False
+    return bool(NON_SEMVER_LABEL_RE.match(raw))
+
+def no_dup_pairs_ci(pairs):
+    obj = {}
+    seen_lower = set()
+    for k, v in pairs:
+        kl = k.lower()
+        if kl in seen_lower:
+            raise ValueError("duplicate JSON key: " + k)
+        seen_lower.add(kl)
+        obj[k] = v
+    return obj
+
+def reject_const(val):
+    raise ValueError("invalid JSON constant: " + val)
+
+try:
+    path = sys.argv[1]
+    st_info = os.lstat(path)
+    if not stat.S_ISREG(st_info.st_mode):
+        raise ValueError("provenance.json must be a regular non-symlink file")
+    if st_info.st_size > MAX_PROVENANCE_BYTES:
+        raise ValueError("provenance.json exceeds maximum size")
+    with open(path, "rb") as fh:
+        raw_bytes = fh.read(MAX_PROVENANCE_BYTES + 1)
+    if len(raw_bytes) > MAX_PROVENANCE_BYTES:
+        raise ValueError("provenance.json exceeds maximum size")
+    raw = raw_bytes.decode("utf-8")
+    doc = json.loads(raw, object_pairs_hook=no_dup_pairs_ci, parse_constant=reject_const)
+    if not isinstance(doc, dict):
+        raise ValueError("root must be JSON object")
+    if "version" not in doc:
+        raise ValueError("missing canonical version field")
+    ver = doc["version"]
+    if type(ver) is not str or ver == "":
+        raise ValueError("version must be a non-empty string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ver):
+        raise ValueError("control character in provenance version")
+    trimmed = ver.strip()
+    if not is_valid_semver_v2(trimmed) and not is_valid_non_semver_build_label(trimmed):
+        raise ValueError("invalid provenance version: " + ver)
+    sys.stdout.write(trimmed + "\n")
+except Exception as exc:
+    sys.stderr.write("provenance.json validation failed: " + str(exc) + "\n")
+    sys.exit(1)
+PY
+    return $?
+  elif command -v node >/dev/null 2>&1; then
+    node - "${json_file}" <<'JS'
+const fs = require('fs');
+const MAX_PROVENANCE_BYTES = 256 * 1024;
+const CORE_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+const IDENT_RE = /^[0-9A-Za-z-]+$/;
+const DIGITS_RE = /^[0-9]+$/;
+const NON_SEMVER_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
+function fail(msg) {
+  process.stderr.write('provenance.json validation failed: ' + msg + '\n');
+  process.exit(1);
+}
+function isValidIdentList(raw, rejectNumericLeadingZero) {
+  if (!raw) return false;
+  for (const p of raw.split('.')) {
+    if (!p || !IDENT_RE.test(p)) return false;
+    if (rejectNumericLeadingZero && DIGITS_RE.test(p) && p.length > 1 && p[0] === '0') return false;
+  }
+  return true;
+}
+function isValidSemVerV2(raw) {
+  if (!raw || raw.length > 128) return false;
+  let body = raw[0] === 'v' ? raw.slice(1) : raw;
+  if (!body) return false;
+  const plusIdx = body.indexOf('+');
+  if (plusIdx >= 0) {
+    const buildMeta = body.slice(plusIdx + 1);
+    body = body.slice(0, plusIdx);
+    if (!isValidIdentList(buildMeta, false)) return false;
+  }
+  const dashIdx = body.indexOf('-');
+  if (dashIdx >= 0) {
+    const pre = body.slice(dashIdx + 1);
+    body = body.slice(0, dashIdx);
+    if (!isValidIdentList(pre, true)) return false;
+  }
+  return CORE_RE.test(body);
+}
+function isValidNonSemVerBuildLabel(raw) {
+  if (!raw || raw.length > 128 || raw.toLowerCase() === 'unknown') return false;
+  if (raw[0] >= '0' && raw[0] <= '9') return false;
+  if ((raw[0] === 'v' || raw[0] === 'V') && raw.length > 1 && raw[1] >= '0' && raw[1] <= '9') return false;
+  return NON_SEMVER_LABEL_RE.test(raw);
+}
+let stInfo;
+try { stInfo = fs.lstatSync(process.argv[2]); } catch (e) { fail('lstat failed: ' + e.message); }
+if (!stInfo.isFile() || stInfo.isSymbolicLink()) fail('provenance.json must be a regular non-symlink file');
+if (stInfo.size > MAX_PROVENANCE_BYTES) fail('provenance.json exceeds maximum size');
+let rawBuf;
+try { rawBuf = fs.readFileSync(process.argv[2]); } catch (e) { fail('read failed: ' + e.message); }
+if (rawBuf.length > MAX_PROVENANCE_BYTES) fail('provenance.json exceeds maximum size');
+const src = rawBuf.toString('utf8');
+let i = 0;
+const n = src.length;
+let depth = 0;
+function ws() {
+  while (i < n && (src[i] === ' ' || src[i] === '\t' || src[i] === '\r' || src[i] === '\n')) i++;
+}
+function parseString() {
+  if (src[i] !== '"') fail('expected string');
+  i++;
+  let out = '';
+  while (i < n) {
+    const ch = src[i++];
+    if (ch === '"') return out;
+    const code = ch.charCodeAt(0);
+    if (code < 0x20) fail('unescaped control char');
+    if (ch === '\\') {
+      if (i >= n) fail('unterminated escape');
+      const e = src[i++];
+      if (e === '"' || e === '\\' || e === '/') out += e;
+      else if (e === 'b') out += '\b';
+      else if (e === 'f') out += '\f';
+      else if (e === 'n') out += '\n';
+      else if (e === 'r') out += '\r';
+      else if (e === 't') out += '\t';
+      else if (e === 'u') {
+        const hex = src.slice(i, i + 4);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail('invalid unicode escape');
+        i += 4;
+        out += String.fromCharCode(parseInt(hex, 16));
+      } else {
+        fail('invalid escape');
+      }
+    } else {
+      out += ch;
+    }
+  }
+  fail('unterminated string');
+}
+function parseNumber() {
+  const start = i;
+  if (src[i] === '-') i++;
+  if (i >= n) fail('invalid number');
+  if (src[i] === '0') i++;
+  else if (src[i] >= '1' && src[i] <= '9') { while (i < n && src[i] >= '0' && src[i] <= '9') i++; }
+  else fail('invalid number');
+  if (i < n && src[i] === '.') {
+    i++;
+    if (i >= n || src[i] < '0' || src[i] > '9') fail('invalid fraction');
+    while (i < n && src[i] >= '0' && src[i] <= '9') i++;
+  }
+  if (i < n && (src[i] === 'e' || src[i] === 'E')) {
+    i++;
+    if (i < n && (src[i] === '+' || src[i] === '-')) i++;
+    if (i >= n || src[i] < '0' || src[i] > '9') fail('invalid exponent');
+    while (i < n && src[i] >= '0' && src[i] <= '9') i++;
+  }
+  if (!Number.isFinite(Number(src.slice(start, i)))) fail('non-finite number');
+  return 0;
+}
+function parseArray() {
+  if (++depth > 64) fail('nesting too deep');
+  i++; ws();
+  const arr = [];
+  if (i < n && src[i] === ']') { i++; depth--; return arr; }
+  while (true) {
+    arr.push(parseValue());
+    ws();
+    if (i < n && src[i] === ',') { i++; ws(); continue; }
+    if (i < n && src[i] === ']') { i++; depth--; return arr; }
+    fail('expected , or ]');
+  }
+}
+function parseObject() {
+  if (++depth > 64) fail('nesting too deep');
+  i++; ws();
+  const obj = Object.create(null);
+  const seenLower = new Set();
+  if (i < n && src[i] === '}') { i++; depth--; return obj; }
+  while (true) {
+    ws();
+    if (src[i] !== '"') fail('expected key');
+    const k = parseString();
+    const kl = k.toLowerCase();
+    if (seenLower.has(kl)) fail('duplicate JSON key: ' + k);
+    seenLower.add(kl);
+    ws();
+    if (src[i] !== ':') fail('expected :');
+    i++;
+    obj[k] = parseValue();
+    ws();
+    if (i < n && src[i] === ',') { i++; continue; }
+    if (i < n && src[i] === '}') { i++; depth--; return obj; }
+    fail('expected , or }');
+  }
+}
+function parseValue() {
+  ws();
+  if (i >= n) fail('unexpected end of JSON');
+  const ch = src[i];
+  if (ch === '{') return parseObject();
+  if (ch === '[') return parseArray();
+  if (ch === '"') return parseString();
+  if (ch === '-' || (ch >= '0' && ch <= '9')) return parseNumber();
+  if (src.startsWith('true', i)) { i += 4; return true; }
+  if (src.startsWith('false', i)) { i += 5; return false; }
+  if (src.startsWith('null', i)) { i += 4; return null; }
+  fail('unexpected token');
+}
+const root = parseValue();
+ws();
+if (i !== n) fail('trailing bytes after JSON document');
+if (!root || typeof root !== 'object' || Array.isArray(root)) fail('root must be JSON object');
+if (!Object.prototype.hasOwnProperty.call(root, 'version')) fail('missing canonical version field');
+const ver = root.version;
+if (typeof ver !== 'string' || ver === '' || /[\x00-\x1f\x7f]/.test(ver)) fail('invalid version');
+const trimmed = ver.trim();
+if (!isValidSemVerV2(trimmed) && !isValidNonSemVerBuildLabel(trimmed)) fail('invalid provenance version: ' + ver);
+process.stdout.write(trimmed + '\n');
+JS
+    return $?
+  else
+    echo "Refusing upgrade: strict JSON parser unavailable (requires python3 or node) to validate ${json_file}." >&2
+    return 1
+  fi
+}
+
+_verify_trusted_slots_dir() {
+  local target_dir="$1"
+  if [ -L "${target_dir}" ] || [ ! -d "${target_dir}" ]; then
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${target_dir}" <<'PY'
+import os, stat, sys
+try:
+    st = os.lstat(sys.argv[1])
+    if not stat.S_ISDIR(st.st_mode):
+        sys.exit(1)
+    euid = os.geteuid()
+    if st.st_uid != euid:
+        sys.exit(1)
+    if euid == 0 and st.st_gid != 0:
+        sys.exit(1)
+    if (stat.S_IMODE(st.st_mode) & 0o022) != 0:
+        sys.exit(1)
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+PY
+    return $?
+  elif command -v node >/dev/null 2>&1; then
+    node - "${target_dir}" <<'JS'
+const fs = require('fs');
+try {
+  const st = fs.lstatSync(process.argv[2]);
+  if (!st.isDirectory() || st.isSymbolicLink()) process.exit(1);
+  const euid = typeof process.geteuid === 'function' ? process.geteuid() : 0;
+  if (st.uid !== euid) process.exit(1);
+  if (euid === 0 && st.gid !== 0) process.exit(1);
+  if ((st.mode & 0o022) !== 0) process.exit(1);
+  process.exit(0);
+} catch {
+  process.exit(1);
+}
+JS
+    return $?
+  fi
+  local st_out="" st_uid="" st_gid="" st_mode=""
+  if st_out="$(stat -c '%u %g %a' "${target_dir}" 2>/dev/null)"; then
+    :
+  elif st_out="$(stat -f '%u %g %Lp' "${target_dir}" 2>/dev/null)"; then
+    :
+  else
+    return 1
+  fi
+  read -r st_uid st_gid st_mode <<<"${st_out}"
+  local expected_uid
+  expected_uid="$(id -u)"
+  [ "${st_uid}" = "${expected_uid}" ] || return 1
+  if [ "${expected_uid}" -eq 0 ] && [ "${st_gid}" != "0" ]; then
+    return 1
+  fi
+  case "${st_mode}" in
+    '' | *[!0-7]*) return 1 ;;
+  esac
+  if [ $(( 8#${st_mode} & 8#022 )) -ne 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+_read_parsed_slot_state_lines() {
+  local payload="$1"
+  local line1="" line2="" line3=""
+  {
+    IFS= read -r line1 || true
+    IFS= read -r line2 || true
+    IFS= read -r line3 || true
+  } <<EOF
+${payload}
+EOF
+  _parsed_slot_state="${line1#1:}"
+  _parsed_active_slot="${line2#2:}"
+  _parsed_snapshot_dir="${line3#3:}"
+}
+
+_check_upgrade_slot_state_preflight() {
+  local target_home="$1"
+  local eff_data_dir="$2"
+  local eff_runtime_data_dir="$3"
+  local eff_journal_path="$4"
+  local staged_provenance_file="$5"
+  local phase="${6:-pre_stop}"
+  local phase_note
+  phase_note="$(_upgrade_refusal_phase_note "${phase}")"
+
+  if ! _resolve_canonical_runtime_root \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "${phase}"; then
+    exit 1
+  fi
+  local eff_slot_state_file="${_eff_slot_state_file}"
+
+  if [ ! -e "${eff_slot_state_file}" ] && [ ! -L "${eff_slot_state_file}" ]; then
+    if [ "${phase}" = "pre_stop" ] && _has_strict_json_parser; then
+      if ! _parse_provenance_version_strict "${staged_provenance_file}" >/dev/null; then
+        echo "Refusing upgrade: malformed or invalid staged provenance.json at ${staged_provenance_file} (${phase_note})." >&2
+        exit 1
+      fi
+    fi
+    return 0
+  fi
+
+  local parsed_payload="" staged_bundle_version=""
+  if ! parsed_payload="$(_parse_slot_state_json_strict "${eff_slot_state_file}")"; then
+    echo "Refusing upgrade: malformed or invalid slot-state.json at ${eff_slot_state_file} (${phase_note}). Inspect or repair ${eff_slot_state_file} before retrying." >&2
+    exit 1
+  fi
+  local _parsed_slot_state="" _parsed_active_slot="" _parsed_snapshot_dir=""
+  _read_parsed_slot_state_lines "${parsed_payload}"
+  local prev_slot_state="${_parsed_slot_state}"
+  local prev_active_slot="${_parsed_active_slot}"
+  local prev_snapshot_dir="${_parsed_snapshot_dir}"
+
+  if ! staged_bundle_version="$(_parse_provenance_version_strict "${staged_provenance_file}")"; then
+    echo "Refusing upgrade: malformed or invalid staged provenance.json at ${staged_provenance_file} (${phase_note})." >&2
+    exit 1
+  fi
+
+  local restore_guidance=""
+  if [ -n "${prev_snapshot_dir}" ]; then
+    if [[ "${prev_snapshot_dir}" =~ ^[A-Za-z0-9_./:@=-]+$ ]]; then
+      restore_guidance="cpamp restore-pre-migrate --snapshot-dir ${prev_snapshot_dir} --confirm"
+    else
+      # Bash 3.2 cannot reliably parse inline single-quote escapes inside
+      # ${var//pat/rep}; hold the pattern and replacement in variables.
+      local sq="'" sq_rep="'\\''"
+      local quoted_snap="${prev_snapshot_dir//${sq}/${sq_rep}}"
+      restore_guidance="cpamp restore-pre-migrate --snapshot-dir '${quoted_snap}' --confirm"
+    fi
+  else
+    restore_guidance="inspect ${eff_slot_state_file} and data directory state (or run 'cpamp restore-pre-migrate --latest --confirm' if a pre-migration snapshot exists)"
+  fi
+
+  case "${prev_slot_state}" in
+    recovery_required)
+      echo "Refusing upgrade: slot-state.json is in recovery_required for slot ${prev_active_slot:-<unknown>} (${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Recover first (${restore_guidance}) before running cpampctl upgrade." >&2
+      exit 1
+      ;;
+    trial)
+      # Unfinished trial: refuse unconditionally, regardless of whether the
+      # staged bundle version is below, equal to, above, empty, or non-SemVer
+      # relative to active_slot. A full-package upgrade must never stop an
+      # active trial or overwrite its base rollback target.
+      echo "Refusing upgrade: unfinished slot trial ${prev_active_slot:-<unknown>} cannot be silently reset, pruned, or interrupted by full-package upgrade (staged bundle version ${staged_bundle_version:-<unknown>}; ${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Complete or roll back the active trial first, or recover via: ${restore_guidance}" >&2
+      exit 1
+      ;;
+    none|committed|rolled_back)
+      ;;
+    *)
+      echo "Refusing upgrade: unrecognized or corrupt state '${prev_slot_state}' in ${eff_slot_state_file} (${phase_note}); refusing to silently reset slot-state.json. Inspect or repair ${eff_slot_state_file} before retrying." >&2
+      exit 1
+      ;;
+  esac
+}
+
+_check_upgrade_slot_state_preflight_all() {
+  local target_home="$1"
+  local eff_data_dir="$2"
+  local eff_runtime_data_dir="$3"
+  local eff_journal_path="$4"
+  local inst_data_dir="$5"
+  local inst_runtime_data_dir="$6"
+  local inst_journal_path="$7"
+  local staged_provenance_file="$8"
+  local phase="${9:-pre_stop}"
+
+  _check_upgrade_slot_state_preflight \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "${staged_provenance_file}" \
+    "${phase}"
+  local primary_runtime_root="${_eff_runtime_root}"
+  local inst_runtime_root=""
+
+  if [ -n "${inst_data_dir}" ] || [ -n "${inst_runtime_data_dir}" ] || [ -n "${inst_journal_path}" ]; then
+    if ! _resolve_canonical_runtime_root \
+      "${target_home}" \
+      "${inst_data_dir:-"${target_home}/data"}" \
+      "${inst_runtime_data_dir}" \
+      "${inst_journal_path}" \
+      "${phase}"; then
+      exit 1
+    fi
+    inst_runtime_root="${_eff_runtime_root}"
+    if [ "${inst_runtime_root}" != "${primary_runtime_root}" ]; then
+      _check_upgrade_slot_state_preflight \
+        "${target_home}" \
+        "${inst_data_dir:-"${target_home}/data"}" \
+        "${inst_runtime_data_dir}" \
+        "${inst_journal_path}" \
+        "${staged_provenance_file}" \
+        "${phase}"
+    fi
+  fi
+
+  # Always also check the installation's default runtime root
+  # (${target_home}/data/runtime) whenever it differs from the caller-effective
+  # and installed-unit runtime roots (including portable installs with no
+  # systemd unit or parsed env).
+  local default_data_dir="${target_home}/data"
+  if ! _resolve_canonical_runtime_root \
+    "${target_home}" \
+    "${default_data_dir}" \
+    "" \
+    "" \
+    "${phase}"; then
+    exit 1
+  fi
+  local default_runtime_root="${_eff_runtime_root}"
+  if [ "${default_runtime_root}" != "${primary_runtime_root}" ] &&
+    [ "${default_runtime_root}" != "${inst_runtime_root}" ]; then
+    _check_upgrade_slot_state_preflight \
+      "${target_home}" \
+      "${default_data_dir}" \
+      "" \
+      "" \
+      "${staged_provenance_file}" \
+      "${phase}"
+  fi
 }
 _systemd_unit_state=""
 _systemd_load_state=""
@@ -4312,6 +5541,9 @@ upgrade_app() {
   local unit_working_dir_seen=0 unit_working_dir_val=""
   local unit_exec_start_count=0 unit_exec_start_val=""
   local unit_user_val="" unit_group_val=""
+  local unit_direct_runtime_env_override=0
+  local surviving_CPAMP_RUNTIME_DATA_DIR="" surviving_CPAMP_RUNTIME_JOURNAL_PATH=""
+  local dropin_env_entries=()
   local unit_has_install_section=0
   local preserved_install_lines=""
   local unit_has_also=0
@@ -4399,6 +5631,12 @@ upgrade_app() {
         env_rhs="${env_rhs%"${env_rhs##*[![:space:]]}"}"
         if [ -z "${env_rhs}" ]; then
           merged_env_entries=()
+          if [ "${is_base_unit}" -eq 1 ]; then
+            unit_direct_runtime_env_override=0
+          else
+            unit_direct_runtime_env_override=0
+            dropin_env_entries=()
+          fi
         else
           while true; do
             env_rhs="${env_rhs#"${env_rhs%%[![:space:]]*}"}"
@@ -4434,6 +5672,13 @@ upgrade_app() {
                 k="${token_kv%%=*}"
                 v="${token_kv#*=}"
                 merged_env_entries+=("${k}=${v}")
+                if [ "${k}" = "CPAMP_RUNTIME_DATA_DIR" ] || [ "${k}" = "CPAMP_RUNTIME_JOURNAL_PATH" ]; then
+                  if [ "${is_base_unit}" -eq 1 ]; then
+                    unit_direct_runtime_env_override=1
+                  else
+                    dropin_env_entries+=("${k}=${v}")
+                  fi
+                fi
                 ;;
             esac
           done
@@ -4586,6 +5831,24 @@ upgrade_app() {
     done
   fi
 
+  if [ "${#dropin_env_entries[@]}" -gt 0 ]; then
+    local dropin_env_entry
+    for dropin_env_entry in "${dropin_env_entries[@]}"; do
+      case "${dropin_env_entry%%=*}" in
+        CPAMP_RUNTIME_DATA_DIR) surviving_CPAMP_RUNTIME_DATA_DIR="${dropin_env_entry#*=}" ;;
+        CPAMP_RUNTIME_JOURNAL_PATH) surviving_CPAMP_RUNTIME_JOURNAL_PATH="${dropin_env_entry#*=}" ;;
+      esac
+    done
+  fi
+
+  _set_parsed_envfile_var() {
+    _set_parsed_unit_var "$1" "$2"
+    case "$1" in
+      CPAMP_RUNTIME_DATA_DIR) surviving_CPAMP_RUNTIME_DATA_DIR="$2" ;;
+      CPAMP_RUNTIME_JOURNAL_PATH) surviving_CPAMP_RUNTIME_JOURNAL_PATH="$2" ;;
+    esac
+  }
+
   if [ "${#merged_env_files[@]}" -gt 0 ]; then
     local ef_entry ef_optional ef_path
     for ef_entry in "${merged_env_files[@]}"; do
@@ -4604,7 +5867,7 @@ upgrade_app() {
         exit 1
       fi
       if [ -f "${ef_path}" ]; then
-        _parse_env_file_kv "${ef_path}" "_set_parsed_unit_var"
+        _parse_env_file_kv "${ef_path}" "_set_parsed_envfile_var"
       elif [ "${ef_optional}" -eq 0 ]; then
         echo "Refusing upgrade: missing required EnvironmentFile ${ef_path}" >&2
         exit 1
@@ -4904,6 +6167,47 @@ upgrade_app() {
   fi
 
   verify_staged_release_dir "${stage_dir}"
+  local inst_data_dir="" inst_runtime_data_dir="" inst_journal_path=""
+  if [ -n "${effective_unit_file}" ] || [ -n "${parsed_USAGE_DATA_DIR}" ] || [ -n "${parsed_CPAMP_DATA_DIR}" ] || [ -n "${parsed_CPAMP_RUNTIME_DATA_DIR}" ] || [ -n "${parsed_CPAMP_RUNTIME_JOURNAL_PATH}" ]; then
+    inst_data_dir="${parsed_USAGE_DATA_DIR:-"${parsed_CPAMP_DATA_DIR:-"${target_home}/data"}"}"
+    inst_runtime_data_dir="${parsed_CPAMP_RUNTIME_DATA_DIR:-}"
+    inst_journal_path="${parsed_CPAMP_RUNTIME_JOURNAL_PATH:-}"
+  fi
+  _check_upgrade_slot_state_preflight_all \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "${inst_data_dir}" \
+    "${inst_runtime_data_dir}" \
+    "${inst_journal_path}" \
+    "${stage_dir}/share/cpamp/provenance.json" \
+    "pre_stop"
+  if [ "${unit_direct_runtime_env_override}" -eq 1 ]; then
+    local _pre_refresh_rt="" _post_refresh_rt=""
+    if ! _resolve_canonical_runtime_root \
+      "${target_home}" \
+      "${inst_data_dir:-"${target_home}/data"}" \
+      "${inst_runtime_data_dir}" \
+      "${inst_journal_path}" \
+      "pre_stop"; then
+      exit 1
+    fi
+    _pre_refresh_rt="${_eff_runtime_root}"
+    if ! _resolve_canonical_runtime_root \
+      "${target_home}" \
+      "${eff_data_dir}" \
+      "${surviving_CPAMP_RUNTIME_DATA_DIR}" \
+      "${surviving_CPAMP_RUNTIME_JOURNAL_PATH}" \
+      "pre_stop"; then
+      exit 1
+    fi
+    _post_refresh_rt="${_eff_runtime_root}"
+    if [ "${_pre_refresh_rt}" != "${_post_refresh_rt}" ]; then
+      echo "Refusing upgrade: base systemd unit ${effective_unit_file} directly declares CPAMP_RUNTIME_DATA_DIR/CPAMP_RUNTIME_JOURNAL_PATH (resolving to ${_pre_refresh_rt}), which unit refresh would drop and switch to ${_post_refresh_rt} (refusing before stopping services or modifying installation files). Move CPAMP_RUNTIME_DATA_DIR/CPAMP_RUNTIME_JOURNAL_PATH into ${target_home}/cpamp.env or a systemd drop-in under ${unit_path}.d/ before retrying." >&2
+      exit 1
+    fi
+  fi
 
   local systemctl_bin="${CPAMP_SYSTEMCTL_BIN:-}"
   if [ -z "${systemctl_bin}" ] && command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
@@ -4983,12 +6287,17 @@ upgrade_app() {
   local unit_meta_sig=""
   local unit_install_attempted=0
   local rollback_ok=1
-  local eff_runtime_base="${eff_runtime_data_dir:-"${eff_data_dir}/runtime"}"
-  local eff_journal_resolved="${eff_journal_path:-"${eff_runtime_base}/supervisor/operations.sqlite"}"
-  local eff_runtime_root
-  eff_runtime_root="$(dirname "$(dirname "${eff_journal_resolved}")")"
-  local eff_slot_state_file="${eff_runtime_root}/cpamp/slot-state.json"
-  local eff_slots_dir="${eff_runtime_root}/cpamp/slots"
+  if ! _resolve_canonical_runtime_root \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "pre_stop"; then
+    exit 1
+  fi
+  local eff_runtime_root="${_eff_runtime_root}"
+  local eff_slot_state_file="${_eff_slot_state_file}"
+  local eff_slots_dir="${_eff_slots_dir}"
   local slot_state_reset_performed=0
   local new_bundle_version=""
 
@@ -5174,6 +6483,34 @@ upgrade_app() {
     exit 1
   fi
 
+  # Re-check slot-state right after hard quiescence verification, before
+  # moving any file in target_home. Closing the preflight-to-quiescence window
+  # keeps an unfinished trial or recovery state from being reset/pruned;
+  # exiting here leaves target_home intact and lets the EXIT trap remove
+  # .upgrade.lock, stage_dir, and pre-swap backup_dir.
+  _check_upgrade_slot_state_preflight_all \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "${inst_data_dir}" \
+    "${inst_runtime_data_dir}" \
+    "${inst_journal_path}" \
+    "${stage_dir}/share/cpamp/provenance.json" \
+    "quiesced_before_swap"
+
+  if ! _resolve_canonical_runtime_root \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "quiesced_before_swap"; then
+    exit 1
+  fi
+  eff_runtime_root="${_eff_runtime_root}"
+  eff_slot_state_file="${_eff_slot_state_file}"
+  eff_slots_dir="${_eff_slots_dir}"
+
   _is_allowed_enablement_link_path() {
     local cand_path="$1"
     if [ -z "${cand_path}" ] || _contains_tsv_unsafe "${cand_path}"; then
@@ -5202,7 +6539,6 @@ upgrade_app() {
     esac
     return 1
   }
-
   rollback_upgrade_swap() {
     set +e
     rollback_ok=1
@@ -5756,11 +7092,34 @@ upgrade_app() {
     moved_into_target+=("${item}")
   done
 
-  new_bundle_version="$(_extract_json_string_field "${target_home}/share/cpamp/provenance.json" "version")"
-  if [ -n "${new_bundle_version}" ] && [ ! -L "${eff_slot_state_file}" ] && [ -f "${eff_slot_state_file}" ]; then
-    local prev_active_slot=""
-    prev_active_slot="$(_extract_json_string_field "${eff_slot_state_file}" "active_slot")"
-    if [ -n "${prev_active_slot}" ] && semver_v2_gte "${new_bundle_version}" "${prev_active_slot}"; then
+  if ! _resolve_canonical_runtime_root \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "post_swap_before_restart"; then
+    rollback_and_fail "Upgrade failed: runtime slot-state path validation failed after file swap; rolling back"
+  fi
+  eff_runtime_root="${_eff_runtime_root}"
+  eff_slot_state_file="${_eff_slot_state_file}"
+  eff_slots_dir="${_eff_slots_dir}"
+  if [ -e "${eff_slot_state_file}" ] || [ -L "${eff_slot_state_file}" ]; then
+    if ! new_bundle_version="$(_parse_provenance_version_strict "${target_home}/share/cpamp/provenance.json")"; then
+      rollback_and_fail "Upgrade failed: installed provenance.json failed strict validation; rolling back"
+    fi
+    local reset_parsed_payload=""
+    if ! reset_parsed_payload="$(_parse_slot_state_json_strict "${eff_slot_state_file}")"; then
+      rollback_and_fail "Upgrade failed: slot-state.json failed strict validation after swap; rolling back"
+    fi
+    local _parsed_slot_state="" _parsed_active_slot="" _parsed_snapshot_dir=""
+    _read_parsed_slot_state_lines "${reset_parsed_payload}"
+    local prev_slot_state="${_parsed_slot_state}"
+    local prev_active_slot="${_parsed_active_slot}"
+    if [ "${prev_slot_state}" = "trial" ] || [ "${prev_slot_state}" = "recovery_required" ]; then
+      rollback_and_fail "Upgrade failed: slot-state.json transitioned to ${prev_slot_state} before reset; rolling back"
+    fi
+    if { [ "${prev_slot_state}" = "committed" ] || [ "${prev_slot_state}" = "rolled_back" ]; } &&
+      [ -n "${prev_active_slot}" ] && semver_v2_gte "${new_bundle_version}" "${prev_active_slot}"; then
       if cp -p "${eff_slot_state_file}" "${backup_dir}/slot-state.json.bak" 2>/dev/null; then
         local now_utc=""
         now_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '1970-01-01T00:00:00Z')"
@@ -6008,18 +7367,42 @@ EOF
   _cpamp_post_start_phase=0
   trap - INT TERM
 
-  if [ "${slot_state_reset_performed}" -eq 1 ] && [ -n "${new_bundle_version}" ] && [ ! -L "${eff_slots_dir}" ] && [ -d "${eff_slots_dir}" ]; then
-    local slot_dir_candidate slot_ver_name
-    for slot_dir_candidate in "${eff_slots_dir}"/v*; do
-      [ -e "${slot_dir_candidate}" ] || continue
-      [ -L "${slot_dir_candidate}" ] && continue
-      [ -d "${slot_dir_candidate}" ] || continue
-      slot_ver_name="$(basename "${slot_dir_candidate}")"
-      if semver_v2_gte "${new_bundle_version}" "${slot_ver_name}"; then
-        chmod -R u+w "${slot_dir_candidate}" 2>/dev/null || true
-        rm -rf "${slot_dir_candidate}" 2>/dev/null || true
+  if [ "${slot_state_reset_performed}" -eq 1 ] && [ -n "${new_bundle_version}" ]; then
+    if _resolve_canonical_runtime_root \
+      "${target_home}" \
+      "${eff_data_dir}" \
+      "${eff_runtime_data_dir}" \
+      "${eff_journal_path}" \
+      "post_install_cleanup" &&
+      [ ! -L "${_eff_slots_dir}" ] && [ -d "${_eff_slots_dir}" ] &&
+      [ -r "${_eff_slots_dir}" ] && [ -x "${_eff_slots_dir}" ]; then
+      if ! _verify_trusted_slots_dir "${_eff_slots_dir}"; then
+        echo "Warning: skipping post-install slot pruning because ${_eff_slots_dir} failed ownership/permission checks." >&2
+      else
+        local prune_parsed_payload=""
+        if prune_parsed_payload="$(_parse_slot_state_json_strict "${_eff_slot_state_file}")"; then
+          local _parsed_slot_state="" _parsed_active_slot="" _parsed_snapshot_dir=""
+          _read_parsed_slot_state_lines "${prune_parsed_payload}"
+          if [ "${_parsed_slot_state}" = "none" ] && [ -z "${_parsed_active_slot}" ]; then
+            local slot_dir_candidate slot_ver_name
+            for slot_dir_candidate in "${_eff_slots_dir}"/v*; do
+              [ -e "${slot_dir_candidate}" ] || continue
+              [ -L "${slot_dir_candidate}" ] && continue
+              [ -d "${slot_dir_candidate}" ] || continue
+              slot_ver_name="${slot_dir_candidate##*/}"
+              case "${slot_ver_name}" in
+                *$'\n'*) continue ;;
+              esac
+              LC_ALL=C _is_valid_canonical_slot_version "${slot_ver_name}" || continue
+              if LC_ALL=C semver_v2_gte "${new_bundle_version}" "${slot_ver_name}"; then
+                chmod -R u+w "${slot_dir_candidate}" 2>/dev/null || true
+                rm -rf "${slot_dir_candidate}" 2>/dev/null || true
+              fi
+            done
+          fi
+        fi
       fi
-    done
+    fi
   fi
   rm -rf "${backup_dir}" "${stage_dir}"
   _cpamp_upgrade_stage_dir=""
