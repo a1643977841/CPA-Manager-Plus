@@ -553,10 +553,11 @@ func TestPatchCodexInspectionPreservesUntouchedFieldsAndDoesNotNotifyOrStartColl
 			Workers:              3,
 			DeleteWorkers:        2,
 			Timeout:              12000,
-			Retries:              2,
+			Retries:              1,
+			XAIInferenceEnabled:  true,
 			UsedPercentThreshold: 95,
 			QuotaWindowMode:      model.CodexInspectionQuotaWindowModeFiveHour,
-			SampleSize:           10,
+			SampleSize:           5,
 			AutoActionMode:       model.CodexInspectionAutoActionDisable,
 			AutoRecoverEnabled:   true,
 		},
@@ -572,39 +573,108 @@ func TestPatchCodexInspectionPreservesUntouchedFieldsAndDoesNotNotifyOrStartColl
 	var notified atomic.Int32
 	svc.SetRetentionChangedNotifier(func() { notified.Add(1) })
 
-	res, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionConfig{
+	// Partial enabled=false patch preserves all untouched fields without notifying or starting collector.
+	res, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
 		Enabled: BoolPtr(false),
-		Schedule: store.ManagerCodexInspectionScheduleConfig{
-			Mode:            model.CodexInspectionScheduleModeInterval,
-			IntervalMinutes: 90,
-			TimeZone:        "Asia/Shanghai",
-		},
-		TargetTypes:          []string{model.CodexInspectionTargetCodex},
-		Workers:              2,
-		DeleteWorkers:        2,
-		Timeout:              15000,
-		Retries:              0,
-		UsedPercentThreshold: 88.5,
-		QuotaWindowMode:      model.CodexInspectionQuotaWindowModeEither,
-		SampleSize:           0,
-		AutoActionMode:       model.CodexInspectionAutoActionNone,
-		AutoRecoverEnabled:   false,
 	})
 	if err != nil {
-		t.Fatalf("PatchCodexInspection failed: %v", err)
+		t.Fatalf("partial PatchCodexInspection(enabled=false) failed: %v", err)
 	}
-	if res.Config.CodexInspection.Enabled == nil || *res.Config.CodexInspection.Enabled {
-		t.Fatalf("expected codexInspection.enabled=false, got %#v", res.Config.CodexInspection)
+	if res.Config.CodexInspection.Enabled == nil || *res.Config.CodexInspection.Enabled ||
+		res.Config.CodexInspection.Retries != 1 ||
+		res.Config.CodexInspection.SampleSize != 5 ||
+		!res.Config.CodexInspection.XAIInferenceEnabled ||
+		!res.Config.CodexInspection.AutoRecoverEnabled ||
+		res.Config.CodexInspection.Workers != 3 ||
+		res.Config.CodexInspection.DeleteWorkers != 2 ||
+		res.Config.CodexInspection.Schedule.Mode != model.CodexInspectionScheduleModeTimePoints ||
+		res.Config.CodexInspection.Schedule.TimeZone != "UTC" ||
+		len(res.Config.CodexInspection.Schedule.TimePoints) != 2 {
+		t.Fatalf("partial enabled=false altered untouched fields: %#v", res.Config.CodexInspection)
+	}
+
+	// Partial workers=8 patch preserves deleteWorkers=2.
+	workers8 := 8
+	res, err = svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{Workers: &workers8})
+	if err != nil {
+		t.Fatalf("partial PatchCodexInspection(workers=8) failed: %v", err)
+	}
+	if res.Config.CodexInspection.Workers != 8 || res.Config.CodexInspection.DeleteWorkers != 2 {
+		t.Fatalf("workers/deleteWorkers = (%d, %d), want (8, 2)", res.Config.CodexInspection.Workers, res.Config.CodexInspection.DeleteWorkers)
+	}
+
+	// Explicit zero/false values and schedule clearing are honored.
+	modeInterval := model.CodexInspectionScheduleModeInterval
+	interval90 := 90
+	emptyPoints := []string{}
+	tzShanghai := "Asia/Shanghai"
+	emptyTZ := ""
+	zero := 0
+	threshold := 88.5
+	quotaEither := model.CodexInspectionQuotaWindowModeEither
+	autoNone := model.CodexInspectionAutoActionNone
+	targetXAI := model.CodexInspectionTargetXAI
+
+	res, err = svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
+		Schedule: &store.ManagerCodexInspectionSchedulePatch{
+			Mode:            &modeInterval,
+			IntervalMinutes: &interval90,
+			TimePoints:      &emptyPoints,
+			TimeZone:        &tzShanghai,
+		},
+		TargetType:           &targetXAI,
+		Retries:              &zero,
+		XAIInferenceEnabled:  BoolPtr(false),
+		UsedPercentThreshold: &threshold,
+		QuotaWindowMode:      &quotaEither,
+		SampleSize:           &zero,
+		AutoActionMode:       &autoNone,
+		AutoRecoverEnabled:   BoolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("explicit zero/false PatchCodexInspection failed: %v", err)
 	}
 	if res.Config.CodexInspection.Schedule.Mode != model.CodexInspectionScheduleModeInterval ||
 		res.Config.CodexInspection.Schedule.IntervalMinutes != 90 ||
+		len(res.Config.CodexInspection.Schedule.TimePoints) != 0 ||
 		res.Config.CodexInspection.Schedule.TimeZone != "Asia/Shanghai" ||
+		res.Config.CodexInspection.TargetType != model.CodexInspectionTargetXAI ||
+		len(res.Config.CodexInspection.TargetTypes) != 1 ||
+		res.Config.CodexInspection.TargetTypes[0] != model.CodexInspectionTargetXAI ||
 		res.Config.CodexInspection.UsedPercentThreshold != 88.5 ||
 		res.Config.CodexInspection.Retries != 0 ||
 		res.Config.CodexInspection.SampleSize != 0 ||
-		res.Config.CodexInspection.AutoRecoverEnabled {
-		t.Fatalf("unexpected codexInspection after patch: %#v", res.Config.CodexInspection)
+		res.Config.CodexInspection.XAIInferenceEnabled ||
+		res.Config.CodexInspection.AutoRecoverEnabled ||
+		res.Config.CodexInspection.AutoActionMode != model.CodexInspectionAutoActionNone ||
+		res.Config.CodexInspection.QuotaWindowMode != model.CodexInspectionQuotaWindowModeEither {
+		t.Fatalf("unexpected codexInspection after zero/false patch: %#v", res.Config.CodexInspection)
 	}
+
+	// Clearing timeZone explicitly with &"" clears stored "Asia/Shanghai".
+	res, err = svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
+		Schedule: &store.ManagerCodexInspectionSchedulePatch{TimeZone: &emptyTZ},
+	})
+	if err != nil {
+		t.Fatalf("clear timeZone failed: %v", err)
+	}
+	if res.Config.CodexInspection.Schedule.TimeZone != "" {
+		t.Fatalf("timeZone = %q, want empty", res.Config.CodexInspection.Schedule.TimeZone)
+	}
+
+	// Multi-target normalization deduplicates and aligns targetType to targetTypes[0].
+	targets := []string{model.CodexInspectionTargetXAI, model.CodexInspectionTargetCodex, model.CodexInspectionTargetXAI}
+	res, err = svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{TargetTypes: &targets})
+	if err != nil {
+		t.Fatalf("targetTypes normalization failed: %v", err)
+	}
+	if res.Config.CodexInspection.TargetType != model.CodexInspectionTargetCodex ||
+		len(res.Config.CodexInspection.TargetTypes) != 2 ||
+		res.Config.CodexInspection.TargetTypes[0] != model.CodexInspectionTargetCodex ||
+		res.Config.CodexInspection.TargetTypes[1] != model.CodexInspectionTargetXAI {
+		t.Fatalf("unexpected normalized targets: %#v", res.Config.CodexInspection)
+	}
+
 	if notified.Load() != 0 {
 		t.Fatalf("codexInspection patch notified retention worker %d times, want 0", notified.Load())
 	}
@@ -625,15 +695,110 @@ func TestPatchCodexInspectionPreservesUntouchedFieldsAndDoesNotNotifyOrStartColl
 		t.Fatalf("patch altered CPAConnection: got %#v want %#v", stored.CPAConnection, seed.CPAConnection)
 	}
 
-	for _, bad := range []store.ManagerCodexInspectionConfig{
-		{TargetType: "anthropic"},
-		{TargetTypes: []string{}},
-		{TargetTypes: []string{"codex", "anthropic"}},
-		{Schedule: store.ManagerCodexInspectionScheduleConfig{TimeZone: "Mars/Olympus"}},
+	badTarget := "anthropic"
+	emptyTarget := ""
+	emptyTargets := []string{}
+	mixedTargets := []string{"codex", "anthropic"}
+	badZone := "Mars/Olympus"
+	negOne := -1
+	negTen := -10
+	overThreshold := 999.0
+	badMode := "bogus"
+	badSchedMode := "cron"
+	badPoints := []string{"99:99"}
+	modeTimePoints := model.CodexInspectionScheduleModeTimePoints
+	for _, bad := range []store.ManagerCodexInspectionPatch{
+		{},
+		{Schedule: &store.ManagerCodexInspectionSchedulePatch{}},
+		{TargetType: &badTarget},
+		{TargetType: &emptyTarget},
+		{TargetTypes: &emptyTargets},
+		{TargetTypes: &mixedTargets},
+		{TargetTypes: &[]string{"codex"}, TargetType: &badTarget},
+		{Workers: &negOne},
+		{DeleteWorkers: &zero},
+		{Timeout: &negTen},
+		{Retries: &negOne},
+		{SampleSize: &negOne},
+		{UsedPercentThreshold: &overThreshold},
+		{QuotaWindowMode: &badMode},
+		{AutoActionMode: &badMode},
+		{Schedule: &store.ManagerCodexInspectionSchedulePatch{Mode: &badSchedMode}},
+		{Schedule: &store.ManagerCodexInspectionSchedulePatch{IntervalMinutes: &negTen}},
+		{Schedule: &store.ManagerCodexInspectionSchedulePatch{TimePoints: &badPoints}},
+		{Schedule: &store.ManagerCodexInspectionSchedulePatch{TimeZone: &badZone}},
+		{Schedule: &store.ManagerCodexInspectionSchedulePatch{Mode: &modeTimePoints}},
 	} {
 		if _, err := svc.PatchCodexInspection(t.Context(), bad); err == nil {
 			t.Fatalf("expected validation error for %#v", bad)
 		}
+	}
+}
+
+func TestPatchCodexInspectionConcurrentDisjointPatchesPreserveBothUpdates(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	collector := collectorservice.New(collectorpkg.NewManager(cfg, st))
+	t.Cleanup(func() { _ = collector.StopAndWait(context.Background()) })
+	svc := New(cfg, st, collector)
+
+	seed := store.ManagerConfig{
+		CPAConnection: store.ManagerCPAConnectionConfig{
+			CPABaseURL:    "http://127.0.0.1:18318",
+			ManagementKey: "concurrent-key",
+		},
+		CodexInspection: model.DefaultCodexInspectionConfig(),
+	}
+	seed.CodexInspection.Enabled = BoolPtr(true)
+	seed.CodexInspection.Workers = 3
+	seed.CodexInspection.DeleteWorkers = 2
+	seed.CodexInspection.Retries = 1
+	seed.CodexInspection.SampleSize = 5
+	if err := st.SaveManagerConfigAndSetup(t.Context(), seed, SetupFromManagerConfig(seed)); err != nil {
+		t.Fatal(err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	workers8 := 8
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
+			Enabled: BoolPtr(false),
+		})
+		errs <- err
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
+			Workers: &workers8,
+		})
+		errs <- err
+	}()
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent PatchCodexInspection failed: %v", err)
+		}
+	}
+
+	stored, ok, err := st.LoadManagerConfig(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("LoadManagerConfig: ok=%v err=%v", ok, err)
+	}
+	if stored.CodexInspection.Enabled == nil || *stored.CodexInspection.Enabled ||
+		stored.CodexInspection.Workers != 8 ||
+		stored.CodexInspection.DeleteWorkers != 2 ||
+		stored.CodexInspection.Retries != 1 ||
+		stored.CodexInspection.SampleSize != 5 {
+		t.Fatalf("lost update after concurrent patches: %#v", stored.CodexInspection)
 	}
 }
 
@@ -647,11 +812,13 @@ func TestPatchCodexInspectionMissingManagerRowDoNotPersistConnectionOrMintRevisi
 		svc := New(cfg, st, collector)
 		svc.UseExternalCollectorLifecycle()
 
-		res, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionConfig{
+		modeInterval := model.CodexInspectionScheduleModeInterval
+		interval30 := 30
+		res, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
 			Enabled: BoolPtr(false),
-			Schedule: store.ManagerCodexInspectionScheduleConfig{
-				Mode:            model.CodexInspectionScheduleModeInterval,
-				IntervalMinutes: 30,
+			Schedule: &store.ManagerCodexInspectionSchedulePatch{
+				Mode:            &modeInterval,
+				IntervalMinutes: &interval30,
 			},
 		})
 		if err != nil {
@@ -691,11 +858,13 @@ func TestPatchCodexInspectionMissingManagerRowDoNotPersistConnectionOrMintRevisi
 			t.Fatal(err)
 		}
 
-		res, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionConfig{
+		modeInterval := model.CodexInspectionScheduleModeInterval
+		interval15 := 15
+		res, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
 			Enabled: BoolPtr(true),
-			Schedule: store.ManagerCodexInspectionScheduleConfig{
-				Mode:            model.CodexInspectionScheduleModeInterval,
-				IntervalMinutes: 15,
+			Schedule: &store.ManagerCodexInspectionSchedulePatch{
+				Mode:            &modeInterval,
+				IntervalMinutes: &interval15,
 			},
 		})
 		if err != nil {

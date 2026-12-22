@@ -21,7 +21,7 @@ import (
 
 const (
 	MaxPutBodyBytes                int64 = 64 << 10
-	MaxPatchBodyBytes              int64 = 4096
+	MaxPatchBodyBytes              int64 = 16 << 10
 	invalidManagerConfigPatchError       = "exactly one of enabled, collector, retention, or codexInspection is required"
 )
 
@@ -156,7 +156,7 @@ type managerConfigPatchRequest struct {
 	Enabled         *bool
 	Collector       *store.ManagerCollectorPatch
 	Retention       *store.ManagerRetentionPatch
-	CodexInspection *store.ManagerCodexInspectionConfig
+	CodexInspection *store.ManagerCodexInspectionPatch
 }
 
 func CloseUnreadBody(w http.ResponseWriter, r *http.Request) {
@@ -261,11 +261,11 @@ func decodeManagerConfigPatchRequest(w http.ResponseWriter, r *http.Request) (ma
 			}
 			req.Retention = &patch
 		case "codexInspection":
-			cfg, ok := decodeCodexInspectionObject(decoder)
-			if !ok {
+			patch, ok := decodeCodexInspectionObject(decoder)
+			if !ok || patch.IsEmpty() {
 				return managerConfigPatchRequest{}, invalidErr
 			}
-			req.CodexInspection = &cfg
+			req.CodexInspection = &patch
 		default:
 			return managerConfigPatchRequest{}, invalidErr
 		}
@@ -389,188 +389,188 @@ func decodeRetentionPatchObject(decoder *json.Decoder) (store.ManagerRetentionPa
 	return patch, len(seen) > 0
 }
 
-func decodeCodexInspectionObject(decoder *json.Decoder) (store.ManagerCodexInspectionConfig, bool) {
+func decodeCodexInspectionObject(decoder *json.Decoder) (store.ManagerCodexInspectionPatch, bool) {
 	opening, err := decoder.Token()
 	if err != nil || opening != json.Delim('{') {
-		return store.ManagerCodexInspectionConfig{}, false
+		return store.ManagerCodexInspectionPatch{}, false
 	}
 	seen := make(map[string]bool, 18)
-	var cfg store.ManagerCodexInspectionConfig
+	var patch store.ManagerCodexInspectionPatch
 	for decoder.More() {
 		keyToken, err := decoder.Token()
 		field, ok := keyToken.(string)
 		if err != nil || !ok || seen[field] {
-			return store.ManagerCodexInspectionConfig{}, false
+			return store.ManagerCodexInspectionPatch{}, false
 		}
 		seen[field] = true
 		switch field {
 		case "enabled":
 			val, ok := decodeJSONBool(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.Enabled = &val
+			patch.Enabled = &val
 		case "schedule":
 			schedule, ok := decodeCodexInspectionScheduleObject(decoder)
-			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+			if !ok || schedule.IsEmpty() {
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.Schedule = schedule
+			patch.Schedule = &schedule
 		case "targetTypes":
 			val, ok := decodeJSONStringSlice(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.TargetTypes = val
+			patch.TargetTypes = &val
 		case "targetType":
 			val, ok := decodeJSONString(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.TargetType = val
+			patch.TargetType = &val
 		case "workers":
 			val, ok := decodeJSONInt(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.Workers = val
+			patch.Workers = &val
 		case "deleteWorkers":
 			val, ok := decodeJSONInt(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.DeleteWorkers = val
+			patch.DeleteWorkers = &val
 		case "timeout":
 			val, ok := decodeJSONInt(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.Timeout = val
+			patch.Timeout = &val
 		case "retries":
 			val, ok := decodeJSONInt(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.Retries = val
+			patch.Retries = &val
 		case "userAgent":
 			val, ok := decodeJSONString(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.UserAgent = val
+			patch.UserAgent = &val
 		case "xaiInferenceUserAgent":
 			val, ok := decodeJSONString(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.XAIInferenceUserAgent = val
+			patch.XAIInferenceUserAgent = &val
 		case "xaiInferenceEnabled":
 			val, ok := decodeJSONBool(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.XAIInferenceEnabled = val
+			patch.XAIInferenceEnabled = &val
 		case "xaiInferenceModel":
 			val, ok := decodeJSONString(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.XAIInferenceModel = val
+			patch.XAIInferenceModel = &val
 		case "xaiInferencePrompt":
 			val, ok := decodeJSONString(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.XAIInferencePrompt = val
+			patch.XAIInferencePrompt = &val
 		case "usedPercentThreshold":
 			val, ok := decodeJSONFloat64(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.UsedPercentThreshold = val
+			patch.UsedPercentThreshold = &val
 		case "quotaWindowMode":
 			val, ok := decodeJSONString(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.QuotaWindowMode = val
+			patch.QuotaWindowMode = &val
 		case "sampleSize":
 			val, ok := decodeJSONInt(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.SampleSize = val
+			patch.SampleSize = &val
 		case "autoActionMode":
 			val, ok := decodeJSONString(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.AutoActionMode = val
+			patch.AutoActionMode = &val
 		case "autoRecoverEnabled":
 			val, ok := decodeJSONBool(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionConfig{}, false
+				return store.ManagerCodexInspectionPatch{}, false
 			}
-			cfg.AutoRecoverEnabled = val
+			patch.AutoRecoverEnabled = &val
 		default:
-			return store.ManagerCodexInspectionConfig{}, false
+			return store.ManagerCodexInspectionPatch{}, false
 		}
 	}
 	closing, err := decoder.Token()
 	if err != nil || closing != json.Delim('}') {
-		return store.ManagerCodexInspectionConfig{}, false
+		return store.ManagerCodexInspectionPatch{}, false
 	}
-	return cfg, len(seen) > 0
+	return patch, len(seen) > 0 && !patch.IsEmpty()
 }
 
-func decodeCodexInspectionScheduleObject(decoder *json.Decoder) (store.ManagerCodexInspectionScheduleConfig, bool) {
+func decodeCodexInspectionScheduleObject(decoder *json.Decoder) (store.ManagerCodexInspectionSchedulePatch, bool) {
 	opening, err := decoder.Token()
 	if err != nil || opening != json.Delim('{') {
-		return store.ManagerCodexInspectionScheduleConfig{}, false
+		return store.ManagerCodexInspectionSchedulePatch{}, false
 	}
 	seen := make(map[string]bool, 4)
-	var schedule store.ManagerCodexInspectionScheduleConfig
+	var schedule store.ManagerCodexInspectionSchedulePatch
 	for decoder.More() {
 		keyToken, err := decoder.Token()
 		field, ok := keyToken.(string)
 		if err != nil || !ok || seen[field] {
-			return store.ManagerCodexInspectionScheduleConfig{}, false
+			return store.ManagerCodexInspectionSchedulePatch{}, false
 		}
 		seen[field] = true
 		switch field {
 		case "mode":
 			val, ok := decodeJSONString(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionScheduleConfig{}, false
+				return store.ManagerCodexInspectionSchedulePatch{}, false
 			}
-			schedule.Mode = val
+			schedule.Mode = &val
 		case "timePoints":
 			val, ok := decodeJSONStringSlice(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionScheduleConfig{}, false
+				return store.ManagerCodexInspectionSchedulePatch{}, false
 			}
-			schedule.TimePoints = val
+			schedule.TimePoints = &val
 		case "intervalMinutes":
 			val, ok := decodeJSONInt(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionScheduleConfig{}, false
+				return store.ManagerCodexInspectionSchedulePatch{}, false
 			}
-			schedule.IntervalMinutes = val
+			schedule.IntervalMinutes = &val
 		case "timeZone":
 			val, ok := decodeJSONString(decoder)
 			if !ok {
-				return store.ManagerCodexInspectionScheduleConfig{}, false
+				return store.ManagerCodexInspectionSchedulePatch{}, false
 			}
-			schedule.TimeZone = val
+			schedule.TimeZone = &val
 		default:
-			return store.ManagerCodexInspectionScheduleConfig{}, false
+			return store.ManagerCodexInspectionSchedulePatch{}, false
 		}
 	}
 	closing, err := decoder.Token()
 	if err != nil || closing != json.Delim('}') {
-		return store.ManagerCodexInspectionScheduleConfig{}, false
+		return store.ManagerCodexInspectionSchedulePatch{}, false
 	}
-	return schedule, true
+	return schedule, len(seen) > 0
 }
 
 func decodeJSONStringSlice(decoder *json.Decoder) ([]string, bool) {

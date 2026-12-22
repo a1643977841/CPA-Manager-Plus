@@ -19,6 +19,7 @@ import (
 	usageadapter "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityusage"
 	usageapp "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityusage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
@@ -1822,8 +1823,8 @@ func TestUpgradeCompletedUsageServiceConfigCollectorFencingAndOversizedPatch(t *
 		return res.StatusCode, raw
 	}
 
-	// 1. Oversized PATCH /cpamp/usage-service/config (>4096 bytes) is rejected with 400 Bad Request.
-	oversizedBody := `{"collector":{"queue":"` + strings.Repeat("x", 4100) + `"}}`
+	// 1. Oversized PATCH /cpamp/usage-service/config (> MaxPatchBodyBytes) is rejected with 400 Bad Request.
+	oversizedBody := `{"collector":{"queue":"` + strings.Repeat("x", int(managerconfig.MaxPatchBodyBytes)+64) + `"}}`
 	code, raw := callExt(http.MethodPatch, "/ext-console/api/v2/cpamp/usage-service/config", oversizedBody)
 	if code != http.StatusBadRequest {
 		t.Fatalf("oversized PATCH /cpamp/usage-service/config = %d %s, want 400", code, raw)

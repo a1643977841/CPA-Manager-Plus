@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -614,22 +616,28 @@ func (s *Service) PatchRetention(ctx context.Context, patch store.ManagerRetenti
 	}, nil
 }
 
-// PatchCodexInspection updates the codexInspection section without altering
-// CPAConnection, Collector, Retention, or untouched persisted fields, and
-// without restarting the usage collector or notifying the retention worker.
-func (s *Service) PatchCodexInspection(ctx context.Context, submitted store.ManagerCodexInspectionConfig) (Response, error) {
+// PatchCodexInspection updates supplied codexInspection fields atomically
+// without altering CPAConnection, Collector, Retention, or untouched persisted
+// fields, and without restarting the usage collector or notifying the retention
+// worker.
+func (s *Service) PatchCodexInspection(ctx context.Context, patch store.ManagerCodexInspectionPatch) (Response, error) {
+	if patch.IsEmpty() {
+		return Response{}, errors.New("codexInspection patch requires at least one field")
+	}
+	if patch.Schedule != nil && patch.Schedule.IsEmpty() {
+		return Response{}, errors.New("codexInspection schedule patch requires at least one field")
+	}
 	runtimeMode, err := s.resolveRuntimeMode(ctx)
 	if err != nil {
 		return Response{}, err
 	}
-	current, _, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+	if _, _, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode); err != nil {
+		return Response{}, err
+	}
+	normalized, err := normalizeCodexInspectionPatch(patch)
 	if err != nil {
 		return Response{}, err
 	}
-	if err := model.ValidateCodexInspectionConfig(submitted); err != nil {
-		return Response{}, err
-	}
-	normalized := store.NormalizeCodexInspectionConfig(submitted, current.CodexInspection)
 	if _, err := s.store.PatchManagerCodexInspectionConfig(ctx, normalized); err != nil {
 		return Response{}, err
 	}
@@ -642,6 +650,196 @@ func (s *Service) PatchCodexInspection(ctx context.Context, submitted store.Mana
 		Source:      string(nextSource),
 		RuntimeMode: runtimeMode,
 	}, nil
+}
+
+func normalizeCodexInspectionPatch(patch store.ManagerCodexInspectionPatch) (store.ManagerCodexInspectionPatch, error) {
+	normalized := store.ManagerCodexInspectionPatch{}
+	if patch.Enabled != nil {
+		enabled := *patch.Enabled
+		normalized.Enabled = &enabled
+	}
+	if patch.Schedule != nil {
+		if patch.Schedule.IsEmpty() {
+			return store.ManagerCodexInspectionPatch{}, errors.New("codexInspection schedule patch requires at least one field")
+		}
+		schedule := &store.ManagerCodexInspectionSchedulePatch{}
+		if patch.Schedule.Mode != nil {
+			mode := strings.ToLower(strings.TrimSpace(*patch.Schedule.Mode))
+			switch mode {
+			case model.CodexInspectionScheduleModeInterval, model.CodexInspectionScheduleModeTimePoints:
+				schedule.Mode = &mode
+			default:
+				return store.ManagerCodexInspectionPatch{}, fmt.Errorf(
+					"schedule.mode must be %s or %s",
+					model.CodexInspectionScheduleModeInterval,
+					model.CodexInspectionScheduleModeTimePoints,
+				)
+			}
+		}
+		if patch.Schedule.IntervalMinutes != nil {
+			interval := *patch.Schedule.IntervalMinutes
+			if interval <= 0 {
+				return store.ManagerCodexInspectionPatch{}, errors.New("schedule.intervalMinutes must be greater than 0")
+			}
+			schedule.IntervalMinutes = &interval
+		}
+		if patch.Schedule.TimePoints != nil {
+			seen := make(map[string]struct{}, len(*patch.Schedule.TimePoints))
+			points := make([]string, 0, len(*patch.Schedule.TimePoints))
+			for _, rawPoint := range *patch.Schedule.TimePoints {
+				point, ok := model.NormalizeCodexInspectionTimePoint(rawPoint)
+				if !ok {
+					return store.ManagerCodexInspectionPatch{}, fmt.Errorf("invalid schedule time point %q", rawPoint)
+				}
+				if _, exists := seen[point]; exists {
+					continue
+				}
+				seen[point] = struct{}{}
+				points = append(points, point)
+			}
+			sort.Strings(points)
+			schedule.TimePoints = &points
+		}
+		if patch.Schedule.TimeZone != nil {
+			tz := strings.TrimSpace(*patch.Schedule.TimeZone)
+			if tz != "" {
+				if err := model.ValidateCodexInspectionTimeZone(tz); err != nil {
+					return store.ManagerCodexInspectionPatch{}, err
+				}
+			}
+			schedule.TimeZone = &tz
+		}
+		normalized.Schedule = schedule
+	}
+	if patch.TargetType != nil {
+		targetType := strings.ToLower(strings.TrimSpace(*patch.TargetType))
+		if !model.IsCodexInspectionTargetType(targetType) {
+			return store.ManagerCodexInspectionPatch{}, fmt.Errorf("unsupported inspection target type %q", *patch.TargetType)
+		}
+		normalized.TargetType = &targetType
+		if patch.TargetTypes == nil {
+			targets := []string{targetType}
+			normalized.TargetTypes = &targets
+		}
+	}
+	if patch.TargetTypes != nil {
+		if len(*patch.TargetTypes) == 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("at least one inspection target type is required")
+		}
+		for _, rawTarget := range *patch.TargetTypes {
+			if !model.IsCodexInspectionTargetType(rawTarget) {
+				return store.ManagerCodexInspectionPatch{}, fmt.Errorf("unsupported inspection target type %q", rawTarget)
+			}
+		}
+		targets := model.NormalizeCodexInspectionTargetTypes(*patch.TargetTypes, "")
+		normalized.TargetTypes = &targets
+		primary := targets[0]
+		normalized.TargetType = &primary
+	}
+	if patch.Workers != nil {
+		workers := *patch.Workers
+		if workers <= 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("workers must be greater than 0")
+		}
+		normalized.Workers = &workers
+	}
+	if patch.DeleteWorkers != nil {
+		deleteWorkers := *patch.DeleteWorkers
+		if deleteWorkers <= 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("deleteWorkers must be greater than 0")
+		}
+		normalized.DeleteWorkers = &deleteWorkers
+	}
+	if patch.Timeout != nil {
+		timeout := *patch.Timeout
+		if timeout <= 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("timeout must be greater than 0")
+		}
+		normalized.Timeout = &timeout
+	}
+	if patch.Retries != nil {
+		retries := *patch.Retries
+		if retries < 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("retries must be 0 or greater")
+		}
+		normalized.Retries = &retries
+	}
+	if patch.UserAgent != nil {
+		ua := strings.TrimSpace(*patch.UserAgent)
+		normalized.UserAgent = &ua
+	}
+	if patch.XAIInferenceUserAgent != nil {
+		ua := strings.TrimSpace(*patch.XAIInferenceUserAgent)
+		if ua != "" {
+			ua = model.NormalizeXAIInferenceUserAgent(ua, "")
+		}
+		normalized.XAIInferenceUserAgent = &ua
+	}
+	if patch.XAIInferenceEnabled != nil {
+		enabled := *patch.XAIInferenceEnabled
+		normalized.XAIInferenceEnabled = &enabled
+	}
+	if patch.XAIInferenceModel != nil {
+		m := strings.TrimSpace(*patch.XAIInferenceModel)
+		normalized.XAIInferenceModel = &m
+	}
+	if patch.XAIInferencePrompt != nil {
+		p := strings.TrimSpace(*patch.XAIInferencePrompt)
+		normalized.XAIInferencePrompt = &p
+	}
+	if patch.UsedPercentThreshold != nil {
+		threshold := *patch.UsedPercentThreshold
+		if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold < 0 || threshold > 100 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("usedPercentThreshold must be between 0 and 100")
+		}
+		normalized.UsedPercentThreshold = &threshold
+	}
+	if patch.QuotaWindowMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*patch.QuotaWindowMode))
+		switch mode {
+		case model.CodexInspectionQuotaWindowModeEither,
+			model.CodexInspectionQuotaWindowModeFiveHour,
+			model.CodexInspectionQuotaWindowModeLong:
+			normalized.QuotaWindowMode = &mode
+		default:
+			return store.ManagerCodexInspectionPatch{}, fmt.Errorf(
+				"quotaWindowMode must be %s, %s, or %s",
+				model.CodexInspectionQuotaWindowModeEither,
+				model.CodexInspectionQuotaWindowModeFiveHour,
+				model.CodexInspectionQuotaWindowModeLong,
+			)
+		}
+	}
+	if patch.SampleSize != nil {
+		sampleSize := *patch.SampleSize
+		if sampleSize < 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("sampleSize must be 0 or greater")
+		}
+		normalized.SampleSize = &sampleSize
+	}
+	if patch.AutoActionMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*patch.AutoActionMode))
+		switch mode {
+		case model.CodexInspectionAutoActionNone,
+			model.CodexInspectionAutoActionEnable,
+			model.CodexInspectionAutoActionDisable,
+			model.CodexInspectionAutoActionDelete:
+			normalized.AutoActionMode = &mode
+		default:
+			return store.ManagerCodexInspectionPatch{}, fmt.Errorf(
+				"autoActionMode must be %s, %s, %s, or %s",
+				model.CodexInspectionAutoActionNone,
+				model.CodexInspectionAutoActionEnable,
+				model.CodexInspectionAutoActionDisable,
+				model.CodexInspectionAutoActionDelete,
+			)
+		}
+	}
+	if patch.AutoRecoverEnabled != nil {
+		enabled := *patch.AutoRecoverEnabled
+		normalized.AutoRecoverEnabled = &enabled
+	}
+	return normalized, nil
 }
 
 func (s *Service) ResolveRetention(ctx context.Context) (bool, int, error) {

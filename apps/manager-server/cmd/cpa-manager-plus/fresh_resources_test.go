@@ -584,10 +584,10 @@ func TestFreshBridgedUsageServiceConfigOversizedPatchRejected(t *testing.T) {
 	app := newInstallationTestApplication(t)
 	markFreshProductComplete(t, app)
 
-	oversizedQueue := strings.Repeat("q", 4100)
+	oversizedQueue := strings.Repeat("q", int(managerconfig.MaxPatchBodyBytes)+64)
 	oversizedBody := `{"collector":{"queue":"` + oversizedQueue + `"}}`
-	if len(oversizedBody) <= 4096 {
-		t.Fatalf("test body length = %d, want > 4096", len(oversizedBody))
+	if int64(len(oversizedBody)) <= managerconfig.MaxPatchBodyBytes {
+		t.Fatalf("test body length = %d, want > %d", len(oversizedBody), managerconfig.MaxPatchBodyBytes)
 	}
 
 	for _, resource := range []string{"cpamp/usage-service/config", "cpamp/config"} {

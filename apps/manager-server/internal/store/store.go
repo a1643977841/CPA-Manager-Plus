@@ -49,6 +49,8 @@ type ManagerExternalUsageServiceConfig = model.ManagerExternalUsageServiceConfig
 type ManagerRetentionConfig = model.ManagerRetentionConfig
 type ManagerCollectorPatch = model.ManagerCollectorPatch
 type ManagerRetentionPatch = model.ManagerRetentionPatch
+type ManagerCodexInspectionPatch = model.ManagerCodexInspectionPatch
+type ManagerCodexInspectionSchedulePatch = model.ManagerCodexInspectionSchedulePatch
 type EmbeddedRuntimeDesiredLifecycle = model.EmbeddedRuntimeDesiredLifecycle
 type EmbeddedRuntimeDesiredState = model.EmbeddedRuntimeDesiredState
 type CodexInspectionRun = model.CodexInspectionRun
@@ -343,8 +345,8 @@ func (s *Store) PatchManagerRetentionConfig(ctx context.Context, patch ManagerRe
 	return s.Settings.PatchManagerRetentionConfig(ctx, patch)
 }
 
-func (s *Store) PatchManagerCodexInspectionConfig(ctx context.Context, cfg ManagerCodexInspectionConfig) (bool, error) {
-	return s.Settings.PatchManagerCodexInspectionConfig(ctx, cfg)
+func (s *Store) PatchManagerCodexInspectionConfig(ctx context.Context, patch ManagerCodexInspectionPatch) (bool, error) {
+	return s.Settings.PatchManagerCodexInspectionConfig(ctx, patch)
 }
 
 func (s *Store) SetEmbeddedRuntimeDesiredLifecycle(ctx context.Context, desired EmbeddedRuntimeDesiredLifecycle) (EmbeddedRuntimeDesiredState, error) {

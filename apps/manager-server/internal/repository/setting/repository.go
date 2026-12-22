@@ -36,7 +36,7 @@ type Repository interface {
 	PatchManagerCollectorEnabled(ctx context.Context, enabled bool) (bool, error)
 	PatchManagerCollectorConfig(ctx context.Context, patch model.ManagerCollectorPatch) (bool, error)
 	PatchManagerRetentionConfig(ctx context.Context, patch model.ManagerRetentionPatch) (bool, error)
-	PatchManagerCodexInspectionConfig(ctx context.Context, cfg model.ManagerCodexInspectionConfig) (bool, error)
+	PatchManagerCodexInspectionConfig(ctx context.Context, patch model.ManagerCodexInspectionPatch) (bool, error)
 	// LoadPersistedCPAConnectionRevision reports only the persisted DB-owned
 	// revision; effective env ownership and CPA instance identity remain separate.
 	LoadPersistedCPAConnectionRevision(ctx context.Context) (string, bool, error)
@@ -332,7 +332,7 @@ func (r *repository) PatchManagerRetentionConfig(ctx context.Context, patch mode
 	return patched, nil
 }
 
-func (r *repository) PatchManagerCodexInspectionConfig(ctx context.Context, cfg model.ManagerCodexInspectionConfig) (bool, error) {
+func (r *repository) PatchManagerCodexInspectionConfig(ctx context.Context, patch model.ManagerCodexInspectionPatch) (bool, error) {
 	updatedAtMS := time.Now().UnixMilli()
 	patched := false
 	err := r.saveWithConnectionRevision(ctx, false, func(tx *sql.Tx) error {
@@ -343,7 +343,7 @@ func (r *repository) PatchManagerCodexInspectionConfig(ctx context.Context, cfg 
 		case err != nil:
 			return err
 		}
-		data, err := patchCodexInspectionDocument([]byte(raw), cfg, updatedAtMS)
+		data, err := patchCodexInspectionDocument([]byte(raw), patch, updatedAtMS)
 		if err != nil {
 			return err
 		}
@@ -450,7 +450,13 @@ func patchRetentionDocument(raw []byte, patch model.ManagerRetentionPatch, updat
 	return json.Marshal(document)
 }
 
-func patchCodexInspectionDocument(raw []byte, cfg model.ManagerCodexInspectionConfig, updatedAtMS int64) ([]byte, error) {
+func patchCodexInspectionDocument(raw []byte, patch model.ManagerCodexInspectionPatch, updatedAtMS int64) ([]byte, error) {
+	if patch.IsEmpty() {
+		return nil, errors.New("codexInspection patch requires at least one field")
+	}
+	if patch.Schedule != nil && patch.Schedule.IsEmpty() {
+		return nil, errors.New("codexInspection schedule patch requires at least one field")
+	}
 	var document map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return nil, err
@@ -458,7 +464,169 @@ func patchCodexInspectionDocument(raw []byte, cfg model.ManagerCodexInspectionCo
 	if document == nil {
 		return nil, errors.New("manager_config_v1 must be a JSON object")
 	}
-	encoded, err := json.Marshal(cfg)
+	var codexInspection map[string]json.RawMessage
+	if existing, ok := document["codexInspection"]; ok && len(existing) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+		if err := json.Unmarshal(existing, &codexInspection); err != nil {
+			return nil, err
+		}
+	}
+	if codexInspection == nil {
+		codexInspection = map[string]json.RawMessage{}
+	}
+	if patch.Enabled != nil {
+		codexInspection["enabled"] = json.RawMessage(strconv.FormatBool(*patch.Enabled))
+	}
+	if patch.Schedule != nil {
+		var schedule map[string]json.RawMessage
+		if existing, ok := codexInspection["schedule"]; ok && len(existing) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+			if err := json.Unmarshal(existing, &schedule); err != nil {
+				return nil, err
+			}
+		}
+		if schedule == nil {
+			schedule = map[string]json.RawMessage{}
+		}
+		if patch.Schedule.Mode != nil {
+			encoded, err := json.Marshal(*patch.Schedule.Mode)
+			if err != nil {
+				return nil, err
+			}
+			schedule["mode"] = encoded
+		}
+		if patch.Schedule.TimePoints != nil {
+			points := *patch.Schedule.TimePoints
+			if points == nil {
+				points = []string{}
+			}
+			encoded, err := json.Marshal(points)
+			if err != nil {
+				return nil, err
+			}
+			schedule["timePoints"] = encoded
+		}
+		if patch.Schedule.IntervalMinutes != nil {
+			schedule["intervalMinutes"] = json.RawMessage(strconv.Itoa(*patch.Schedule.IntervalMinutes))
+		}
+		if patch.Schedule.TimeZone != nil {
+			encoded, err := json.Marshal(*patch.Schedule.TimeZone)
+			if err != nil {
+				return nil, err
+			}
+			schedule["timeZone"] = encoded
+		}
+		if patch.Schedule.Mode != nil || patch.Schedule.TimePoints != nil {
+			effectiveMode := ""
+			if rawMode, ok := schedule["mode"]; ok && len(bytes.TrimSpace(rawMode)) > 0 && !bytes.Equal(bytes.TrimSpace(rawMode), []byte("null")) {
+				if err := json.Unmarshal(rawMode, &effectiveMode); err != nil {
+					return nil, err
+				}
+				effectiveMode = strings.ToLower(strings.TrimSpace(effectiveMode))
+			}
+			var effectiveTimePoints []string
+			if rawPoints, ok := schedule["timePoints"]; ok && len(bytes.TrimSpace(rawPoints)) > 0 && !bytes.Equal(bytes.TrimSpace(rawPoints), []byte("null")) {
+				if err := json.Unmarshal(rawPoints, &effectiveTimePoints); err != nil {
+					return nil, err
+				}
+			}
+			if effectiveMode == model.CodexInspectionScheduleModeTimePoints && len(effectiveTimePoints) == 0 {
+				return nil, errors.New("schedule.timePoints must not be empty when schedule.mode is time_points")
+			}
+		}
+		encodedSchedule, err := json.Marshal(schedule)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["schedule"] = encodedSchedule
+	}
+	if patch.TargetTypes != nil {
+		targets := *patch.TargetTypes
+		if targets == nil {
+			targets = []string{}
+		}
+		encoded, err := json.Marshal(targets)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["targetTypes"] = encoded
+	}
+	if patch.TargetType != nil {
+		encoded, err := json.Marshal(*patch.TargetType)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["targetType"] = encoded
+	}
+	if patch.Workers != nil {
+		codexInspection["workers"] = json.RawMessage(strconv.Itoa(*patch.Workers))
+	}
+	if patch.DeleteWorkers != nil {
+		codexInspection["deleteWorkers"] = json.RawMessage(strconv.Itoa(*patch.DeleteWorkers))
+	}
+	if patch.Timeout != nil {
+		codexInspection["timeout"] = json.RawMessage(strconv.Itoa(*patch.Timeout))
+	}
+	if patch.Retries != nil {
+		codexInspection["retries"] = json.RawMessage(strconv.Itoa(*patch.Retries))
+	}
+	if patch.UserAgent != nil {
+		encoded, err := json.Marshal(*patch.UserAgent)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["userAgent"] = encoded
+	}
+	if patch.XAIInferenceUserAgent != nil {
+		encoded, err := json.Marshal(*patch.XAIInferenceUserAgent)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["xaiInferenceUserAgent"] = encoded
+	}
+	if patch.XAIInferenceEnabled != nil {
+		codexInspection["xaiInferenceEnabled"] = json.RawMessage(strconv.FormatBool(*patch.XAIInferenceEnabled))
+	}
+	if patch.XAIInferenceModel != nil {
+		encoded, err := json.Marshal(*patch.XAIInferenceModel)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["xaiInferenceModel"] = encoded
+	}
+	if patch.XAIInferencePrompt != nil {
+		encoded, err := json.Marshal(*patch.XAIInferencePrompt)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["xaiInferencePrompt"] = encoded
+	}
+	if patch.UsedPercentThreshold != nil {
+		encoded, err := json.Marshal(*patch.UsedPercentThreshold)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["usedPercentThreshold"] = encoded
+	}
+	if patch.QuotaWindowMode != nil {
+		encoded, err := json.Marshal(*patch.QuotaWindowMode)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["quotaWindowMode"] = encoded
+	}
+	if patch.SampleSize != nil {
+		codexInspection["sampleSize"] = json.RawMessage(strconv.Itoa(*patch.SampleSize))
+	}
+	if patch.AutoActionMode != nil {
+		encoded, err := json.Marshal(*patch.AutoActionMode)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["autoActionMode"] = encoded
+	}
+	if patch.AutoRecoverEnabled != nil {
+		codexInspection["autoRecoverEnabled"] = json.RawMessage(strconv.FormatBool(*patch.AutoRecoverEnabled))
+	}
+	encoded, err := json.Marshal(codexInspection)
 	if err != nil {
 		return nil, err
 	}

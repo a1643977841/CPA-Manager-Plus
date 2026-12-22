@@ -489,16 +489,22 @@ func TestPatchManagerCodexInspectionConfigPreservesFieldsAndRevisionInvariants(t
 
 	disabled := false
 	enabled := true
+	interval45 := 45
+	interval120 := 120
+	modeInterval := model.CodexInspectionScheduleModeInterval
+	modeTimePoints := model.CodexInspectionScheduleModeTimePoints
+	targetCodex := model.CodexInspectionTargetCodex
+	targetTypesCodex := []string{model.CodexInspectionTargetCodex}
 
 	// Empty DB initializes a minimal codexInspection document without minting a revision.
-	patched, err := r.PatchManagerCodexInspectionConfig(ctx, model.ManagerCodexInspectionConfig{
+	patched, err := r.PatchManagerCodexInspectionConfig(ctx, model.ManagerCodexInspectionPatch{
 		Enabled: &disabled,
-		Schedule: model.ManagerCodexInspectionScheduleConfig{
-			Mode:            model.CodexInspectionScheduleModeInterval,
-			IntervalMinutes: 45,
+		Schedule: &model.ManagerCodexInspectionSchedulePatch{
+			Mode:            &modeInterval,
+			IntervalMinutes: &interval45,
 		},
-		TargetTypes: []string{model.CodexInspectionTargetCodex},
-		TargetType:  model.CodexInspectionTargetCodex,
+		TargetTypes: &targetTypesCodex,
+		TargetType:  &targetCodex,
 	})
 	if err != nil || !patched {
 		t.Fatalf("empty DB PatchManagerCodexInspectionConfig = (%v, %v), want (true, nil)", patched, err)
@@ -518,18 +524,43 @@ func TestPatchManagerCodexInspectionConfigPreservesFieldsAndRevisionInvariants(t
 		t.Fatalf("empty DB patch minted revision: found=%v err=%v", found, err)
 	}
 
+	// Empty patch, empty schedule patch, and empty time_points schedule fail closed without writing.
+	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, model.ManagerCodexInspectionPatch{}); err == nil || patched {
+		t.Fatalf("empty patch = (%v, %v), want error", patched, err)
+	}
+	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, model.ManagerCodexInspectionPatch{
+		Enabled:  &disabled,
+		Schedule: &model.ManagerCodexInspectionSchedulePatch{},
+	}); err == nil || patched {
+		t.Fatalf("empty schedule patch = (%v, %v), want error", patched, err)
+	}
+	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, model.ManagerCodexInspectionPatch{
+		Schedule: &model.ManagerCodexInspectionSchedulePatch{Mode: &modeTimePoints},
+	}); err == nil || patched {
+		t.Fatalf("time_points without points = (%v, %v), want error", patched, err)
+	}
+
 	// Null document fails closed.
 	if _, err := db.Exec(`update settings set value = 'null' where key = 'manager_config_v1'`); err != nil {
 		t.Fatal(err)
 	}
-	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, model.ManagerCodexInspectionConfig{Enabled: &disabled}); err == nil || patched {
+	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, model.ManagerCodexInspectionPatch{Enabled: &disabled}); err == nil || patched {
 		t.Fatalf("null document patched=%v err=%v, want error", patched, err)
 	}
 
-	// Existing authorized row: preserves revision and untouched fields/unknown keys byte-for-byte.
+	// Existing authorized row: preserves revision, untouched fields, and unknown nested keys byte-for-byte.
 	cfg, setup := revisionPair("codex-patch-key")
 	cfg.CodexInspection = model.DefaultCodexInspectionConfig()
 	cfg.CodexInspection.Enabled = &enabled
+	cfg.CodexInspection.Schedule.Mode = model.CodexInspectionScheduleModeTimePoints
+	cfg.CodexInspection.Schedule.TimePoints = []string{"09:00", "21:00"}
+	cfg.CodexInspection.Schedule.TimeZone = "Asia/Shanghai"
+	cfg.CodexInspection.Workers = 3
+	cfg.CodexInspection.DeleteWorkers = 2
+	cfg.CodexInspection.Retries = 1
+	cfg.CodexInspection.SampleSize = 5
+	cfg.CodexInspection.XAIInferenceEnabled = true
+	cfg.CodexInspection.AutoRecoverEnabled = true
 	if err := r.SaveManagerConfigAndSetup(ctx, cfg, setup); err != nil {
 		t.Fatalf("SaveManagerConfigAndSetup: %v", err)
 	}
@@ -540,6 +571,26 @@ func TestPatchManagerCodexInspectionConfigPreservesFieldsAndRevisionInvariants(t
 	if err := json.Unmarshal([]byte(raw), &seeded); err != nil {
 		t.Fatal(err)
 	}
+	var seededInspection map[string]json.RawMessage
+	if err := json.Unmarshal(seeded["codexInspection"], &seededInspection); err != nil {
+		t.Fatal(err)
+	}
+	var seededSchedule map[string]json.RawMessage
+	if err := json.Unmarshal(seededInspection["schedule"], &seededSchedule); err != nil {
+		t.Fatal(err)
+	}
+	seededSchedule["futureScheduleKey"] = json.RawMessage(`{"keep":true}`)
+	encodedSeededSchedule, err := json.Marshal(seededSchedule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seededInspection["schedule"] = encodedSeededSchedule
+	seededInspection["futureInspectionKey"] = json.RawMessage(`["v99"]`)
+	encodedSeededInspection, err := json.Marshal(seededInspection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeded["codexInspection"] = encodedSeededInspection
 	seeded["futureKnob"] = json.RawMessage(`{"mode":"latent"}`)
 	seededBytes, err := json.Marshal(seeded)
 	if err != nil {
@@ -553,10 +604,13 @@ func TestPatchManagerCodexInspectionConfigPreservesFieldsAndRevisionInvariants(t
 		t.Fatalf("authorized revision = (%q, %v, %v)", revBefore, found, err)
 	}
 
-	nextInspection := cfg.CodexInspection
-	nextInspection.Enabled = &disabled
-	nextInspection.Schedule.IntervalMinutes = 120
-	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, nextInspection); err != nil || !patched {
+	partialPatch := model.ManagerCodexInspectionPatch{
+		Enabled: &disabled,
+		Schedule: &model.ManagerCodexInspectionSchedulePatch{
+			IntervalMinutes: &interval120,
+		},
+	}
+	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, partialPatch); err != nil || !patched {
 		t.Fatalf("PatchManagerCodexInspectionConfig on authorized row = (%v, %v)", patched, err)
 	}
 	revAfter, found, err := r.LoadPersistedCPAConnectionRevision(ctx)
@@ -575,12 +629,52 @@ func TestPatchManagerCodexInspectionConfigPreservesFieldsAndRevisionInvariants(t
 			t.Fatalf("field %q altered: before=%s after=%s", field, seeded[field], afterDoc[field])
 		}
 	}
+	var afterInspection map[string]json.RawMessage
+	if err := json.Unmarshal(afterDoc["codexInspection"], &afterInspection); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"futureInspectionKey", "retries", "sampleSize", "xaiInferenceEnabled", "autoRecoverEnabled", "deleteWorkers"} {
+		if string(afterInspection[field]) != string(seededInspection[field]) {
+			t.Fatalf("codexInspection.%s altered: before=%s after=%s", field, seededInspection[field], afterInspection[field])
+		}
+	}
+	var afterSchedule map[string]json.RawMessage
+	if err := json.Unmarshal(afterInspection["schedule"], &afterSchedule); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"futureScheduleKey", "mode", "timePoints", "timeZone"} {
+		if string(afterSchedule[field]) != string(seededSchedule[field]) {
+			t.Fatalf("codexInspection.schedule.%s altered: before=%s after=%s", field, seededSchedule[field], afterSchedule[field])
+		}
+	}
 	loaded, ok, err := r.LoadManagerConfig(ctx)
 	if err != nil || !ok {
 		t.Fatalf("LoadManagerConfig: ok=%v err=%v", ok, err)
 	}
-	if loaded.CodexInspection.Enabled == nil || *loaded.CodexInspection.Enabled || loaded.CodexInspection.Schedule.IntervalMinutes != 120 {
+	if loaded.CodexInspection.Enabled == nil || *loaded.CodexInspection.Enabled ||
+		loaded.CodexInspection.Schedule.IntervalMinutes != 120 ||
+		loaded.CodexInspection.Retries != 1 ||
+		loaded.CodexInspection.SampleSize != 5 ||
+		!loaded.CodexInspection.XAIInferenceEnabled ||
+		!loaded.CodexInspection.AutoRecoverEnabled ||
+		loaded.CodexInspection.DeleteWorkers != 2 {
 		t.Fatalf("unexpected codexInspection after patch: %#v", loaded.CodexInspection)
+	}
+
+	// Clearing timePoints while stored mode is time_points fails and rolls back.
+	emptyPoints := []string{}
+	rawBeforeRollback := raw
+	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, model.ManagerCodexInspectionPatch{
+		Schedule: &model.ManagerCodexInspectionSchedulePatch{TimePoints: &emptyPoints},
+	}); err == nil || patched {
+		t.Fatalf("clearing timePoints under time_points = (%v, %v), want error", patched, err)
+	}
+	var rawAfterRollback string
+	if err := db.QueryRow(`select value from settings where key = 'manager_config_v1'`).Scan(&rawAfterRollback); err != nil {
+		t.Fatal(err)
+	}
+	if rawAfterRollback != rawBeforeRollback {
+		t.Fatalf("failed patch mutated manager_config_v1: before=%s after=%s", rawBeforeRollback, rawAfterRollback)
 	}
 
 	// Post-legacy-normalization patch must not mint a connection revision.
@@ -590,7 +684,7 @@ func TestPatchManagerCodexInspectionConfigPreservesFieldsAndRevisionInvariants(t
 	if err := r.NormalizeLegacyConnectionStorage(ctx, cfg, true, setup, true); err != nil {
 		t.Fatalf("NormalizeLegacyConnectionStorage: %v", err)
 	}
-	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, nextInspection); err != nil || !patched {
+	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, partialPatch); err != nil || !patched {
 		t.Fatalf("post-normalize PatchManagerCodexInspectionConfig = (%v, %v)", patched, err)
 	}
 	if _, found, err := r.LoadPersistedCPAConnectionRevision(ctx); err != nil || found {

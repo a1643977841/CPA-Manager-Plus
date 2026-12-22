@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -903,9 +904,16 @@ func TestHandlerPatchCodexInspectionValidationAndBehavior(t *testing.T) {
 			Schedule: model.ManagerCodexInspectionScheduleConfig{
 				Mode:            model.CodexInspectionScheduleModeInterval,
 				IntervalMinutes: 60,
+				TimeZone:        "Asia/Shanghai",
 			},
-			TargetTypes: []string{model.CodexInspectionTargetCodex},
-			TargetType:  model.CodexInspectionTargetCodex,
+			TargetTypes:         []string{model.CodexInspectionTargetCodex},
+			TargetType:          model.CodexInspectionTargetCodex,
+			Workers:             3,
+			DeleteWorkers:       2,
+			Retries:             1,
+			SampleSize:          5,
+			XAIInferenceEnabled: true,
+			AutoRecoverEnabled:  true,
 		},
 		Retention: store.ManagerRetentionConfig{
 			Enabled:       managerconfigservice.BoolPtr(true),
@@ -930,31 +938,183 @@ func TestHandlerPatchCodexInspectionValidationAndBehavior(t *testing.T) {
 		return rec
 	}
 
-	fullPayload := `{"codexInspection":{"enabled":false,"schedule":{"mode":"interval","intervalMinutes":120,"timePoints":[],"timeZone":"UTC"},"targetTypes":["codex","xai"],"targetType":"codex","workers":2,"deleteWorkers":2,"timeout":10000,"retries":1,"userAgent":"ua/1","xaiInferenceUserAgent":"xai/1","xaiInferenceEnabled":true,"xaiInferenceModel":"grok-4.5","xaiInferencePrompt":"OK","usedPercentThreshold":92.5,"quotaWindowMode":"five_hour","sampleSize":5,"autoActionMode":"disable","autoRecoverEnabled":true}}`
-	rec := sendPatch(fullPayload, "Bearer "+testutil.AdminKey, "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("valid codexInspection PATCH = %d %s, want 200", rec.Code, rec.Body.String())
+	// Seed unknown nested keys in codexInspection and schedule to verify partial PATCH preserves them.
+	var rawDocStr string
+	if err := st.SQLDB().QueryRow(`select value from settings where key = 'manager_config_v1'`).Scan(&rawDocStr); err != nil {
+		t.Fatal(err)
 	}
-	var resp managerconfigservice.Response
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal response: %v", err)
+	var rawDoc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(rawDocStr), &rawDoc); err != nil {
+		t.Fatal(err)
 	}
-	if resp.Config.CodexInspection.Enabled == nil || *resp.Config.CodexInspection.Enabled {
-		t.Fatalf("expected enabled=false, got %#v", resp.Config.CodexInspection)
+	var rawInspection map[string]json.RawMessage
+	if err := json.Unmarshal(rawDoc["codexInspection"], &rawInspection); err != nil {
+		t.Fatal(err)
 	}
-	if resp.Config.CodexInspection.Schedule.IntervalMinutes != 120 ||
-		resp.Config.CodexInspection.UsedPercentThreshold != 92.5 ||
-		resp.Config.CodexInspection.Retries != 1 ||
-		!resp.Config.CodexInspection.AutoRecoverEnabled ||
-		resp.Config.Collector.Queue != "usage" ||
-		resp.Config.Retention.RetentionDays != 14 {
-		t.Fatalf("unexpected response config: %#v", resp.Config)
+	var rawSchedule map[string]json.RawMessage
+	if err := json.Unmarshal(rawInspection["schedule"], &rawSchedule); err != nil {
+		t.Fatal(err)
+	}
+	rawInspection["futureInspectionKey"] = json.RawMessage(`{"keep":"yes"}`)
+	rawSchedule["futureScheduleKey"] = json.RawMessage(`42`)
+	rawInspection["schedule"], _ = json.Marshal(rawSchedule)
+	rawDoc["codexInspection"], _ = json.Marshal(rawInspection)
+	seededBytes, _ := json.Marshal(rawDoc)
+	if _, err := st.SQLDB().Exec(`update settings set value = ? where key = 'manager_config_v1'`, string(seededBytes)); err != nil {
+		t.Fatal(err)
 	}
 
-	// Empty schedule object emitted by Go json.Marshal of ManagerCodexInspectionConfig is allowed.
-	recEmptySchedule := sendPatch(`{"codexInspection":{"enabled":false,"schedule":{}}}`, "Bearer "+testutil.AdminKey, "")
-	if recEmptySchedule.Code != http.StatusOK {
-		t.Fatalf("empty schedule PATCH = %d %s, want 200", recEmptySchedule.Code, recEmptySchedule.Body.String())
+	// 1. Partial PATCH {"codexInspection":{"enabled":false}} preserves existing fields and unknown nested keys.
+	partialRec := sendPatch(`{"codexInspection":{"enabled":false}}`, "Bearer "+testutil.AdminKey, "")
+	if partialRec.Code != http.StatusOK {
+		t.Fatalf("partial enabled PATCH = %d %s, want 200", partialRec.Code, partialRec.Body.String())
+	}
+	var resp managerconfigservice.Response
+	if err := json.Unmarshal(partialRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Config.CodexInspection.Enabled == nil || *resp.Config.CodexInspection.Enabled ||
+		resp.Config.CodexInspection.Retries != 1 ||
+		resp.Config.CodexInspection.SampleSize != 5 ||
+		!resp.Config.CodexInspection.XAIInferenceEnabled ||
+		!resp.Config.CodexInspection.AutoRecoverEnabled ||
+		resp.Config.CodexInspection.Workers != 3 ||
+		resp.Config.CodexInspection.DeleteWorkers != 2 ||
+		resp.Config.CodexInspection.Schedule.TimeZone != "Asia/Shanghai" {
+		t.Fatalf("partial enabled PATCH altered untouched fields: %#v", resp.Config.CodexInspection)
+	}
+	if err := st.SQLDB().QueryRow(`select value from settings where key = 'manager_config_v1'`).Scan(&rawDocStr); err != nil {
+		t.Fatal(err)
+	}
+	var afterDoc map[string]json.RawMessage
+	var afterInspection map[string]json.RawMessage
+	var afterSchedule map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(rawDocStr), &afterDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(afterDoc["codexInspection"], &afterInspection); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(afterInspection["schedule"], &afterSchedule); err != nil {
+		t.Fatal(err)
+	}
+	if string(afterInspection["futureInspectionKey"]) != `{"keep":"yes"}` || string(afterSchedule["futureScheduleKey"]) != `42` {
+		t.Fatalf("unknown nested keys were dropped: inspection=%s schedule=%s", afterInspection["futureInspectionKey"], afterSchedule["futureScheduleKey"])
+	}
+
+	// 2. Partial PATCH {"codexInspection":{"workers":8}} preserves deleteWorkers=2.
+	workersRec := sendPatch(`{"codexInspection":{"workers":8}}`, "Bearer "+testutil.AdminKey, "")
+	if workersRec.Code != http.StatusOK {
+		t.Fatalf("partial workers PATCH = %d %s, want 200", workersRec.Code, workersRec.Body.String())
+	}
+	var workersResp managerconfigservice.Response
+	if err := json.Unmarshal(workersRec.Body.Bytes(), &workersResp); err != nil {
+		t.Fatal(err)
+	}
+	if workersResp.Config.CodexInspection.Workers != 8 || workersResp.Config.CodexInspection.DeleteWorkers != 2 {
+		t.Fatalf("workers/deleteWorkers = (%d, %d), want (8, 2)", workersResp.Config.CodexInspection.Workers, workersResp.Config.CodexInspection.DeleteWorkers)
+	}
+
+	// 3. Explicit zero/false values and quotaWindowMode "long" are honored.
+	zeroRec := sendPatch(`{"codexInspection":{"retries":0,"sampleSize":0,"xaiInferenceEnabled":false,"autoRecoverEnabled":false,"quotaWindowMode":"long"}}`, "Bearer "+testutil.AdminKey, "")
+	if zeroRec.Code != http.StatusOK {
+		t.Fatalf("zero/false PATCH = %d %s, want 200", zeroRec.Code, zeroRec.Body.String())
+	}
+	var zeroResp managerconfigservice.Response
+	if err := json.Unmarshal(zeroRec.Body.Bytes(), &zeroResp); err != nil {
+		t.Fatal(err)
+	}
+	if zeroResp.Config.CodexInspection.Retries != 0 ||
+		zeroResp.Config.CodexInspection.SampleSize != 0 ||
+		zeroResp.Config.CodexInspection.XAIInferenceEnabled ||
+		zeroResp.Config.CodexInspection.AutoRecoverEnabled ||
+		zeroResp.Config.CodexInspection.QuotaWindowMode != model.CodexInspectionQuotaWindowModeLong {
+		t.Fatalf("explicit zero/false values not honored: %#v", zeroResp.Config.CodexInspection)
+	}
+
+	// 4. Full payload and realistic 6 KiB prompt succeed with 200.
+	fullPayload := `{"codexInspection":{"enabled":true,"schedule":{"mode":"time_points","intervalMinutes":120,"timePoints":["21:00","09:00"],"timeZone":"Asia/Shanghai"},"targetTypes":["codex","xai"],"targetType":"codex","workers":2,"deleteWorkers":2,"timeout":10000,"retries":1,"userAgent":"ua/1","xaiInferenceUserAgent":"xai/1","xaiInferenceEnabled":true,"xaiInferenceModel":"grok-4.5","xaiInferencePrompt":"` + strings.Repeat("p", 6<<10) + `","usedPercentThreshold":92.5,"quotaWindowMode":"five_hour","sampleSize":5,"autoActionMode":"disable","autoRecoverEnabled":true}}`
+	rec := sendPatch(fullPayload, "Bearer "+testutil.AdminKey, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid 6 KiB codexInspection PATCH = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	var fullResp managerconfigservice.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &fullResp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if fullResp.Config.CodexInspection.Enabled == nil || !*fullResp.Config.CodexInspection.Enabled ||
+		fullResp.Config.CodexInspection.Schedule.Mode != model.CodexInspectionScheduleModeTimePoints ||
+		fullResp.Config.CodexInspection.Schedule.IntervalMinutes != 120 ||
+		len(fullResp.Config.CodexInspection.Schedule.TimePoints) != 2 ||
+		fullResp.Config.CodexInspection.Schedule.TimePoints[0] != "09:00" ||
+		fullResp.Config.CodexInspection.Schedule.TimePoints[1] != "21:00" ||
+		fullResp.Config.CodexInspection.Schedule.TimeZone != "Asia/Shanghai" ||
+		len(fullResp.Config.CodexInspection.XAIInferencePrompt) != 6<<10 ||
+		fullResp.Config.CodexInspection.UsedPercentThreshold != 92.5 ||
+		fullResp.Config.CodexInspection.Retries != 1 ||
+		!fullResp.Config.CodexInspection.AutoRecoverEnabled ||
+		fullResp.Config.Collector.Queue != "usage" ||
+		fullResp.Config.Retention.RetentionDays != 14 {
+		t.Fatalf("unexpected response config: %#v", fullResp.Config)
+	}
+
+	// 5. Clearing timePoints under active mode=time_points returns 400.
+	if clearBad := sendPatch(`{"codexInspection":{"schedule":{"timePoints":[]}}}`, "Bearer "+testutil.AdminKey, ""); clearBad.Code != http.StatusBadRequest {
+		t.Fatalf("clear timePoints under time_points = %d %s, want 400", clearBad.Code, clearBad.Body.String())
+	}
+
+	// 6. Explicitly clearing timeZone to "" and timePoints to [] under mode=interval succeeds.
+	clearRec := sendPatch(`{"codexInspection":{"schedule":{"mode":"interval","timePoints":[],"timeZone":""}}}`, "Bearer "+testutil.AdminKey, "")
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("clear schedule fields PATCH = %d %s, want 200", clearRec.Code, clearRec.Body.String())
+	}
+	var clearResp managerconfigservice.Response
+	if err := json.Unmarshal(clearRec.Body.Bytes(), &clearResp); err != nil {
+		t.Fatal(err)
+	}
+	if clearResp.Config.CodexInspection.Schedule.Mode != model.CodexInspectionScheduleModeInterval ||
+		len(clearResp.Config.CodexInspection.Schedule.TimePoints) != 0 ||
+		clearResp.Config.CodexInspection.Schedule.TimeZone != "" {
+		t.Fatalf("unexpected cleared schedule: %#v", clearResp.Config.CodexInspection.Schedule)
+	}
+
+	// Switching mode to time_points when stored timePoints is empty returns 400.
+	if modeBad := sendPatch(`{"codexInspection":{"schedule":{"mode":"time_points"}}}`, "Bearer "+testutil.AdminKey, ""); modeBad.Code != http.StatusBadRequest {
+		t.Fatalf("mode=time_points with empty timePoints = %d %s, want 400", modeBad.Code, modeBad.Body.String())
+	}
+
+	// 7. Concurrent disjoint partial HTTP PATCHes preserve both updates.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	codes := make(chan int, 2)
+	for _, body := range []string{
+		`{"codexInspection":{"enabled":false}}`,
+		`{"codexInspection":{"workers":8}}`,
+	} {
+		wg.Add(1)
+		go func(payload string) {
+			defer wg.Done()
+			<-start
+			r := sendPatch(payload, "Bearer "+testutil.AdminKey, "")
+			codes <- r.Code
+		}(body)
+	}
+	close(start)
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("concurrent PATCH status = %d, want 200", code)
+		}
+	}
+	loaded, ok, err := st.LoadManagerConfig(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("LoadManagerConfig: ok=%v err=%v", ok, err)
+	}
+	if loaded.CodexInspection.Enabled == nil || *loaded.CodexInspection.Enabled ||
+		loaded.CodexInspection.Workers != 8 ||
+		loaded.CodexInspection.DeleteWorkers != 2 {
+		t.Fatalf("concurrent PATCH lost update: %#v", loaded.CodexInspection)
 	}
 
 	// Auth and encoding guards.
@@ -974,6 +1134,8 @@ func TestHandlerPatchCodexInspectionValidationAndBehavior(t *testing.T) {
 		{name: "multi_key_retention_and_codex", body: `{"retention":{"retentionDays":7},"codexInspection":{"enabled":false}}`},
 		{name: "null_codex", body: `{"codexInspection":null}`},
 		{name: "empty_codex", body: `{"codexInspection":{}}`},
+		{name: "empty_schedule", body: `{"codexInspection":{"schedule":{}}}`},
+		{name: "empty_schedule_with_enabled", body: `{"codexInspection":{"enabled":false,"schedule":{}}}`},
 		{name: "unknown_root_field", body: `{"unknown":true}`},
 		{name: "unknown_codex_field", body: `{"codexInspection":{"enabled":false,"extra":1}}`},
 		{name: "unknown_schedule_field", body: `{"codexInspection":{"enabled":false,"schedule":{"cron":"* * * * *"}}}`},
@@ -982,7 +1144,21 @@ func TestHandlerPatchCodexInspectionValidationAndBehavior(t *testing.T) {
 		{name: "non_string_timepoint", body: `{"codexInspection":{"schedule":{"timePoints":[123]}}}`},
 		{name: "duplicate_codex_field", body: `{"codexInspection":{"enabled":false,"enabled":true}}`},
 		{name: "empty_target_types", body: `{"codexInspection":{"targetTypes":[]}}`},
+		{name: "empty_target_type", body: `{"codexInspection":{"targetType":""}}`},
 		{name: "unsupported_target_type", body: `{"codexInspection":{"targetType":"anthropic"}}`},
+		{name: "invalid_target_type_alongside_target_types", body: `{"codexInspection":{"targetTypes":["codex"],"targetType":"anthropic"}}`},
+		{name: "workers_negative", body: `{"codexInspection":{"workers":-1}}`},
+		{name: "delete_workers_zero", body: `{"codexInspection":{"deleteWorkers":0}}`},
+		{name: "timeout_negative", body: `{"codexInspection":{"timeout":-10}}`},
+		{name: "retries_negative", body: `{"codexInspection":{"retries":-1}}`},
+		{name: "sample_size_negative", body: `{"codexInspection":{"sampleSize":-1}}`},
+		{name: "threshold_over_100", body: `{"codexInspection":{"usedPercentThreshold":999}}`},
+		{name: "threshold_negative", body: `{"codexInspection":{"usedPercentThreshold":-1}}`},
+		{name: "quota_window_mode_invalid", body: `{"codexInspection":{"quotaWindowMode":"bogus"}}`},
+		{name: "auto_action_mode_invalid", body: `{"codexInspection":{"autoActionMode":"bogus"}}`},
+		{name: "schedule_mode_invalid", body: `{"codexInspection":{"schedule":{"mode":"cron"}}}`},
+		{name: "schedule_interval_negative", body: `{"codexInspection":{"schedule":{"intervalMinutes":-5}}}`},
+		{name: "schedule_time_point_invalid", body: `{"codexInspection":{"schedule":{"timePoints":["99:99"]}}}`},
 		{name: "invalid_time_zone", body: `{"codexInspection":{"schedule":{"timeZone":"Invalid/Zone"}}}`},
 		{name: "oversized_payload", body: `{"codexInspection":{"xaiInferencePrompt":"` + strings.Repeat("p", int(MaxPatchBodyBytes)+32) + `"}}`},
 	}
