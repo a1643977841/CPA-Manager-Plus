@@ -1070,7 +1070,7 @@ func TestArtifactRoutesNonLinuxBundledAndMissing(t *testing.T) {
 			}
 		}
 		artifactObserver := artifact.NewObserver(bundledPath, manifestPath)
-		_ = artifactObserver.RefreshFrom(bundledPath, manifestPath)
+		initialRefreshErr := artifactObserver.RefreshFrom(bundledPath, manifestPath)
 		child := cpaprocess.NewManager(nil)
 		observer, err := readiness.New(child, "127.0.0.1:18399")
 		if err != nil {
@@ -1093,8 +1093,12 @@ func TestArtifactRoutesNonLinuxBundledAndMissing(t *testing.T) {
 		if obs := artifactObserver.Observation(); obs != nil && obs.ArtifactID.IsValid() {
 			bound := selection.Bundled(bundledPath, manifestPath)
 			bound.ArtifactID = obs.ArtifactID
-			if err := executor.BindBundledArtifact(bound, artifactObserver); err != nil {
-				t.Fatalf("BindBundledArtifact() error = %v", err)
+			bindErr := executor.BindBundledArtifact(bound, artifactObserver)
+			if initialRefreshErr == nil && bindErr != nil {
+				t.Fatalf("BindBundledArtifact() error = %v", bindErr)
+			}
+			if initialRefreshErr != nil && bindErr == nil {
+				t.Fatalf("BindBundledArtifact() unexpectedly succeeded with refresh error %v", initialRefreshErr)
 			}
 		}
 		protocolHandler, err := protocol.NewHandler(protocol.Config{

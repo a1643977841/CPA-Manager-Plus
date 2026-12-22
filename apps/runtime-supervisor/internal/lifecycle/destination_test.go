@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -570,6 +571,40 @@ func TestBindBundledArtifactValidationAndNonUpdateBoundary(t *testing.T) {
 	finalized := selection.Descriptor{Source: selection.SourceFinalized, Version: "8.0.55", ArtifactID: id, ExecutablePath: execPath}
 	if err := e.BindBundledArtifact(finalized, observer); err == nil {
 		t.Fatal("expected error for finalized stage source")
+	}
+	if runtime.GOOS != "windows" {
+		nonExecPath := filepath.Join(dir, "cpa-nonexec")
+		if err := os.WriteFile(nonExecPath, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		nonExecDesc := selection.Bundled(nonExecPath, "")
+		nonExecDesc.ArtifactID = id
+		if err := e.BindBundledArtifact(nonExecDesc, artifact.NewObserver(nonExecPath, "")); !errors.Is(err, ErrActiveArtifactUnavailable) {
+			t.Fatalf("expected ErrActiveArtifactUnavailable for non-executable bundled binary, got %v", err)
+		}
+		symlinkPath := filepath.Join(dir, "cpa-symlink")
+		if err := os.Symlink(execPath, symlinkPath); err != nil {
+			t.Fatal(err)
+		}
+		symlinkDesc := selection.Bundled(symlinkPath, "")
+		symlinkDesc.ArtifactID = id
+		if err := e.BindBundledArtifact(symlinkDesc, artifact.NewObserver(symlinkPath, "")); !errors.Is(err, ErrActiveArtifactUnavailable) {
+			t.Fatalf("expected ErrActiveArtifactUnavailable for symlinked bundled binary, got %v", err)
+		}
+	}
+	manifestPath := filepath.Join(dir, "cpa-artifact.json")
+	missingManifestDesc := selection.Bundled(execPath, manifestPath)
+	missingManifestDesc.ArtifactID = id
+	if err := e.BindBundledArtifact(missingManifestDesc, artifact.NewObserver(execPath, manifestPath)); !errors.Is(err, ErrActiveArtifactUnavailable) {
+		t.Fatalf("expected ErrActiveArtifactUnavailable for missing manifest, got %v", err)
+	}
+	otherSum := sha256.Sum256([]byte("other-binary"))
+	mismatchManifest := fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.0.55","artifactId":%q}`, "sha256:"+hex.EncodeToString(otherSum[:]))
+	if err := os.WriteFile(manifestPath, []byte(mismatchManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.BindBundledArtifact(missingManifestDesc, artifact.NewObserver(execPath, manifestPath)); !errors.Is(err, ErrActiveArtifactMismatch) {
+		t.Fatalf("expected ErrActiveArtifactMismatch for mismatched manifest, got %v", err)
 	}
 	if err := e.BindBundledArtifact(valid, observer); err != nil {
 		t.Fatalf("BindBundledArtifact() error = %v", err)

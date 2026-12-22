@@ -153,7 +153,7 @@ func newRuntimeHandler(ctx context.Context, cfg config) (*runtimeHandler, error)
 			}
 			settings.PrepareUpdate = runtime.executor
 			settings.PrepareUpdateUpload = runtime.executor
-		} else if !selected.IsFinalizedStage() {
+		} else if initialRefreshErr == nil && !selected.IsFinalizedStage() {
 			if obs := artifactObserver.Observation(); obs != nil && obs.ArtifactID.IsValid() {
 				bound := selected
 				bound.ArtifactID = obs.ArtifactID

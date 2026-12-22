@@ -738,6 +738,7 @@ func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 	env["HTTP_ADDR"] = cfg.Paths.ManagerAddr
 	env["CPAMP_RUNTIME_URL"] = "http://" + cfg.Paths.RuntimeAddr
 	env["CPAMP_RUNTIME_TOKEN_FILE"] = cfg.Paths.TokenFile
+	env["CPAMP_GATEWAY_URL"] = "http://" + NormalizeTCPProbeAddr(cfg.Paths.RuntimeCPAAddr)
 	env["CPAMP_INGRESS_CONTROL_URL"] = "http://" + cfg.Paths.IngressControlAddr
 	env["CPAMP_INGRESS_PUBLIC_URL"] = "http://" + NormalizeTCPProbeAddr(cfg.Paths.IngressPublicAddr)
 	env["CPAMP_BASE_VERSION"] = Version

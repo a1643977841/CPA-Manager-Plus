@@ -625,6 +625,35 @@ func TestCPAMPEnvPrecedenceAndLegacyFallback(t *testing.T) {
 	if cfg.AdminKey != "primary-admin-inline" || cfg.DataKey != "primary-data-inline" {
 		t.Fatalf("unexpected primary inline secrets: admin=%q data=%q", cfg.AdminKey, cfg.DataKey)
 	}
+
+	// 4. CPAMP_GATEWAY_URL provides the supervised gateway fallback when CPA_UPSTREAM_URL is unset,
+	// and explicit CPA_UPSTREAM_URL overrides both CPAMP_GATEWAY_URL and config file values.
+	if err := os.WriteFile(primaryCfgPath, []byte(`{"httpAddr":"127.0.0.1:19102","cpaUpstreamUrl":"http://file-gateway.local:8317"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("config file upstream LoadWithoutCreatingDefault() error = %v", err)
+	}
+	if cfg.CPAUpstreamURL != "http://file-gateway.local:8317" {
+		t.Fatalf("unexpected file upstream fallback: %q", cfg.CPAUpstreamURL)
+	}
+	t.Setenv("CPAMP_GATEWAY_URL", "http://127.0.0.1:28521")
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("gateway env fallback LoadWithoutCreatingDefault() error = %v", err)
+	}
+	if cfg.CPAUpstreamURL != "http://127.0.0.1:28521" {
+		t.Fatalf("unexpected CPAMP_GATEWAY_URL fallback: %q", cfg.CPAUpstreamURL)
+	}
+	t.Setenv("CPA_UPSTREAM_URL", "http://127.0.0.1:29521")
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("explicit upstream override LoadWithoutCreatingDefault() error = %v", err)
+	}
+	if cfg.CPAUpstreamURL != "http://127.0.0.1:29521" {
+		t.Fatalf("unexpected explicit CPA_UPSTREAM_URL override: %q", cfg.CPAUpstreamURL)
+	}
 }
 
 func clearConfigEnv(t *testing.T) {
@@ -636,6 +665,7 @@ func clearConfigEnv(t *testing.T) {
 		"USAGE_DATA_DIR",
 		"USAGE_DB_PATH",
 		"CPA_UPSTREAM_URL",
+		"CPAMP_GATEWAY_URL",
 		"CPA_MANAGEMENT_KEY",
 		"CPA_MANAGEMENT_KEY_FILE",
 		"CPAMP_ADMIN_KEY",

@@ -183,18 +183,13 @@ func TestFreshAdoptCanonicalRefusalsHaveNoSourceOrStateEffect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantNetworkBlocker := "adoption_destination_staging_required"
-	if runtime.GOOS != "linux" {
-		wantNetworkBlocker = "adoption_source_qualification_required"
-	}
 	for _, item := range []struct {
 		sourceClass bootstrap.AdoptSourceClass
 		blocker     string
 	}{
-		// Admitted on Linux, refused on non-Linux MWN boundary at qualification;
-		// on Linux refused only because this fixture has no destination Runtime
-		// capability. Both are typed and before the source.
-		{bootstrap.AdoptNetworkExisting, wantNetworkBlocker},
+		// Admitted, then refused only because this fixture has no destination
+		// Runtime capability. It is still typed, and still before the source.
+		{bootstrap.AdoptNetworkExisting, "adoption_destination_staging_required"},
 		{bootstrap.AdoptLegacyManaged, "adoption_source_class_refused"},
 		{bootstrap.AdoptSourceNone, "adoption_source_class_refused"},
 	} {

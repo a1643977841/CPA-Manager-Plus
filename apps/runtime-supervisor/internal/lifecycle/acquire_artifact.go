@@ -499,6 +499,7 @@ func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
 		goos, goarch := state.goos, state.goarch
 		pinned, pinErr := state.resolvePinnedLocked()
 		bundled := state.bundled
+		manifestPath := state.manifestPath
 		state.mu.Unlock()
 		if pinErr != nil {
 			return ArtifactStatusResponse{}, unsupportedAcquisitionPlatformError(goos, goarch)
@@ -507,12 +508,19 @@ func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
 		observer := e.artifact
 		descriptor := e.currentDescriptorLocked()
 		ambiguous := e.activeSelectionAmbiguous
+		e.mu.Unlock()
 		var observed *artifact.Observation
+		var refreshErr error
 		if observer != nil {
+			if dynamic, ok := observer.(selectedArtifactRefresher); ok {
+				refreshErr = dynamic.RefreshFrom(bundled.ExecutablePath, manifestPath)
+			} else {
+				refreshErr = observer.Refresh()
+			}
 			observed = observer.Observation()
 		}
-		e.mu.Unlock()
 		if ambiguous ||
+			refreshErr != nil ||
 			descriptor.IsFinalizedStage() ||
 			verifyBaselineExecutable(bundled, pinned) != nil ||
 			observed == nil ||

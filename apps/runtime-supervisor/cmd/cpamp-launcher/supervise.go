@@ -240,10 +240,15 @@ func BuildManagerChildEnvWithPublicAddr(
 		ingressPublicAddr = DefaultIngressPublicAddr
 	}
 	ingressPublicLoopbackAddr := NormalizeTCPProbeAddr(ingressPublicAddr)
+	gatewayAddr := strings.TrimSpace(prepared.RuntimeCPAAddr)
+	if gatewayAddr == "" {
+		gatewayAddr = DefaultRuntimeCPAAddr
+	}
 
 	env["HTTP_ADDR"] = managerAddr
 	env["CPAMP_RUNTIME_URL"] = "http://" + runtimeAddr
 	env["CPAMP_RUNTIME_TOKEN_FILE"] = tokenFile
+	env["CPAMP_GATEWAY_URL"] = "http://" + NormalizeTCPProbeAddr(gatewayAddr)
 	env["CPAMP_INGRESS_CONTROL_URL"] = "http://" + ingressControlAddr
 	env["CPAMP_INGRESS_PUBLIC_URL"] = "http://" + ingressPublicLoopbackAddr
 	if prepared.SlotControlDisabled {
