@@ -518,6 +518,205 @@ func TestPatchCollectorAndRetentionMissingManagerRowDoNotPersistConnectionOrMint
 	})
 }
 
+func TestPatchCodexInspectionPreservesUntouchedFieldsAndDoesNotNotifyOrStartCollector(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	collector := collectorservice.New(collectorpkg.NewManager(cfg, st))
+	t.Cleanup(func() { _ = collector.StopAndWait(context.Background()) })
+	svc := New(cfg, st, collector)
+
+	seed := store.ManagerConfig{
+		CPAConnection: store.ManagerCPAConnectionConfig{
+			CPABaseURL:    "http://127.0.0.1:18318",
+			ManagementKey: "super-secret-cpa-key",
+		},
+		Collector: store.ManagerCollectorConfig{
+			Enabled:        BoolPtr(false),
+			CollectorMode:  "http",
+			Queue:          "usage",
+			PopSide:        "left",
+			PollIntervalMS: 5000,
+			BatchSize:      100,
+			QueryLimit:     2000,
+			TLSSkipVerify:  true,
+		},
+		CodexInspection: store.ManagerCodexInspectionConfig{
+			Enabled: BoolPtr(true),
+			Schedule: store.ManagerCodexInspectionScheduleConfig{
+				Mode:            model.CodexInspectionScheduleModeTimePoints,
+				TimePoints:      []string{"09:00", "21:00"},
+				IntervalMinutes: 60,
+				TimeZone:        "UTC",
+			},
+			TargetTypes:          []string{model.CodexInspectionTargetCodex, model.CodexInspectionTargetXAI},
+			TargetType:           model.CodexInspectionTargetCodex,
+			Workers:              3,
+			DeleteWorkers:        2,
+			Timeout:              12000,
+			Retries:              2,
+			UsedPercentThreshold: 95,
+			QuotaWindowMode:      model.CodexInspectionQuotaWindowModeFiveHour,
+			SampleSize:           10,
+			AutoActionMode:       model.CodexInspectionAutoActionDisable,
+			AutoRecoverEnabled:   true,
+		},
+		Retention: store.ManagerRetentionConfig{
+			Enabled:       BoolPtr(true),
+			RetentionDays: 30,
+		},
+	}
+	if err := st.SaveManagerConfigAndSetup(t.Context(), seed, SetupFromManagerConfig(seed)); err != nil {
+		t.Fatal(err)
+	}
+	startsBefore := collector.StartCount()
+	var notified atomic.Int32
+	svc.SetRetentionChangedNotifier(func() { notified.Add(1) })
+
+	res, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionConfig{
+		Enabled: BoolPtr(false),
+		Schedule: store.ManagerCodexInspectionScheduleConfig{
+			Mode:            model.CodexInspectionScheduleModeInterval,
+			IntervalMinutes: 90,
+			TimeZone:        "Asia/Shanghai",
+		},
+		TargetTypes:          []string{model.CodexInspectionTargetCodex},
+		Workers:              2,
+		DeleteWorkers:        2,
+		Timeout:              15000,
+		Retries:              0,
+		UsedPercentThreshold: 88.5,
+		QuotaWindowMode:      model.CodexInspectionQuotaWindowModeEither,
+		SampleSize:           0,
+		AutoActionMode:       model.CodexInspectionAutoActionNone,
+		AutoRecoverEnabled:   false,
+	})
+	if err != nil {
+		t.Fatalf("PatchCodexInspection failed: %v", err)
+	}
+	if res.Config.CodexInspection.Enabled == nil || *res.Config.CodexInspection.Enabled {
+		t.Fatalf("expected codexInspection.enabled=false, got %#v", res.Config.CodexInspection)
+	}
+	if res.Config.CodexInspection.Schedule.Mode != model.CodexInspectionScheduleModeInterval ||
+		res.Config.CodexInspection.Schedule.IntervalMinutes != 90 ||
+		res.Config.CodexInspection.Schedule.TimeZone != "Asia/Shanghai" ||
+		res.Config.CodexInspection.UsedPercentThreshold != 88.5 ||
+		res.Config.CodexInspection.Retries != 0 ||
+		res.Config.CodexInspection.SampleSize != 0 ||
+		res.Config.CodexInspection.AutoRecoverEnabled {
+		t.Fatalf("unexpected codexInspection after patch: %#v", res.Config.CodexInspection)
+	}
+	if notified.Load() != 0 {
+		t.Fatalf("codexInspection patch notified retention worker %d times, want 0", notified.Load())
+	}
+	if got := collector.StartCount(); got != startsBefore {
+		t.Fatalf("collector StartCount = %d, want %d", got, startsBefore)
+	}
+	if res.Config.Collector.Queue != "usage" ||
+		!res.Config.Collector.TLSSkipVerify ||
+		res.Config.Retention.Enabled == nil || !*res.Config.Retention.Enabled ||
+		res.Config.Retention.RetentionDays != 30 {
+		t.Fatalf("patch altered untouched sections: %#v", res.Config)
+	}
+	stored, ok, err := st.LoadManagerConfig(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("LoadManagerConfig: ok=%v err=%v", ok, err)
+	}
+	if stored.CPAConnection != seed.CPAConnection {
+		t.Fatalf("patch altered CPAConnection: got %#v want %#v", stored.CPAConnection, seed.CPAConnection)
+	}
+
+	for _, bad := range []store.ManagerCodexInspectionConfig{
+		{TargetType: "anthropic"},
+		{TargetTypes: []string{}},
+		{TargetTypes: []string{"codex", "anthropic"}},
+		{Schedule: store.ManagerCodexInspectionScheduleConfig{TimeZone: "Mars/Olympus"}},
+	} {
+		if _, err := svc.PatchCodexInspection(t.Context(), bad); err == nil {
+			t.Fatalf("expected validation error for %#v", bad)
+		}
+	}
+}
+
+func TestPatchCodexInspectionMissingManagerRowDoNotPersistConnectionOrMintRevision(t *testing.T) {
+	t.Run("SourceEnv with empty DB keeps CPAConnection empty in SQLite", func(t *testing.T) {
+		cfg := testutil.NewConfig(t)
+		cfg.CPAUpstreamURL = "http://env-cpa.local:8317"
+		cfg.ManagementKey = "env-secret-key"
+		st := testutil.NewStore(t, cfg)
+		collector := collectorservice.New(collectorpkg.NewManager(cfg, st))
+		svc := New(cfg, st, collector)
+		svc.UseExternalCollectorLifecycle()
+
+		res, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionConfig{
+			Enabled: BoolPtr(false),
+			Schedule: store.ManagerCodexInspectionScheduleConfig{
+				Mode:            model.CodexInspectionScheduleModeInterval,
+				IntervalMinutes: 30,
+			},
+		})
+		if err != nil {
+			t.Fatalf("PatchCodexInspection under SourceEnv failed: %v", err)
+		}
+		if res.Source != string(SourceEnv) {
+			t.Fatalf("source = %q, want %q", res.Source, SourceEnv)
+		}
+		if res.Config.CodexInspection.Enabled == nil || *res.Config.CodexInspection.Enabled || res.Config.CodexInspection.Schedule.IntervalMinutes != 30 {
+			t.Fatalf("unexpected codexInspection: %#v", res.Config.CodexInspection)
+		}
+		stored, ok, err := st.LoadManagerConfig(t.Context())
+		if err != nil || !ok {
+			t.Fatalf("LoadManagerConfig: ok=%v err=%v", ok, err)
+		}
+		if stored.CPAConnection.CPABaseURL != "" || stored.CPAConnection.ManagementKey != "" {
+			t.Fatalf("PatchCodexInspection persisted SourceEnv CPAConnection into SQLite: %#v", stored.CPAConnection)
+		}
+		if rev, found, err := st.Settings.LoadPersistedCPAConnectionRevision(t.Context()); err != nil || found || rev != "" {
+			t.Fatalf("LoadPersistedCPAConnectionRevision = %q found=%v err=%v, want found=false", rev, found, err)
+		}
+	})
+
+	t.Run("lone setup row keeps LoadPersistedCPAConnectionRevision false", func(t *testing.T) {
+		cfg := testutil.NewConfig(t)
+		st := testutil.NewStore(t, cfg)
+		collector := collectorservice.New(collectorpkg.NewManager(cfg, st))
+		svc := New(cfg, st, collector)
+		svc.UseExternalCollectorLifecycle()
+
+		if err := st.SaveSetup(t.Context(), store.Setup{
+			CPAUpstreamURL: "http://legacy-cpa.local:8317",
+			ManagementKey:  "legacy-unverified-key",
+			Queue:          "legacy-queue",
+			PopSide:        "left",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionConfig{
+			Enabled: BoolPtr(true),
+			Schedule: store.ManagerCodexInspectionScheduleConfig{
+				Mode:            model.CodexInspectionScheduleModeInterval,
+				IntervalMinutes: 15,
+			},
+		})
+		if err != nil {
+			t.Fatalf("PatchCodexInspection with lone setup row failed: %v", err)
+		}
+		if res.Config.CodexInspection.Enabled == nil || !*res.Config.CodexInspection.Enabled || res.Config.CodexInspection.Schedule.IntervalMinutes != 15 {
+			t.Fatalf("unexpected codexInspection: %#v", res.Config.CodexInspection)
+		}
+		stored, ok, err := st.LoadManagerConfig(t.Context())
+		if err != nil || !ok {
+			t.Fatalf("LoadManagerConfig: ok=%v err=%v", ok, err)
+		}
+		if stored.CPAConnection.CPABaseURL != "" || stored.CPAConnection.ManagementKey != "" {
+			t.Fatalf("PatchCodexInspection copied legacy setup into manager_config_v1: %#v", stored.CPAConnection)
+		}
+		if rev, found, err := st.Settings.LoadPersistedCPAConnectionRevision(t.Context()); err != nil || found || rev != "" {
+			t.Fatalf("LoadPersistedCPAConnectionRevision = %q found=%v err=%v, want found=false", rev, found, err)
+		}
+	})
+}
+
 func TestPatchRetentionPartialEnvironmentLock(t *testing.T) {
 	t.Run("USAGE_ARCHIVE_RETENTION_DAYS set alone locks days but allows toggling Enabled", func(t *testing.T) {
 		cfg := testutil.NewConfig(t)

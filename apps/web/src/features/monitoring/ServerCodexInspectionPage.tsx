@@ -1261,12 +1261,9 @@ export function ServerCodexInspectionPage({
     }
     setSaving(true);
     try {
-      const response = await usageServiceApi.saveManagerConfig(
+      const response = await usageServiceApi.patchManagerCodexInspection(
         serviceBase,
-        {
-          ...managerConfig,
-          codexInspection,
-        },
+        codexInspection,
         managementKey
       );
       if (!isCurrentConnection()) return;

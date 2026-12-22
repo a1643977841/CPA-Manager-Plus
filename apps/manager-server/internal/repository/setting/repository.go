@@ -36,6 +36,7 @@ type Repository interface {
 	PatchManagerCollectorEnabled(ctx context.Context, enabled bool) (bool, error)
 	PatchManagerCollectorConfig(ctx context.Context, patch model.ManagerCollectorPatch) (bool, error)
 	PatchManagerRetentionConfig(ctx context.Context, patch model.ManagerRetentionPatch) (bool, error)
+	PatchManagerCodexInspectionConfig(ctx context.Context, cfg model.ManagerCodexInspectionConfig) (bool, error)
 	// LoadPersistedCPAConnectionRevision reports only the persisted DB-owned
 	// revision; effective env ownership and CPA instance identity remain separate.
 	LoadPersistedCPAConnectionRevision(ctx context.Context) (string, bool, error)
@@ -331,6 +332,30 @@ func (r *repository) PatchManagerRetentionConfig(ctx context.Context, patch mode
 	return patched, nil
 }
 
+func (r *repository) PatchManagerCodexInspectionConfig(ctx context.Context, cfg model.ManagerCodexInspectionConfig) (bool, error) {
+	updatedAtMS := time.Now().UnixMilli()
+	patched := false
+	err := r.saveWithConnectionRevision(ctx, false, func(tx *sql.Tx) error {
+		var raw string
+		switch err := tx.QueryRowContext(ctx, `select value from settings where key = ?`, managerConfigKey).Scan(&raw); {
+		case errors.Is(err, sql.ErrNoRows):
+			raw = "{}"
+		case err != nil:
+			return err
+		}
+		data, err := patchCodexInspectionDocument([]byte(raw), cfg, updatedAtMS)
+		if err != nil {
+			return err
+		}
+		patched = true
+		return upsertSetting(ctx, tx, managerConfigKey, data, updatedAtMS)
+	})
+	if err != nil {
+		return false, err
+	}
+	return patched, nil
+}
+
 func patchCollectorDocument(raw []byte, patch model.ManagerCollectorPatch, updatedAtMS int64) ([]byte, error) {
 	var document map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &document); err != nil {
@@ -421,6 +446,23 @@ func patchRetentionDocument(raw []byte, patch model.ManagerRetentionPatch, updat
 		return nil, err
 	}
 	document["retention"] = encoded
+	document["updatedAtMs"] = json.RawMessage(strconv.FormatInt(updatedAtMS, 10))
+	return json.Marshal(document)
+}
+
+func patchCodexInspectionDocument(raw []byte, cfg model.ManagerCodexInspectionConfig, updatedAtMS int64) ([]byte, error) {
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &document); err != nil {
+		return nil, err
+	}
+	if document == nil {
+		return nil, errors.New("manager_config_v1 must be a JSON object")
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	document["codexInspection"] = encoded
 	document["updatedAtMs"] = json.RawMessage(strconv.FormatInt(updatedAtMS, 10))
 	return json.Marshal(document)
 }

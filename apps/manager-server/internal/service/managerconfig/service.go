@@ -614,6 +614,36 @@ func (s *Service) PatchRetention(ctx context.Context, patch store.ManagerRetenti
 	}, nil
 }
 
+// PatchCodexInspection updates the codexInspection section without altering
+// CPAConnection, Collector, Retention, or untouched persisted fields, and
+// without restarting the usage collector or notifying the retention worker.
+func (s *Service) PatchCodexInspection(ctx context.Context, submitted store.ManagerCodexInspectionConfig) (Response, error) {
+	runtimeMode, err := s.resolveRuntimeMode(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	current, _, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+	if err != nil {
+		return Response{}, err
+	}
+	if err := model.ValidateCodexInspectionConfig(submitted); err != nil {
+		return Response{}, err
+	}
+	normalized := store.NormalizeCodexInspectionConfig(submitted, current.CodexInspection)
+	if _, err := s.store.PatchManagerCodexInspectionConfig(ctx, normalized); err != nil {
+		return Response{}, err
+	}
+	next, nextSource, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+	if err != nil {
+		return Response{}, err
+	}
+	return Response{
+		Config:      PublicConfig(next),
+		Source:      string(nextSource),
+		RuntimeMode: runtimeMode,
+	}, nil
+}
+
 func (s *Service) ResolveRetention(ctx context.Context) (bool, int, error) {
 	// Retention settings are runtime-mode independent; avoid extra runtime-mode
 	// checkpoint reads here.

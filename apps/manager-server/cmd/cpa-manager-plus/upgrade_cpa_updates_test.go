@@ -1865,6 +1865,39 @@ func TestUpgradeCompletedUsageServiceConfigCollectorFencingAndOversizedPatch(t *
 	if got := collectorSvc.StartCount(); got != startsBeforeCollectorPatch {
 		t.Fatalf("collector StartCount under latched refusal = %d, want %d", got, startsBeforeCollectorPatch)
 	}
+
+	// 4. PUT /cpamp/usage-service/config stays refused on External, while
+	// codexInspection PATCH succeeds locally, disables the schedule, hits CPA 0
+	// times, and leaves the collector stopped.
+	code, raw = callExt(http.MethodPut, "/ext-console/api/v2/cpamp/usage-service/config", `{"config":{}}`)
+	if code != http.StatusConflict || !strings.Contains(string(raw), externalLegacyWriteReplaced) {
+		t.Fatalf("PUT /cpamp/usage-service/config = %d %s, want 409 %s", code, raw, externalLegacyWriteReplaced)
+	}
+	startsBeforeCodexPatch := collectorSvc.StartCount()
+	hitsBeforeCodexPatch := cpaHits.Load()
+	code, raw = callExt(http.MethodPatch, "/ext-console/api/v2/cpamp/usage-service/config", `{"codexInspection":{"enabled":false,"schedule":{"mode":"interval","intervalMinutes":60,"timePoints":[],"timeZone":""}}}`)
+	if code != http.StatusOK {
+		t.Fatalf("codexInspection PATCH under latched refusal = %d %s, want 200", code, raw)
+	}
+	if got := cpaHits.Load() - hitsBeforeCodexPatch; got != 0 {
+		t.Fatalf("CPA hits during codexInspection PATCH under latched refusal = %d, want 0", got)
+	}
+	if got := collectorSvc.StartCount(); got != startsBeforeCodexPatch {
+		t.Fatalf("collector StartCount after codexInspection PATCH = %d, want %d", got, startsBeforeCodexPatch)
+	}
+	var codexPatchResp struct {
+		Config struct {
+			CodexInspection struct {
+				Enabled *bool `json:"enabled"`
+			} `json:"codexInspection"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(raw, &codexPatchResp); err != nil {
+		t.Fatalf("unmarshal codexInspection PATCH response: %v", err)
+	}
+	if codexPatchResp.Config.CodexInspection.Enabled == nil || *codexPatchResp.Config.CodexInspection.Enabled {
+		t.Fatalf("codexInspection PATCH enabled = %v, want false", codexPatchResp.Config.CodexInspection.Enabled)
+	}
 }
 
 func setNestedTestValue(root map[string]any, parts []string, value any) {

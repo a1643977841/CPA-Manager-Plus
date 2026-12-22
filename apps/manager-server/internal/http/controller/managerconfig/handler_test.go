@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -735,7 +736,7 @@ func TestHandlerPatchRejectsKnownOversizedContentLengthWithoutReading(t *testing
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400 (body=%q)", rec.Code, rec.Body.String())
 			}
-			if !strings.Contains(rec.Body.String(), "exactly one of enabled, collector, or retention is required") {
+			if !strings.Contains(rec.Body.String(), invalidManagerConfigPatchError) {
 				t.Fatalf("unexpected error body: %q", rec.Body.String())
 			}
 			if got := spy.reads.Load(); got != 0 {
@@ -876,5 +877,121 @@ func TestHandlerRuntimeModeResolverErrorFailsClosed(t *testing.T) {
 	handler.ServeHTTP(patchRec, patchReq)
 	if patchRec.Code != http.StatusInternalServerError {
 		t.Fatalf("PATCH on resolver error status = %d, want 500 (body=%s)", patchRec.Code, patchRec.Body.String())
+	}
+}
+
+func TestHandlerPatchCodexInspectionValidationAndBehavior(t *testing.T) {
+	h, st := newControllerTestHandler(t)
+
+	enabled := true
+	seed := store.ManagerConfig{
+		CPAConnection: store.ManagerCPAConnectionConfig{
+			CPABaseURL:    "http://127.0.0.1:18318",
+			ManagementKey: "cpa-secret-key",
+		},
+		Collector: store.ManagerCollectorConfig{
+			Enabled:        managerconfigservice.BoolPtr(false),
+			CollectorMode:  "http",
+			Queue:          "usage",
+			PopSide:        "right",
+			BatchSize:      100,
+			PollIntervalMS: 500,
+			QueryLimit:     50000,
+		},
+		CodexInspection: model.ManagerCodexInspectionConfig{
+			Enabled: &enabled,
+			Schedule: model.ManagerCodexInspectionScheduleConfig{
+				Mode:            model.CodexInspectionScheduleModeInterval,
+				IntervalMinutes: 60,
+			},
+			TargetTypes: []string{model.CodexInspectionTargetCodex},
+			TargetType:  model.CodexInspectionTargetCodex,
+		},
+		Retention: store.ManagerRetentionConfig{
+			Enabled:       managerconfigservice.BoolPtr(true),
+			RetentionDays: 14,
+		},
+	}
+	if err := st.SaveManagerConfigAndSetup(t.Context(), seed, managerconfigservice.SetupFromManagerConfig(seed)); err != nil {
+		t.Fatal(err)
+	}
+
+	sendPatch := func(body string, auth string, encoding string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPatch, "/usage-service/config", strings.NewReader(body))
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if encoding != "" {
+			req.Header.Set("Content-Encoding", encoding)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	fullPayload := `{"codexInspection":{"enabled":false,"schedule":{"mode":"interval","intervalMinutes":120,"timePoints":[],"timeZone":"UTC"},"targetTypes":["codex","xai"],"targetType":"codex","workers":2,"deleteWorkers":2,"timeout":10000,"retries":1,"userAgent":"ua/1","xaiInferenceUserAgent":"xai/1","xaiInferenceEnabled":true,"xaiInferenceModel":"grok-4.5","xaiInferencePrompt":"OK","usedPercentThreshold":92.5,"quotaWindowMode":"five_hour","sampleSize":5,"autoActionMode":"disable","autoRecoverEnabled":true}}`
+	rec := sendPatch(fullPayload, "Bearer "+testutil.AdminKey, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid codexInspection PATCH = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	var resp managerconfigservice.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Config.CodexInspection.Enabled == nil || *resp.Config.CodexInspection.Enabled {
+		t.Fatalf("expected enabled=false, got %#v", resp.Config.CodexInspection)
+	}
+	if resp.Config.CodexInspection.Schedule.IntervalMinutes != 120 ||
+		resp.Config.CodexInspection.UsedPercentThreshold != 92.5 ||
+		resp.Config.CodexInspection.Retries != 1 ||
+		!resp.Config.CodexInspection.AutoRecoverEnabled ||
+		resp.Config.Collector.Queue != "usage" ||
+		resp.Config.Retention.RetentionDays != 14 {
+		t.Fatalf("unexpected response config: %#v", resp.Config)
+	}
+
+	// Empty schedule object emitted by Go json.Marshal of ManagerCodexInspectionConfig is allowed.
+	recEmptySchedule := sendPatch(`{"codexInspection":{"enabled":false,"schedule":{}}}`, "Bearer "+testutil.AdminKey, "")
+	if recEmptySchedule.Code != http.StatusOK {
+		t.Fatalf("empty schedule PATCH = %d %s, want 200", recEmptySchedule.Code, recEmptySchedule.Body.String())
+	}
+
+	// Auth and encoding guards.
+	if unauth := sendPatch(`{"codexInspection":{"enabled":false}}`, "", ""); unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated PATCH = %d, want 401", unauth.Code)
+	}
+	if enc := sendPatch(`{"codexInspection":{"enabled":false}}`, "Bearer "+testutil.AdminKey, "gzip"); enc.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("gzip PATCH = %d, want 415", enc.Code)
+	}
+
+	badCases := []struct {
+		name string
+		body string
+	}{
+		{name: "empty_root", body: `{}`},
+		{name: "multi_key_enabled_and_codex", body: `{"enabled":false,"codexInspection":{"enabled":false}}`},
+		{name: "multi_key_retention_and_codex", body: `{"retention":{"retentionDays":7},"codexInspection":{"enabled":false}}`},
+		{name: "null_codex", body: `{"codexInspection":null}`},
+		{name: "empty_codex", body: `{"codexInspection":{}}`},
+		{name: "unknown_root_field", body: `{"unknown":true}`},
+		{name: "unknown_codex_field", body: `{"codexInspection":{"enabled":false,"extra":1}}`},
+		{name: "unknown_schedule_field", body: `{"codexInspection":{"enabled":false,"schedule":{"cron":"* * * * *"}}}`},
+		{name: "null_schedule", body: `{"codexInspection":{"enabled":false,"schedule":null}}`},
+		{name: "null_enabled", body: `{"codexInspection":{"enabled":null}}`},
+		{name: "non_string_timepoint", body: `{"codexInspection":{"schedule":{"timePoints":[123]}}}`},
+		{name: "duplicate_codex_field", body: `{"codexInspection":{"enabled":false,"enabled":true}}`},
+		{name: "empty_target_types", body: `{"codexInspection":{"targetTypes":[]}}`},
+		{name: "unsupported_target_type", body: `{"codexInspection":{"targetType":"anthropic"}}`},
+		{name: "invalid_time_zone", body: `{"codexInspection":{"schedule":{"timeZone":"Invalid/Zone"}}}`},
+		{name: "oversized_payload", body: `{"codexInspection":{"xaiInferencePrompt":"` + strings.Repeat("p", int(MaxPatchBodyBytes)+32) + `"}}`},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			badRec := sendPatch(tc.body, "Bearer "+testutil.AdminKey, "")
+			if badRec.Code != http.StatusBadRequest {
+				t.Fatalf("%s status = %d %s, want 400", tc.name, badRec.Code, badRec.Body.String())
+			}
+		})
 	}
 }

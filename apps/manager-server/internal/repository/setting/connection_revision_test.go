@@ -481,3 +481,119 @@ func TestPatchManagerCollectorEnabledMissingRowAndLegacyNormalizationRevisionInv
 		t.Fatalf("PatchManagerCollectorEnabled altered authorized revision: before=%q after=%q found=%v err=%v", revBefore, revAfter, found, err)
 	}
 }
+
+func TestPatchManagerCodexInspectionConfigPreservesFieldsAndRevisionInvariants(t *testing.T) {
+	db, r, _, _ := revisionFixture(t)
+	defer db.Close()
+	ctx := t.Context()
+
+	disabled := false
+	enabled := true
+
+	// Empty DB initializes a minimal codexInspection document without minting a revision.
+	patched, err := r.PatchManagerCodexInspectionConfig(ctx, model.ManagerCodexInspectionConfig{
+		Enabled: &disabled,
+		Schedule: model.ManagerCodexInspectionScheduleConfig{
+			Mode:            model.CodexInspectionScheduleModeInterval,
+			IntervalMinutes: 45,
+		},
+		TargetTypes: []string{model.CodexInspectionTargetCodex},
+		TargetType:  model.CodexInspectionTargetCodex,
+	})
+	if err != nil || !patched {
+		t.Fatalf("empty DB PatchManagerCodexInspectionConfig = (%v, %v), want (true, nil)", patched, err)
+	}
+	var raw string
+	if err := db.QueryRow(`select value from settings where key = 'manager_config_v1'`).Scan(&raw); err != nil {
+		t.Fatalf("query manager_config_v1: %v", err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("unmarshal manager_config_v1: %v", err)
+	}
+	if len(doc) != 2 || len(doc["codexInspection"]) == 0 || len(doc["updatedAtMs"]) == 0 {
+		t.Fatalf("unexpected minimal patched document = %s", raw)
+	}
+	if _, found, err := r.LoadPersistedCPAConnectionRevision(ctx); err != nil || found {
+		t.Fatalf("empty DB patch minted revision: found=%v err=%v", found, err)
+	}
+
+	// Null document fails closed.
+	if _, err := db.Exec(`update settings set value = 'null' where key = 'manager_config_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, model.ManagerCodexInspectionConfig{Enabled: &disabled}); err == nil || patched {
+		t.Fatalf("null document patched=%v err=%v, want error", patched, err)
+	}
+
+	// Existing authorized row: preserves revision and untouched fields/unknown keys byte-for-byte.
+	cfg, setup := revisionPair("codex-patch-key")
+	cfg.CodexInspection = model.DefaultCodexInspectionConfig()
+	cfg.CodexInspection.Enabled = &enabled
+	if err := r.SaveManagerConfigAndSetup(ctx, cfg, setup); err != nil {
+		t.Fatalf("SaveManagerConfigAndSetup: %v", err)
+	}
+	if err := db.QueryRow(`select value from settings where key = 'manager_config_v1'`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var seeded map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &seeded); err != nil {
+		t.Fatal(err)
+	}
+	seeded["futureKnob"] = json.RawMessage(`{"mode":"latent"}`)
+	seededBytes, err := json.Marshal(seeded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update settings set value = ? where key = 'manager_config_v1'`, string(seededBytes)); err != nil {
+		t.Fatal(err)
+	}
+	revBefore, found, err := r.LoadPersistedCPAConnectionRevision(ctx)
+	if err != nil || !found || revBefore == "" {
+		t.Fatalf("authorized revision = (%q, %v, %v)", revBefore, found, err)
+	}
+
+	nextInspection := cfg.CodexInspection
+	nextInspection.Enabled = &disabled
+	nextInspection.Schedule.IntervalMinutes = 120
+	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, nextInspection); err != nil || !patched {
+		t.Fatalf("PatchManagerCodexInspectionConfig on authorized row = (%v, %v)", patched, err)
+	}
+	revAfter, found, err := r.LoadPersistedCPAConnectionRevision(ctx)
+	if err != nil || !found || revAfter != revBefore {
+		t.Fatalf("authorized revision altered: before=%q after=%q found=%v err=%v", revBefore, revAfter, found, err)
+	}
+	if err := db.QueryRow(`select value from settings where key = 'manager_config_v1'`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var afterDoc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &afterDoc); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"cpaConnection", "collector", "retention", "externalUsageService", "futureKnob"} {
+		if string(afterDoc[field]) != string(seeded[field]) {
+			t.Fatalf("field %q altered: before=%s after=%s", field, seeded[field], afterDoc[field])
+		}
+	}
+	loaded, ok, err := r.LoadManagerConfig(ctx)
+	if err != nil || !ok {
+		t.Fatalf("LoadManagerConfig: ok=%v err=%v", ok, err)
+	}
+	if loaded.CodexInspection.Enabled == nil || *loaded.CodexInspection.Enabled || loaded.CodexInspection.Schedule.IntervalMinutes != 120 {
+		t.Fatalf("unexpected codexInspection after patch: %#v", loaded.CodexInspection)
+	}
+
+	// Post-legacy-normalization patch must not mint a connection revision.
+	if _, err := db.Exec(`delete from settings where key in ('manager_config_v1', 'setup', 'cpa_connection_revision_v1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.NormalizeLegacyConnectionStorage(ctx, cfg, true, setup, true); err != nil {
+		t.Fatalf("NormalizeLegacyConnectionStorage: %v", err)
+	}
+	if patched, err := r.PatchManagerCodexInspectionConfig(ctx, nextInspection); err != nil || !patched {
+		t.Fatalf("post-normalize PatchManagerCodexInspectionConfig = (%v, %v)", patched, err)
+	}
+	if _, found, err := r.LoadPersistedCPAConnectionRevision(ctx); err != nil || found {
+		t.Fatalf("post-normalize patch minted revision: found=%v err=%v", found, err)
+	}
+}

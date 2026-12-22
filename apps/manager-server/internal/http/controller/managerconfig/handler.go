@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,8 +20,9 @@ import (
 )
 
 const (
-	MaxPutBodyBytes   int64 = 64 << 10
-	MaxPatchBodyBytes int64 = 4096
+	MaxPutBodyBytes                int64 = 64 << 10
+	MaxPatchBodyBytes              int64 = 4096
+	invalidManagerConfigPatchError       = "exactly one of enabled, collector, retention, or codexInspection is required"
 )
 
 type Handler struct {
@@ -105,8 +107,8 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		response.JSON(w, http.StatusOK, result)
 	case http.MethodPatch:
 		// Each PATCH applies one narrow configuration action — request-monitoring
-		// switch, collector tuning, or retention policy — so callers never mix
-		// independent side effects or overwrite fields they do not own.
+		// switch, collector tuning, retention policy, or codex inspection — so
+		// callers never mix independent side effects or overwrite fields they do not own.
 		ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
 		if err != nil {
 			CloseUnreadBody(w, r)
@@ -125,7 +127,7 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		}
 		req, err := decodeManagerConfigPatchRequest(w, r)
 		if err != nil {
-			response.Error(w, http.StatusBadRequest, errors.New("exactly one of enabled, collector, or retention is required"))
+			response.Error(w, http.StatusBadRequest, errors.New(invalidManagerConfigPatchError))
 			return
 		}
 		var result any
@@ -134,8 +136,10 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 			result, err = h.App.ManagerConfigService.SetCollectorEnabled(r.Context(), *req.Enabled)
 		case req.Collector != nil:
 			result, err = h.App.ManagerConfigService.PatchCollector(r.Context(), *req.Collector)
-		default:
+		case req.Retention != nil:
 			result, err = h.App.ManagerConfigService.PatchRetention(r.Context(), *req.Retention)
+		default:
+			result, err = h.App.ManagerConfigService.PatchCodexInspection(r.Context(), *req.CodexInspection)
 		}
 		if err != nil {
 			response.Error(w, response.ManagerConfigErrorStatus(err), err)
@@ -149,9 +153,10 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 }
 
 type managerConfigPatchRequest struct {
-	Enabled   *bool
-	Collector *store.ManagerCollectorPatch
-	Retention *store.ManagerRetentionPatch
+	Enabled         *bool
+	Collector       *store.ManagerCollectorPatch
+	Retention       *store.ManagerRetentionPatch
+	CodexInspection *store.ManagerCodexInspectionConfig
 }
 
 func CloseUnreadBody(w http.ResponseWriter, r *http.Request) {
@@ -205,7 +210,7 @@ func HasUnsupportedContentEncoding(header http.Header) bool {
 }
 
 func decodeManagerConfigPatchRequest(w http.ResponseWriter, r *http.Request) (managerConfigPatchRequest, error) {
-	invalidErr := errors.New("exactly one of enabled, collector, or retention is required")
+	invalidErr := errors.New(invalidManagerConfigPatchError)
 	if r.ContentLength > MaxPatchBodyBytes {
 		CloseUnreadBody(w, r)
 		return managerConfigPatchRequest{}, invalidErr
@@ -227,7 +232,7 @@ func decodeManagerConfigPatchRequest(w http.ResponseWriter, r *http.Request) (ma
 	if err != nil || opening != json.Delim('{') {
 		return managerConfigPatchRequest{}, invalidErr
 	}
-	seen := make(map[string]bool, 3)
+	seen := make(map[string]bool, 4)
 	var req managerConfigPatchRequest
 	for decoder.More() {
 		keyToken, err := decoder.Token()
@@ -255,6 +260,12 @@ func decodeManagerConfigPatchRequest(w http.ResponseWriter, r *http.Request) (ma
 				return managerConfigPatchRequest{}, invalidErr
 			}
 			req.Retention = &patch
+		case "codexInspection":
+			cfg, ok := decodeCodexInspectionObject(decoder)
+			if !ok {
+				return managerConfigPatchRequest{}, invalidErr
+			}
+			req.CodexInspection = &cfg
 		default:
 			return managerConfigPatchRequest{}, invalidErr
 		}
@@ -376,6 +387,226 @@ func decodeRetentionPatchObject(decoder *json.Decoder) (store.ManagerRetentionPa
 		return store.ManagerRetentionPatch{}, false
 	}
 	return patch, len(seen) > 0
+}
+
+func decodeCodexInspectionObject(decoder *json.Decoder) (store.ManagerCodexInspectionConfig, bool) {
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('{') {
+		return store.ManagerCodexInspectionConfig{}, false
+	}
+	seen := make(map[string]bool, 18)
+	var cfg store.ManagerCodexInspectionConfig
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		field, ok := keyToken.(string)
+		if err != nil || !ok || seen[field] {
+			return store.ManagerCodexInspectionConfig{}, false
+		}
+		seen[field] = true
+		switch field {
+		case "enabled":
+			val, ok := decodeJSONBool(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.Enabled = &val
+		case "schedule":
+			schedule, ok := decodeCodexInspectionScheduleObject(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.Schedule = schedule
+		case "targetTypes":
+			val, ok := decodeJSONStringSlice(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.TargetTypes = val
+		case "targetType":
+			val, ok := decodeJSONString(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.TargetType = val
+		case "workers":
+			val, ok := decodeJSONInt(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.Workers = val
+		case "deleteWorkers":
+			val, ok := decodeJSONInt(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.DeleteWorkers = val
+		case "timeout":
+			val, ok := decodeJSONInt(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.Timeout = val
+		case "retries":
+			val, ok := decodeJSONInt(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.Retries = val
+		case "userAgent":
+			val, ok := decodeJSONString(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.UserAgent = val
+		case "xaiInferenceUserAgent":
+			val, ok := decodeJSONString(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.XAIInferenceUserAgent = val
+		case "xaiInferenceEnabled":
+			val, ok := decodeJSONBool(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.XAIInferenceEnabled = val
+		case "xaiInferenceModel":
+			val, ok := decodeJSONString(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.XAIInferenceModel = val
+		case "xaiInferencePrompt":
+			val, ok := decodeJSONString(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.XAIInferencePrompt = val
+		case "usedPercentThreshold":
+			val, ok := decodeJSONFloat64(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.UsedPercentThreshold = val
+		case "quotaWindowMode":
+			val, ok := decodeJSONString(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.QuotaWindowMode = val
+		case "sampleSize":
+			val, ok := decodeJSONInt(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.SampleSize = val
+		case "autoActionMode":
+			val, ok := decodeJSONString(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.AutoActionMode = val
+		case "autoRecoverEnabled":
+			val, ok := decodeJSONBool(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionConfig{}, false
+			}
+			cfg.AutoRecoverEnabled = val
+		default:
+			return store.ManagerCodexInspectionConfig{}, false
+		}
+	}
+	closing, err := decoder.Token()
+	if err != nil || closing != json.Delim('}') {
+		return store.ManagerCodexInspectionConfig{}, false
+	}
+	return cfg, len(seen) > 0
+}
+
+func decodeCodexInspectionScheduleObject(decoder *json.Decoder) (store.ManagerCodexInspectionScheduleConfig, bool) {
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('{') {
+		return store.ManagerCodexInspectionScheduleConfig{}, false
+	}
+	seen := make(map[string]bool, 4)
+	var schedule store.ManagerCodexInspectionScheduleConfig
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		field, ok := keyToken.(string)
+		if err != nil || !ok || seen[field] {
+			return store.ManagerCodexInspectionScheduleConfig{}, false
+		}
+		seen[field] = true
+		switch field {
+		case "mode":
+			val, ok := decodeJSONString(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionScheduleConfig{}, false
+			}
+			schedule.Mode = val
+		case "timePoints":
+			val, ok := decodeJSONStringSlice(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionScheduleConfig{}, false
+			}
+			schedule.TimePoints = val
+		case "intervalMinutes":
+			val, ok := decodeJSONInt(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionScheduleConfig{}, false
+			}
+			schedule.IntervalMinutes = val
+		case "timeZone":
+			val, ok := decodeJSONString(decoder)
+			if !ok {
+				return store.ManagerCodexInspectionScheduleConfig{}, false
+			}
+			schedule.TimeZone = val
+		default:
+			return store.ManagerCodexInspectionScheduleConfig{}, false
+		}
+	}
+	closing, err := decoder.Token()
+	if err != nil || closing != json.Delim('}') {
+		return store.ManagerCodexInspectionScheduleConfig{}, false
+	}
+	return schedule, true
+}
+
+func decodeJSONStringSlice(decoder *json.Decoder) ([]string, bool) {
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('[') {
+		return nil, false
+	}
+	values := make([]string, 0)
+	for decoder.More() {
+		val, ok := decodeJSONString(decoder)
+		if !ok {
+			return nil, false
+		}
+		values = append(values, val)
+	}
+	closing, err := decoder.Token()
+	if err != nil || closing != json.Delim(']') {
+		return nil, false
+	}
+	return values, true
+}
+
+func decodeJSONFloat64(decoder *json.Decoder) (float64, bool) {
+	token, err := decoder.Token()
+	if err != nil {
+		return 0, false
+	}
+	num, ok := token.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	val, err := strconv.ParseFloat(num.String(), 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+		return 0, false
+	}
+	return val, true
 }
 
 func decodeJSONBool(decoder *json.Decoder) (bool, bool) {

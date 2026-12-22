@@ -55,6 +55,8 @@ func ManagerConfigErrorStatus(err error) int {
 		strings.Contains(message, "queue must not be empty"),
 		strings.Contains(message, "collector patch requires at least one field"),
 		strings.Contains(message, "retention patch requires at least one field"),
+		strings.Contains(message, "unsupported inspection target type"),
+		strings.Contains(message, "at least one inspection target type is required"),
 		strings.Contains(message, "invalid time zone"):
 		return http.StatusBadRequest
 	case strings.Contains(message, "management API validation failed"),

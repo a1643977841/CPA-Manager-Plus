@@ -1363,7 +1363,7 @@ func TestManagerConfigAndCPAUpdateHandlerHardening(t *testing.T) {
 		if _, err := patchConn.Write([]byte(rawPatch)); err != nil {
 			t.Fatalf("write raw oversized PATCH: %v", err)
 		}
-		assertPromptTCPCloseWithoutSecondResponse(t, patchConn, patchStarted, http.StatusBadRequest, "exactly one of enabled, collector, or retention is required")
+		assertPromptTCPCloseWithoutSecondResponse(t, patchConn, patchStarted, http.StatusBadRequest, "exactly one of enabled, collector, retention, or codexInspection is required")
 	})
 }
 

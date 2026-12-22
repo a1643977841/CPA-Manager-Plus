@@ -343,6 +343,10 @@ func (s *Store) PatchManagerRetentionConfig(ctx context.Context, patch ManagerRe
 	return s.Settings.PatchManagerRetentionConfig(ctx, patch)
 }
 
+func (s *Store) PatchManagerCodexInspectionConfig(ctx context.Context, cfg ManagerCodexInspectionConfig) (bool, error) {
+	return s.Settings.PatchManagerCodexInspectionConfig(ctx, cfg)
+}
+
 func (s *Store) SetEmbeddedRuntimeDesiredLifecycle(ctx context.Context, desired EmbeddedRuntimeDesiredLifecycle) (EmbeddedRuntimeDesiredState, error) {
 	return s.Settings.SetEmbeddedRuntimeDesiredLifecycle(ctx, desired)
 }

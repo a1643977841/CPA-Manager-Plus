@@ -56,6 +56,34 @@ func TestExternalLegacyReplacedWritesAreRefusedLocally(t *testing.T) {
 		if sent := fake.requests.Load() - before; sent != 0 {
 			t.Fatalf("PATCH %s false forwarded %d requests to the user's CPA", resource, sent)
 		}
+		before = fake.requests.Load()
+		codexOff := gatewayRequest(t, app, http.MethodPatch, resource, `{"codexInspection":{"enabled":false,"schedule":{"mode":"interval","intervalMinutes":60,"timePoints":[],"timeZone":""}}}`, "application/json")
+		if codexOff.Code != http.StatusOK {
+			t.Fatalf("PATCH %s codexInspection = %d %s", resource, codexOff.Code, codexOff.Body.String())
+		}
+		if sent := fake.requests.Load() - before; sent != 0 {
+			t.Fatalf("PATCH %s codexInspection forwarded %d requests to the user's CPA", resource, sent)
+		}
+		var codexResp struct {
+			Config struct {
+				CodexInspection struct {
+					Enabled *bool `json:"enabled"`
+				} `json:"codexInspection"`
+			} `json:"config"`
+		}
+		if err := json.Unmarshal(codexOff.Body.Bytes(), &codexResp); err != nil {
+			t.Fatalf("unmarshal PATCH %s codexInspection response: %v", resource, err)
+		}
+		if codexResp.Config.CodexInspection.Enabled == nil || *codexResp.Config.CodexInspection.Enabled {
+			t.Fatalf("PATCH %s codexInspection enabled = %v, want false", resource, codexResp.Config.CodexInspection.Enabled)
+		}
+		savedCfg, ok, err := app.runtimeSettings.LoadManagerConfig(t.Context())
+		if err != nil || !ok {
+			t.Fatalf("LoadManagerConfig after PATCH %s codexInspection: ok=%v err=%v", resource, ok, err)
+		}
+		if savedCfg.CodexInspection.Enabled == nil || *savedCfg.CodexInspection.Enabled {
+			t.Fatalf("persisted codexInspection.enabled after PATCH %s = %v, want false", resource, savedCfg.CodexInspection.Enabled)
+		}
 	}
 }
 
