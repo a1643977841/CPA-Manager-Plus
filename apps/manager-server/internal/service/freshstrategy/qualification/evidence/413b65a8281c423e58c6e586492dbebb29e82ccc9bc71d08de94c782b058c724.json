@@ -1,15 +1,18 @@
 {
   "schemaVersion": 1,
-  "runId": "cpamp-fresh-adoption-resource-legacy-amd64-2b8b095d651b",
-  "caseRef": "fresh-legacy-client-api-keys-verify",
+  "runId": "cpamp-fresh-adoption-resource-network-amd64-8f53521e098b",
+  "caseRef": "fresh-network-client-api-keys-verify",
   "platform": "linux/amd64",
-  "sourceClass": "legacy_managed",
-  "consumerImplementationSha256": "8047e2d8d9f2c83c7f7d174e72f1e9e4d738318612c6d83638080ccd3ee2a2dc",
+  "sourceClass": "network_existing",
+  "consumerImplementationSha256": "47f43d30aa360a53898ea8d016d629a62cd86ccc5d63ceea01cf4638960c15d4",
   "readbackVerified": true,
   "effectiveAuthVerified": true,
   "destinationVerified": true,
   "verifiedResources": {
-    "client-api-keys": 133
+    "client-api-keys": 133,
+    "cpa-auth-files": 2,
+    "cpa-config-routing": 23,
+    "provider-state-api-keys": 5
   },
   "targetArtifactId": "sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c",
   "targetArchiveSha256": "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77",

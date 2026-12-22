@@ -1,16 +1,16 @@
 {
   "schemaVersion": 1,
   "contractId": "cpamp-cpa-v8-adoption-resource",
-  "manifestRevision": "fresh-legacy-client-api-keys-r1",
-  "manifestSha256": "a0ebc55a4336fa91bf7528f09c647f9b9000a88c7fbd775824ba3e7a97a37829",
+  "manifestRevision": "fresh-network-client-api-keys-r1",
+  "manifestSha256": "3fc5d5e8612596c44e9047bd4e6cf3a44f27169bed57b16976520053d17b2be5",
   "runtime": {
     "platform": "linux/amd64",
     "arch": "amd64"
   },
   "run": {
-    "id": "cpamp-fresh-adoption-resource-legacy-amd64-2b8b095d651b",
-    "runnerCommit": "2b8b095d651b6d889f94f2b58053e2719ff832ea",
-    "testedTree": "b1865da5ef14e02f2db7f1869b5ab23a4347f45c"
+    "id": "cpamp-fresh-adoption-resource-network-amd64-8f53521e098b",
+    "runnerCommit": "8f53521e098be971bd9afae77171bdeb64793865",
+    "testedTree": "0a8709c27b6a2babf771ce56d1a150bbd3f1016b"
   },
   "artifactObservation": {
     "candidateRef": "CPA8-8.1.29-linux-amd64-plugin",
@@ -20,48 +20,48 @@
   },
   "results": [
     {
-      "caseRef": "fresh-legacy-client-api-keys-read",
+      "caseRef": "fresh-network-client-api-keys-read",
       "executionState": "completed",
       "assertionOutcome": "pass",
       "capability": "supported",
       "evidenceRefs": [
-        "fresh-legacy-client-api-keys-read"
+        "fresh-network-client-api-keys-read"
       ]
     },
     {
-      "caseRef": "fresh-legacy-client-api-keys-replay",
+      "caseRef": "fresh-network-client-api-keys-replay",
       "executionState": "completed",
       "assertionOutcome": "pass",
       "capability": "supported",
       "evidenceRefs": [
-        "fresh-legacy-client-api-keys-replay"
+        "fresh-network-client-api-keys-replay"
       ]
     },
     {
-      "caseRef": "fresh-legacy-client-api-keys-verify",
+      "caseRef": "fresh-network-client-api-keys-verify",
       "executionState": "completed",
       "assertionOutcome": "pass",
       "capability": "supported",
       "evidenceRefs": [
-        "fresh-legacy-client-api-keys-verify"
+        "fresh-network-client-api-keys-verify"
       ]
     }
   ],
   "evidence": [
     {
-      "id": "fresh-legacy-client-api-keys-read",
+      "id": "fresh-network-client-api-keys-read",
       "kind": "sanitized-trace",
-      "sha256": "d22818ea77d5d51293326d4c16579dfb4f1c24920c2a562293af5938887afb20"
+      "sha256": "5a89c5e777d8a3c5eba042c4b6c8b7fad30854af5a2ac545a8e8ab7e3dde0e0a"
     },
     {
-      "id": "fresh-legacy-client-api-keys-replay",
+      "id": "fresh-network-client-api-keys-replay",
       "kind": "sanitized-trace",
-      "sha256": "56bb07df5b9d0cd6f60dcac69ccc1f7cc0412453db20887f39d140246beaaed4"
+      "sha256": "fd5c1511d41850edf6a216a867c159e5f09776882863e852980401856095d46b"
     },
     {
-      "id": "fresh-legacy-client-api-keys-verify",
+      "id": "fresh-network-client-api-keys-verify",
       "kind": "sanitized-trace",
-      "sha256": "6f5dd98d31ecec4af889d9f257e0220be22351b71ccc4a661904ba0738fff1fe"
+      "sha256": "413b65a8281c423e58c6e586492dbebb29e82ccc9bc71d08de94c782b058c724"
     }
   ]
 }

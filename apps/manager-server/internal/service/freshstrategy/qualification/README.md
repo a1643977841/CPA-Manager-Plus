@@ -14,7 +14,7 @@ The single build-bound `consumer.json` controls authorization. No fixture, CI
 job, request, environment variable or Runtime observation can change it in a
 running Manager.
 
-The current [dual-architecture CPA v8.1.29 scoped acceptance](evidence/90c8c286f2546bb1768ba026e5d792e2c21f6ffa5ac6a486d23e672c1f6ce7ee.md)
+The current [dual-architecture CPA v8.1.29 scoped acceptance](evidence/8a31806afcd993d5481a427433084c0b4d5b0385d90c986a1beb7fb76182862b.md)
 binds the actual source and destination executions to official CPA `v8.1.29`
 (`be4991ff33d6b4b9ece4d0f0016dded894f1a551`) across both `linux/amd64` and
 `linux/arm64` under `consumer.json` `schemaVersion: 2`. The loader validates
@@ -22,9 +22,9 @@ both platform sets completely on every call before selecting the host platform
 binding, so drift or corruption on either architecture fails closed everywhere.
 
 Both real-process Go producers passed from immutable implementation
-`2b8b095d651b6d889f94f2b58053e2719ff832ea` (tree
-`b1865da5ef14e02f2db7f1869b5ab23a4347f45c`, `git archive` size `87582720` bytes,
-SHA-256 `91536673dea7623c238e3b489f197b15e88c7989f5f3ea4ec9aeef4bb35e7d30`)
+`8f53521e098be971bd9afae77171bdeb64793865` (tree
+`0a8709c27b6a2babf771ce56d1a150bbd3f1016b`, `git archive` size `87644160` bytes,
+SHA-256 `0d94a1d470ae0b9475f2168d77057b77116ea39260754e0f4af628555b18f84c`)
 inside `--network none` Debian Bookworm containers mounting the official pinned
 `v8.1.29` executables (`TestDestinationRealCPAV8`,
 `TestDestinationRealCPAV8NewManaged`, and
@@ -44,18 +44,18 @@ denotes a constrained legacy-layout v0 safe read on CPA `v8.1.29`, not a
 supported pre-v8 runtime or public Fresh admission.
 
 The current consumer implementation SHA-256 is
-`8047e2d8d9f2c83c7f7d174e72f1e9e4d738318612c6d83638080ccd3ee2a2dc`.
-The independently audited 13-file Runtime execution-chain pin is
-`adcf0f43867eaf881a0440cfeb46be9da47307eef5dbb0874886a10cd4ec538d`.
+`47f43d30aa360a53898ea8d016d629a62cd86ccc5d63ceea01cf4638960c15d4`.
+The independently audited 23-file Runtime execution-chain pin is
+`11e31f27230ea85aeb7e7c005717ee84489fe2b82806156da33e03d85debbb79`.
 
 | Platform | Chain | Report SHA-256 | Executed source |
 | --- | --- | --- | --- |
-| `linux/amd64` | network resources | `2d484fa6d8f95ea51d7738c6e8f8daaa4c5e72d88bf8c347b94825de6e2b057a` | `2b8b095d651b6d889f94f2b58053e2719ff832ea` |
-| `linux/amd64` | legacy-layout v8 resources | `22dfee2f51004fdf5f3fe96ba8bc3bf16ebcde6f0ac12f4203406341eda9b99e` | `2b8b095d651b6d889f94f2b58053e2719ff832ea` |
-| `linux/amd64` | legacy-managed v8 transition | `bf20f603e59687393bc5b51dbff5ab50213159600de79c506dcd366ec93fcd12` | `2b8b095d651b6d889f94f2b58053e2719ff832ea` |
-| `linux/arm64` | network resources | `4857855120a705946999dc9d11ac11a63cb9959fd913fd85b839433d617d3995` | `2b8b095d651b6d889f94f2b58053e2719ff832ea` |
-| `linux/arm64` | legacy-layout v8 resources | `c5e10cd97953dcd85c6296d06d41b965d38d2d8bf9f6b87c394bd20d66dfb695` | `2b8b095d651b6d889f94f2b58053e2719ff832ea` |
-| `linux/arm64` | legacy-managed v8 transition | `2ff260f444574806e0cd0421db11944573dadefa9189b57adc638e385de9a7c8` | `2b8b095d651b6d889f94f2b58053e2719ff832ea` |
+| `linux/amd64` | network resources | `f8e241de311625d5ee62d59382a14b6de1d0b29eda58d0802c7f2b32027ba9a5` | `8f53521e098be971bd9afae77171bdeb64793865` |
+| `linux/amd64` | legacy-layout v8 resources | `33b9f43d43c11a451f1e46949003310628a0bacf4ace08fbc0274814fe63e289` | `8f53521e098be971bd9afae77171bdeb64793865` |
+| `linux/amd64` | legacy-managed v8 transition | `9f6ab7560edb04f85cf3d1b90eab553dd08f6ca85e78218a9069799f31dce8b9` | `8f53521e098be971bd9afae77171bdeb64793865` |
+| `linux/arm64` | network resources | `36de7b36d6d94f52c61cf0c0f25080972821e735791f6233d9d5048fdae9bafe` | `8f53521e098be971bd9afae77171bdeb64793865` |
+| `linux/arm64` | legacy-layout v8 resources | `504555e1af395ff59e9d4678cf0fe924dc79b8f88d277a14766627ae5a7c3b8f` | `8f53521e098be971bd9afae77171bdeb64793865` |
+| `linux/arm64` | legacy-managed v8 transition | `fb0d017b305b99dd460c065536ef79b99ad4db138a788d4d819b0e5dcf26fcac` | `8f53521e098be971bd9afae77171bdeb64793865` |
 
 Twenty new content-addressed raw Go producer outputs (`10` per architecture;
 zero shared cross-architecture digests) were byte-verified and imported
