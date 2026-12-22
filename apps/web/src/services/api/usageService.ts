@@ -2268,8 +2268,9 @@ export const usageServiceApi = {
   /**
    * `PATCH /usage-service/config` accepts one narrow action per request:
    * the request-monitoring switch (`{ enabled }`), collector tuning
-   * (`{ collector }`), or archive retention (`{ retention }`). Combining
-   * actions or passing nested `collector.enabled` is rejected with 400.
+   * (`{ collector }`), archive retention (`{ retention }`), or codex
+   * inspection (`{ codexInspection }`). Combining actions or passing nested
+   * `collector.enabled` is rejected with 400.
    */
   setRequestMonitoring: async (
     base: string,
@@ -2300,6 +2301,24 @@ export const usageServiceApi = {
       const response = await usageAxios.patch<ManagerConfigResponse>(
         buildUrl(base, '/usage-service/config'),
         patch,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  patchManagerCodexInspection: async (
+    base: string,
+    codexInspection: ManagerCodexInspectionConfig,
+    managementKey?: string
+  ): Promise<ManagerConfigResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.patch<ManagerConfigResponse>(
+        buildUrl(base, '/usage-service/config'),
+        { codexInspection },
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
