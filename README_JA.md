@@ -45,7 +45,7 @@
 <a href="https://cpamp-demo.seakee.dev/v2/">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="img/v2/hero-demo-dark.webp">
-    <img src="img/v2/hero-demo-light.webp" alt="CPAMP v2 CLIProxyAPI コントロールプレーンのデモ：ダッシュボード概要、SQLite リクエスト監視、トークンコスト分析、クォータ健全性、統合 OAuth" width="840">
+    <img src="img/v2/hero-demo-light.webp" alt="CPAMP v2 CLIProxyAPI コントロールプレーンのデモ：ダッシュボード概要、SQLite リクエスト監視、トークンコスト分析、クォータ健全性、プラグインエコシステム" width="840">
   </picture>
 </a>
 
@@ -92,9 +92,9 @@
       <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/credential-quota-dark.webp"><img src="img/v2/credential-quota-light.webp" alt="CPAMP v2 マルチプロバイダーアカウント健全性とクォータ監視" width="420"></picture>
     </td>
     <td align="center" width="50%">
-      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">統合 OAuth とプラグインエコシステム</a></strong><br>
-      <sub>ネイティブ OAuth グリッド、Plugin Host Bridge v1、CPAMC 互換</sub><br><br>
-      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/oauth-plugins-dark.webp"><img src="img/v2/oauth-plugins-light.webp" alt="CPAMP v2 統合ネイティブ OAuth とサードパーティプラグインエコシステム" width="420"></picture>
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">プラグインストアと開放エコシステム</a></strong><br>
+      <sub>CPAMP Plugins Store、Plugin Host Bridge v1、CPAMC 互換</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/plugins-dark.webp"><img src="img/v2/plugins-light.webp" alt="CPAMP v2 公式プラグインストアとサードパーティプラグインエコシステム" width="420"></picture>
     </td>
   </tr>
 </table>

@@ -45,7 +45,7 @@
 <a href="https://cpamp-demo.seakee.dev/v2/">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="img/v2/hero-demo-dark.webp">
-    <img src="img/v2/hero-demo-light.webp" alt="CPAMP v2 CLIProxyAPI control plane walkthrough: gateway dashboard, SQLite request tracing, token cost analytics, quota health, and unified OAuth" width="840">
+    <img src="img/v2/hero-demo-light.webp" alt="CPAMP v2 CLIProxyAPI control plane walkthrough: gateway dashboard, SQLite request tracing, token cost analytics, quota health, and plugin ecosystem" width="840">
   </picture>
 </a>
 
@@ -92,9 +92,9 @@
       <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/credential-quota-dark.webp"><img src="img/v2/credential-quota-light.webp" alt="CPAMP v2 multi-provider account health and quota window tracker" width="420"></picture>
     </td>
     <td align="center" width="50%">
-      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">Unified OAuth &amp; Plugin Ecosystem</a></strong><br>
-      <sub>Native OAuth grid, Plugin Host Bridge v1 &amp; CPAMC compatibility</sub><br><br>
-      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/oauth-plugins-dark.webp"><img src="img/v2/oauth-plugins-light.webp" alt="CPAMP v2 unified native OAuth and third-party plugin ecosystem" width="420"></picture>
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">Plugin Ecosystem &amp; Store</a></strong><br>
+      <sub>CPAMP Plugins Store, Plugin Host Bridge v1 &amp; CPAMC compatibility</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/plugins-dark.webp"><img src="img/v2/plugins-light.webp" alt="CPAMP v2 plugin ecosystem, CPAMP Plugins Store, and Plugin Host Bridge" width="420"></picture>
     </td>
   </tr>
 </table>
