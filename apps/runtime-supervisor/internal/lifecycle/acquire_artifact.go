@@ -509,9 +509,10 @@ func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
 		descriptor := e.currentDescriptorLocked()
 		ambiguous := e.activeSelectionAmbiguous
 		e.mu.Unlock()
+		verifyErr := verifyBundledArtifactFiles(selection.Bundled(bundled.ExecutablePath, manifestPath))
 		var observed *artifact.Observation
 		var refreshErr error
-		if observer != nil {
+		if observer != nil && verifyErr == nil {
 			if dynamic, ok := observer.(selectedArtifactRefresher); ok {
 				refreshErr = dynamic.RefreshFrom(bundled.ExecutablePath, manifestPath)
 			} else {
@@ -520,9 +521,9 @@ func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
 			observed = observer.Observation()
 		}
 		if ambiguous ||
+			verifyErr != nil ||
 			refreshErr != nil ||
 			descriptor.IsFinalizedStage() ||
-			verifyBaselineExecutable(bundled, pinned) != nil ||
 			observed == nil ||
 			!observed.ArtifactID.IsValid() ||
 			observed.ArtifactID != pinned.ArtifactID ||

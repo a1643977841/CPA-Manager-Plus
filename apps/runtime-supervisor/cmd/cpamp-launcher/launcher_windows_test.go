@@ -423,6 +423,12 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 	if mgrEnv["CPAMP_GATEWAY_URL"] != "http://"+cfg.Paths.RuntimeCPAAddr {
 		t.Fatalf("expected CPAMP_GATEWAY_URL=%q, got %q", "http://"+cfg.Paths.RuntimeCPAAddr, mgrEnv["CPAMP_GATEWAY_URL"])
 	}
+	emptyGatewayCfg := cfg
+	emptyGatewayCfg.Paths.RuntimeCPAAddr = ""
+	emptyGatewayEnv := envSliceToMapForTest(buildWindowsManagerEnv(emptyGatewayCfg))
+	if emptyGatewayEnv["CPAMP_GATEWAY_URL"] != "http://"+DefaultRuntimeCPAAddr {
+		t.Fatalf("expected empty RuntimeCPAAddr CPAMP_GATEWAY_URL=%q, got %q", "http://"+DefaultRuntimeCPAAddr, emptyGatewayEnv["CPAMP_GATEWAY_URL"])
+	}
 	if _, leaked := mgrEnv["CPAMP_RUNTIME_TOKEN"]; leaked {
 		t.Fatalf("CPAMP_RUNTIME_TOKEN must not be exposed to manager")
 	}

@@ -2291,5 +2291,27 @@ func TestArtifactStatusNonLinuxBundledAndFailClosed(t *testing.T) {
 		if obs := observer.Observation(); obs == nil || obs.ArtifactID == pinnedID || obs.Version != "" {
 			t.Fatalf("expected observer to reflect tampered binary with empty version, got %+v", obs)
 		}
+		if runtime.GOOS != "windows" {
+			// Restore valid binary, then swap manifest to a symlink; ArtifactStatus must fail closed.
+			if err := os.WriteFile(bundledPath, binary, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := executor.ArtifactStatus(); err != nil {
+				t.Fatalf("restored ArtifactStatus() error = %v", err)
+			}
+			realManifest := filepath.Join(root, "real-manifest.json")
+			if err := os.WriteFile(realManifest, []byte(manifestJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(manifestPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realManifest, manifestPath); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := executor.ArtifactStatus(); ArtifactErrorCode(err) != ArtifactCodeUnsupportedPlatform {
+				t.Fatalf("symlinked manifest ArtifactStatus() = %v, want unsupported_platform", err)
+			}
+		}
 	})
 }

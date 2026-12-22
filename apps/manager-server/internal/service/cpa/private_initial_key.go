@@ -462,19 +462,76 @@ var defaultSupervisorRoots = []string{
 	"/runtime/supervisor",
 }
 
+func isWindowsDriveCanonicalPrefix(value string) bool {
+	if len(value) < 3 {
+		return false
+	}
+	c := value[0]
+	isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+	return isLetter && value[1] == ':' && (value[2] == '\\' || value[2] == '/')
+}
+
+// canonicalizeAbsolutePath normalizes a trusted POSIX root ("/...") or a
+// Windows local drive-letter root ("C:\..." / "C:/...") into its canonical form
+// ("/a/b" or "C:/a/b"). Relative, UNC, device, and root-only paths are rejected.
+func canonicalizeAbsolutePath(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return "", false
+	}
+	if isWindowsDriveCanonicalPrefix(trimmed) {
+		if strings.ContainsRune(trimmed[2:], ':') {
+			return "", false
+		}
+		rest := strings.ReplaceAll(trimmed[2:], `\`, "/")
+		cleanedRest := path.Clean(rest)
+		if !strings.HasPrefix(cleanedRest, "/") || cleanedRest == "/" || cleanedRest == "." {
+			return "", false
+		}
+		return strings.ToUpper(trimmed[:1]) + ":" + cleanedRest, true
+	}
+	if strings.HasPrefix(trimmed, `\`) || strings.HasPrefix(trimmed, "//") {
+		return "", false
+	}
+	slashed := filepath.ToSlash(trimmed)
+	if !strings.HasPrefix(slashed, "/") {
+		return "", false
+	}
+	cleaned := path.Clean(slashed)
+	if cleaned == "/" || cleaned == "." {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// canonicalizeObservedPostureDir validates an untrusted directory value read
+// from CPA config JSON without accepting uncleaned traversal, duplicate slashes,
+// trailing slashes, UNC/device prefixes, or leading/trailing whitespace.
+func canonicalizeObservedPostureDir(dir string) (string, bool) {
+	if dir == "" || strings.TrimSpace(dir) != dir || strings.ContainsRune(dir, 0) {
+		return "", false
+	}
+	if isWindowsDriveCanonicalPrefix(dir) {
+		if strings.ContainsRune(dir[2:], ':') {
+			return "", false
+		}
+		rest := strings.ReplaceAll(dir[2:], `\`, "/")
+		if !strings.HasPrefix(rest, "/") || rest == "/" || path.Clean(rest) != rest {
+			return "", false
+		}
+		return strings.ToUpper(dir[:1]) + ":" + rest, true
+	}
+	if !strings.HasPrefix(dir, "/") || dir == "/" || path.Clean(dir) != dir {
+		return "", false
+	}
+	return dir, true
+}
+
 func canonicalSupervisorRoots(roots []string) []string {
 	var out []string
 	for _, raw := range roots {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		slashed := filepath.ToSlash(trimmed)
-		if !strings.HasPrefix(slashed, "/") {
-			continue
-		}
-		cleaned := path.Clean(slashed)
-		if cleaned == "/" || cleaned == "." {
+		cleaned, ok := canonicalizeAbsolutePath(raw)
+		if !ok {
 			continue
 		}
 		if !slices.Contains(out, cleaned) {
@@ -508,11 +565,12 @@ func (p proofPosture) validAuthDir(dir string) bool {
 	if !p.managed {
 		return dir == "/runtime/gateway/auth"
 	}
-	if dir == "" || path.Clean(dir) != dir {
+	canonicalDir, ok := canonicalizeObservedPostureDir(dir)
+	if !ok {
 		return false
 	}
 	for _, root := range p.effectiveSupervisorRoots() {
-		if dir == root+"/destination/auth" {
+		if canonicalDir == root+"/destination/auth" {
 			return true
 		}
 	}
@@ -531,15 +589,23 @@ func (p proofPosture) validPluginDir(dir string) bool {
 	if !p.managed {
 		return dir == privatePluginDir
 	}
-	if dir == "" || path.Clean(dir) != dir {
+	canonicalDir, ok := canonicalizeObservedPostureDir(dir)
+	if !ok {
 		return false
 	}
 	for _, root := range p.effectiveSupervisorRoots() {
-		if dir == root+"/plugins" {
+		if canonicalDir == root+"/plugins" {
 			return true
 		}
+		if isWindowsDriveCanonicalPrefix(root) {
+			runtimeRest := path.Dir(root[2:])
+			if runtimeRest != "/" && runtimeRest != "." && canonicalDir == root[:2]+path.Join(runtimeRest, "gateway", "plugins") {
+				return true
+			}
+			continue
+		}
 		runtimeRoot := path.Dir(root)
-		if runtimeRoot != "/" && runtimeRoot != "." && dir == path.Join(runtimeRoot, "gateway", "plugins") {
+		if runtimeRoot != "/" && runtimeRoot != "." && canonicalDir == path.Join(runtimeRoot, "gateway", "plugins") {
 			return true
 		}
 	}

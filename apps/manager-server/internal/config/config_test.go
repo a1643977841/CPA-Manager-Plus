@@ -475,31 +475,67 @@ func TestNormalizeCollectorMode(t *testing.T) {
 
 func TestTrustedSupervisorRootsMatchesDeploymentLayouts(t *testing.T) {
 	clearConfigEnv(t)
+	// Windows layout validation runs on every OS via trustedSupervisorRootsForOS,
+	// and also via TrustedSupervisorRoots() when running on Windows CI.
+	for name, cfg := range map[string]Config{
+		"empty":          {},
+		"posix-data":     {DataDir: "/data"},
+		"unc-volume":     {DataDir: `\\server\share\cpa-manager-plus\data`},
+		"device-volume":  {DataDir: `\\?\C:\ProgramData\cpa-manager-plus\data`},
+		"bare-drive":     {DataDir: `C:\`},
+		"drive-relative": {DataDir: `C:ProgramData\cpa-manager-plus\data`},
+		"root-journal":   {RuntimeJournalPath: `C:\operations.sqlite`},
+	} {
+		if got := cfg.trustedSupervisorRootsForOS("windows"); len(got) != 0 {
+			t.Fatalf("windows %s roots = %v, want fail-closed empty slice", name, got)
+		}
+	}
+	if got := (Config{DataDir: `c:\ProgramData\cpa-manager-plus\data`}).trustedSupervisorRootsForOS("windows"); len(got) != 1 || got[0] != "C:/ProgramData/cpa-manager-plus/data/runtime/supervisor" {
+		t.Fatalf("windows drive DataDir roots = %v, want [C:/ProgramData/cpa-manager-plus/data/runtime/supervisor]", got)
+	}
+	if got := (Config{
+		DataDir:        `C:\ProgramData\cpa-manager-plus\data`,
+		RuntimeDataDir: `D:\cpamp\rt-data`,
+	}).trustedSupervisorRootsForOS("windows"); len(got) != 1 || got[0] != "D:/cpamp/rt-data/supervisor" {
+		t.Fatalf("windows RuntimeDataDir roots = %v, want [D:/cpamp/rt-data/supervisor]", got)
+	}
+	if got := (Config{
+		DataDir:            `C:\ProgramData\cpa-manager-plus\data`,
+		RuntimeDataDir:     `D:\cpamp\rt-data`,
+		RuntimeJournalPath: `E:\cpamp\custom-sup\operations.sqlite`,
+	}).trustedSupervisorRootsForOS("windows"); len(got) != 1 || got[0] != "E:/cpamp/custom-sup" {
+		t.Fatalf("windows RuntimeJournalPath roots = %v, want [E:/cpamp/custom-sup]", got)
+	}
+
 	if runtime.GOOS == "windows" {
-		for name, cfg := range map[string]Config{
-			"empty":        {},
-			"posix-data":   {DataDir: "/data"},
-			"drive-volume": {DataDir: `C:\ProgramData\cpa-manager-plus\data`},
-			"unc-volume":   {DataDir: `\\server\share\cpa-manager-plus\data`},
-		} {
-			if got := cfg.TrustedSupervisorRoots(); len(got) != 0 {
-				t.Fatalf("windows %s roots = %v, want fail-closed empty slice", name, got)
-			}
+		if got := (Config{}).TrustedSupervisorRoots(); len(got) != 0 {
+			t.Fatalf("windows empty roots = %v, want empty", got)
+		}
+		if got := (Config{DataDir: `C:\ProgramData\cpa-manager-plus\data`}).TrustedSupervisorRoots(); len(got) != 1 || got[0] != "C:/ProgramData/cpa-manager-plus/data/runtime/supervisor" {
+			t.Fatalf("windows TrustedSupervisorRoots() = %v", got)
 		}
 		customRoot := t.TempDir()
 		t.Setenv("USAGE_DATA_DIR", filepath.Join(customRoot, "data"))
 		t.Setenv("CPAMP_RUNTIME_DATA_DIR", filepath.Join(customRoot, "rt-data"))
-		t.Setenv("CPAMP_RUNTIME_JOURNAL_PATH", filepath.Join(customRoot, "custom-sup", "operations.sqlite"))
 		loaded, err := LoadWithoutCreatingDefault()
 		if err != nil {
 			t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
 		}
-		if got := loaded.TrustedSupervisorRoots(); len(got) != 0 {
-			t.Fatalf("windows env-configured roots = %v, want fail-closed empty slice", got)
+		wantRT := cleanCanonicalPathForOS(filepath.Join(customRoot, "rt-data"), "windows") + "/supervisor"
+		if got := loaded.TrustedSupervisorRoots(); len(got) != 1 || got[0] != wantRT {
+			t.Fatalf("windows CPAMP_RUNTIME_DATA_DIR roots = %v, want [%s]", got, wantRT)
+		}
+		t.Setenv("CPAMP_RUNTIME_JOURNAL_PATH", filepath.Join(customRoot, "custom-sup", "operations.sqlite"))
+		loadedJournal, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+		}
+		wantSup := cleanCanonicalPathForOS(filepath.Join(customRoot, "custom-sup"), "windows")
+		if got := loadedJournal.TrustedSupervisorRoots(); len(got) != 1 || got[0] != wantSup {
+			t.Fatalf("windows CPAMP_RUNTIME_JOURNAL_PATH roots = %v, want [%s]", got, wantSup)
 		}
 		return
 	}
-
 	if got := (Config{}).TrustedSupervisorRoots(); len(got) != 2 || got[0] != "/data/runtime/supervisor" || got[1] != "/runtime/supervisor" {
 		t.Fatalf("empty DataDir roots = %v, want container defaults", got)
 	}

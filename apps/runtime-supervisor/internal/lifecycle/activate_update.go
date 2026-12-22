@@ -242,6 +242,41 @@ func refreshSelectedDescriptorDetailed(observer activeArtifactRefresher, selecte
 	return refreshErr, nil
 }
 
+// refreshExpectedActiveArtifactLocked verifies the active artifact before
+// destination staging or start. For non-Linux bundled descriptors bound at
+// startup (without Linux update selection storage), it additionally enforces
+// regular-file, execute-bit, manifest, and startup-bound digest invariants.
+func (e *Executor) isBoundNonLinuxBundledLocked() bool {
+	selected := e.currentDescriptorLocked()
+	return e.selections == nil && selected.Source == selection.SourceBundled && selected.ArtifactID.IsValid()
+}
+
+func (e *Executor) refreshExpectedActiveArtifactLocked(expected artifact.ID) error {
+	selected := e.currentDescriptorLocked()
+	if e.isBoundNonLinuxBundledLocked() {
+		if err := verifyBundledArtifactFiles(selected); err != nil {
+			invalidateArtifactObserver(e.artifact, err)
+			return err
+		}
+		check := selected
+		refreshErr, err := refreshSelectedDescriptorDetailed(e.artifact, &check)
+		if err != nil {
+			return err
+		}
+		if selected.MetadataPath != "" && refreshErr != nil {
+			if errors.Is(refreshErr, artifact.ErrManifestMismatch) {
+				return ErrActiveArtifactMismatch
+			}
+			return ErrActiveArtifactUnavailable
+		}
+		if check.ArtifactID != expected {
+			return ErrActiveArtifactMismatch
+		}
+		return nil
+	}
+	return refreshExpectedActiveArtifact(e.artifact, selected, expected)
+}
+
 // ActivateUpdate performs one bounded A -> candidate B transaction while the
 // shared lifecycle gate excludes Start/Stop/Restart/automatic recovery.
 func (e *Executor) ActivateUpdate(ctx context.Context, request ActivateUpdateRequest) (journal.Operation, error) {

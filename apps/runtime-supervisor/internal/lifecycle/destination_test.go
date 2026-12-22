@@ -619,6 +619,58 @@ func TestBindBundledArtifactValidationAndNonUpdateBoundary(t *testing.T) {
 	}); !errors.Is(err, ErrUnsupportedActivation) {
 		t.Fatalf("ActivateUpdate() = %v, want ErrUnsupportedActivation", err)
 	}
+
+	// Post-startup replacement on disk must be fenced by the startup-bound
+	// bundled digest even if a caller supplies the replacement's digest, and a
+	// post-startup symlink to identical bytes must also be rejected.
+	if err := e.EnableDestination(filepath.Join(dir, "supervisor", "destination"), filepath.Join(dir, "gateway", "auth"), "127.0.0.1:8317", nil); err != nil {
+		t.Fatalf("EnableDestination() error = %v", err)
+	}
+	e.destination.goos = "darwin"
+	replaced := []byte("#!/bin/sh\necho replaced\n")
+	replacedSum := sha256.Sum256(replaced)
+	replacedID := artifact.ID("sha256:" + hex.EncodeToString(replacedSum[:]))
+	if err := os.WriteFile(execPath, replaced, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.StageDestination(t.Context(), DestinationRequest{
+		OperationID: "stage-replaced-digest", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 41,
+		ExpectedActiveArtifactID: replacedID, SourceIdentity: "managed:sha256:" + strings.Repeat("1", 64),
+		SourceClass: SourceClassNewManaged, APIKeys: []string{initialClientKeyFixture()}, ManagementKey: strings.Repeat("a", 64),
+	}); !errors.Is(err, ErrActiveArtifactMismatch) {
+		t.Fatalf("StageDestination with post-startup replaced bytes = %v, want ErrActiveArtifactMismatch", err)
+	}
+	if _, err := e.Start(t.Context(), StartRequest{
+		OperationID: "start-replaced-digest", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 41,
+		ExpectedActiveArtifactID: replacedID,
+	}); !errors.Is(err, ErrActiveArtifactMismatch) {
+		t.Fatalf("Start with post-startup replaced bytes = %v, want ErrActiveArtifactMismatch", err)
+	}
+	if runtime.GOOS != "windows" {
+		targetCopy := filepath.Join(dir, "cpa-target-copy")
+		if err := os.WriteFile(targetCopy, data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(execPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetCopy, execPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.StageDestination(t.Context(), DestinationRequest{
+			OperationID: "stage-symlink-swap", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 41,
+			ExpectedActiveArtifactID: id, SourceIdentity: "managed:sha256:" + strings.Repeat("2", 64),
+			SourceClass: SourceClassNewManaged, APIKeys: []string{initialClientKeyFixture()}, ManagementKey: strings.Repeat("b", 64),
+		}); !errors.Is(err, ErrActiveArtifactUnavailable) {
+			t.Fatalf("StageDestination after post-startup symlink swap = %v, want ErrActiveArtifactUnavailable", err)
+		}
+		if _, err := e.Start(t.Context(), StartRequest{
+			OperationID: "start-symlink-swap", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 41,
+			ExpectedActiveArtifactID: id,
+		}); !errors.Is(err, ErrActiveArtifactUnavailable) {
+			t.Fatalf("Start after post-startup symlink swap = %v, want ErrActiveArtifactUnavailable", err)
+		}
+	}
 }
 
 func TestDestinationNonLinuxPermitsOnlyNewManagedAndStartsWithBoundArtifact(t *testing.T) {
