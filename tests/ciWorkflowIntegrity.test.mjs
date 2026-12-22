@@ -1172,8 +1172,9 @@ describe('GitHub Actions workflow integrity', () => {
     ['workflow_dispatch', 'refs/heads/main', 'v2.0.0-beta.1', 'false', false],
     ['workflow_dispatch', 'refs/heads/v2', 'v2.0.0-beta.1', 'false', false],
     ['push', 'refs/tags/v2.0.0-beta.1', 'v2.0.0-beta.1', '', true],
-    ['push', 'refs/tags/v2.0.0', 'v2.0.0', '', false],
+    ['push', 'refs/tags/v2.0.0', 'v2.0.0', '', true],
     ['push', 'refs/tags/v2.0.0-rc.1', 'v2.0.0-rc.1', '', true],
+    ['push', 'refs/tags/v2.0.0-alpha.1', 'v2.0.0-alpha.1', '', false],
     ['workflow_dispatch', 'refs/heads/main', 'v2.0.0', 'false', false],
     ['workflow_dispatch', 'refs/heads/main', 'v2.0.0-rc.1', 'false', false],
     ['workflow_dispatch', 'refs/heads/main', 'v2.0.0-rc.1', 'true', true],
@@ -1194,24 +1195,16 @@ describe('GitHub Actions workflow integrity', () => {
         },
       });
       expect(result.status === 0, result.stderr).toBe(accepted);
-      const isStable = tag === 'v2.0.0';
-      const isRc = tag === 'v2.0.0-rc.1';
-      if (isStable && (event === 'push' || dryRun !== 'true')) {
-        // v2 Stable stays fail-closed on tag push and live dispatch.
-        expect(result.stderr).toContain(
-          'v2 release publishing only allows v2.x.y-beta.N and v2.x.y-rc.N tags; v2 Stable remains fail-closed'
-        );
-      } else if (isRc && dryRun !== '' && dryRun !== 'true') {
-        // v2 workflow_dispatch live stays blocked for RC until the protected tag flow.
-        expect(result.stderr).toContain(
-          'v2 prerelease workflow_dispatch only allows dry_run=true; real v2 Beta/RC publishes require pushing a protected v2.x.y-beta.N or v2.x.y-rc.N tag'
-        );
-      } else if (isRc && !accepted) {
-        expect(result.stderr).toContain('Release dispatch requires main');
+      const isAlpha = tag.includes('-alpha.');
+      const isRcOrStable = tag === 'v2.0.0-rc.1' || tag === 'v2.0.0';
+      if (isAlpha) {
+        expect(result.stderr).toContain('Expected a canonical v2 release tag');
       } else if (tag.startsWith('v2.') && event === 'workflow_dispatch' && dryRun === 'false') {
         expect(result.stderr).toContain(
-          'v2 prerelease workflow_dispatch only allows dry_run=true; real v2 Beta/RC publishes require pushing a protected v2.x.y-beta.N or v2.x.y-rc.N tag'
+          'v2 workflow_dispatch only allows dry_run=true; real v2 publishes require pushing a protected v2.x.y-beta.N, v2.x.y-rc.N, or v2.x.y tag'
         );
+      } else if (isRcOrStable && !accepted) {
+        expect(result.stderr).toContain('Release dispatch requires main');
       }
       if (accepted && tag.startsWith('v2.')) {
         const output = readFileSync(path.join(scratch, 'output'), 'utf8');
@@ -1435,7 +1428,15 @@ describe('GitHub Actions workflow integrity', () => {
     expect(overviewStep.with.repository).toBe(
       "${{ secrets.DOCKERHUB_USERNAME }}/${{ needs.preflight.outputs.release_major == '2' && 'cpamp' || 'cpa-manager-plus' }}"
     );
-    for (const downstream of ['package_release_assets', 'publish_github_release', 'publish_update_index', 'reconcile_v2_beta_aliases', 'notify_telegram']) {
+    for (const downstream of [
+      'package_release_assets',
+      'publish_github_release',
+      'publish_update_index',
+      'reconcile_v2_beta_aliases',
+      'reconcile_v2_stable_aliases',
+      'promote_v2_github_latest',
+      'notify_telegram',
+    ]) {
       const needs = jobs[downstream].needs ?? [];
       expect(Array.isArray(needs) ? needs : [needs]).not.toContain('update_dockerhub_overview');
     }
@@ -1455,21 +1456,61 @@ describe('GitHub Actions workflow integrity', () => {
     expect(pack).toContain('test -s "${RUNNER_TEMP}/v2-asset-verification.json"');
     expect(pack).toContain('test -s "${RUNNER_TEMP}/versions.json"');
     expect(pack).toContain('Create or update v2 draft GitHub Release');
+    expect(pack).toContain("prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}");
     expect(pack).toContain('make_latest: false');
     expect(pack).toContain('--mode draft');
 
     expect(jobs.publish_github_release.if).toContain("needs.preflight.outputs.dry_run != 'true'");
     expect(jobs.publish_github_release.if).toContain('!cancelled()');
+    const publishJob = jobBlock(rawWorkflow, 'publish_github_release');
+    expect(publishJob).toContain('make_latest: "false"');
+    expect(publishJob).toContain('--expected-make-latest false');
     expect(jobs.publish_update_index.with.allow_v2_beta).toBe("${{ needs.preflight.outputs.release_major == '2' }}");
     expect(jobs.publish_update_index.with.v2_channel).toBe("${{ needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel || '' }}");
     expect(jobs.reconcile_v2_beta_aliases.needs).toEqual(['preflight', 'publish_github_release', 'publish_update_index']);
     expect(jobs.reconcile_v2_beta_aliases.if).toBe("needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'beta' && needs.preflight.outputs.dry_run != 'true'");
     expect(jobs.reconcile_v2_beta_aliases.env.REGISTRY_OPERATION).toBe('aliases');
+    // GA-02: v2 Stable runs OCI stable alias reconciliation after update-index,
+    // then promotes GitHub Latest (Phase 2) only after both index and aliases succeed.
+    expect(jobs.reconcile_v2_stable_aliases.needs).toEqual([
+      'preflight',
+      'publish_github_release',
+      'publish_update_index',
+    ]);
+    expect(jobs.reconcile_v2_stable_aliases.if).toBe(
+      "needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'stable' && needs.preflight.outputs.dry_run != 'true'"
+    );
+    expect(jobs.reconcile_v2_stable_aliases.env.REGISTRY_OPERATION).toBe('stable-aliases');
+    expect(jobBlock(rawWorkflow, 'reconcile_v2_stable_aliases')).toContain(
+      'publish-v2-oci-tags.sh --reconcile-stable-aliases'
+    );
+    expect(jobs.promote_v2_github_latest.needs).toEqual([
+      'preflight',
+      'publish_github_release',
+      'publish_update_index',
+      'reconcile_v2_stable_aliases',
+    ]);
+    expect(jobs.promote_v2_github_latest.if).toContain("needs.preflight.outputs.channel == 'stable'");
+    expect(jobs.promote_v2_github_latest.if).toContain("needs.publish_update_index.result == 'success'");
+    expect(jobs.promote_v2_github_latest.if).toContain("needs.reconcile_v2_stable_aliases.result == 'success'");
+    const promoteJob = jobBlock(rawWorkflow, 'promote_v2_github_latest');
+    expect(promoteJob).toContain('{"make_latest":"true"}');
+    expect(promoteJob).toContain('--expected-make-latest true');
+    expect(promoteJob).toContain('--latest-release-json');
+    expect(jobs.notify_telegram.needs).toEqual([
+      'preflight',
+      'publish_github_release',
+      'publish_update_index',
+      'reconcile_v2_beta_aliases',
+      'reconcile_v2_stable_aliases',
+      'promote_v2_github_latest',
+    ]);
     expect(jobs.notify_telegram.if).toContain("needs.preflight.outputs.dry_run != 'true'");
     expect(jobs.notify_telegram.if).toContain("needs.reconcile_v2_beta_aliases.result == 'success'");
-    // GA-02: live RC release notifies Telegram even though Beta-only alias reconciliation is skipped.
+    // GA-02: live RC notifies Telegram without aliases; live Stable gates on both stable aliases and Phase-2 GitHub Latest promotion.
     expect(jobs.notify_telegram.if).toContain("needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'rc'");
     expect(jobs.notify_telegram.if).toContain("needs.preflight.outputs.channel == 'beta' && needs.reconcile_v2_beta_aliases.result == 'success'");
+    expect(jobs.notify_telegram.if).toContain("needs.preflight.outputs.channel == 'stable' && needs.reconcile_v2_stable_aliases.result == 'success' && needs.promote_v2_github_latest.result == 'success'");
     for (const step of jobs.inspect_github_release.steps.filter((step) => step.uses?.startsWith('softprops/')))
       expect(step.if).toContain("env.DRY_RUN != 'true'");
     for (const step of jobs.package_release_assets.steps.filter((step) => step.uses?.startsWith('softprops/')))
@@ -1514,7 +1555,7 @@ describe('GitHub Actions workflow integrity', () => {
     }
   });
 
-  it('keeps update-index-publish.yml strictly workflow_call-only, exposes selected_beta_version output, and avoids nested concurrency locks', () => {
+  it('keeps update-index-publish.yml strictly workflow_call-only, exposes selected beta/stable outputs, and avoids nested concurrency locks', () => {
     const workflow = parseYaml(readWorkflow('update-index-publish.yml'));
     expect(workflow.on.workflow_dispatch).toBeUndefined();
     expect(workflow.concurrency).toBeUndefined();
@@ -1530,11 +1571,23 @@ describe('GitHub Actions workflow integrity', () => {
     expect(workflow.on.workflow_call.outputs.selected_beta_stage.value).toBe(
       '${{ jobs.publish.outputs.selected_beta_stage }}'
     );
+    expect(workflow.on.workflow_call.outputs.selected_stable_version.value).toBe(
+      '${{ jobs.publish.outputs.selected_stable_version }}'
+    );
+    expect(workflow.on.workflow_call.outputs.selected_stable_stage.value).toBe(
+      '${{ jobs.publish.outputs.selected_stable_stage }}'
+    );
     expect(workflow.jobs.publish.outputs.selected_beta_version).toBe(
       '${{ steps.publish_index.outputs.selected_beta_version }}'
     );
     expect(workflow.jobs.publish.outputs.selected_beta_stage).toBe(
       '${{ steps.publish_index.outputs.selected_beta_stage }}'
+    );
+    expect(workflow.jobs.publish.outputs.selected_stable_version).toBe(
+      '${{ steps.publish_index.outputs.selected_stable_version }}'
+    );
+    expect(workflow.jobs.publish.outputs.selected_stable_stage).toBe(
+      '${{ steps.publish_index.outputs.selected_stable_stage }}'
     );
     const step = workflow.jobs.publish.steps.find((step) => step.id === 'publish_index');
     expect(step.name).toBe('Reconcile aliases and publish index last');
@@ -1542,12 +1595,14 @@ describe('GitHub Actions workflow integrity', () => {
     expect(step.env.ALLOW_V2_BETA).toBe('${{ inputs.allow_v2_beta }}');
     expect(step.env.V2_CHANNEL).toBe('${{ inputs.v2_channel }}');
     expect(step.env.ALLOW_V2_CHANNEL_DRY_RUN).toBe('${{ inputs.allow_v2_channel_dry_run }}');
-    expect(step.run).toContain('live v2 Stable remains fail-closed');
-    expect(step.run).toContain('v2 stable live publication/recovery remains fail-closed until GA-02 live gate unlock');
+    expect(step.run).toContain('allow_v2_channel_dry_run requires dry_run=true');
     expect(step.run).toContain('[ "${V2_CHANNEL}" = "rc" ]');
+    expect(step.run).toContain('[ "${V2_CHANNEL}" = "stable" ]');
     expect(step.run).toContain('--plan-output "${plan_path}"');
     expect(step.run).toContain('selected_beta_version=');
     expect(step.run).toContain('selected_beta_stage=');
+    expect(step.run).toContain('selected_stable_version=');
+    expect(step.run).toContain('selected_stable_stage=');
     expect(step.run).toContain('publish-update-index.mjs');
   });
 
@@ -1576,8 +1631,13 @@ describe('GitHub Actions workflow integrity', () => {
     ['v2-rc', 'refs/heads/v2', 'false', '', '', false, 'v2', 'rc'],
     ['v2-stable', 'refs/heads/main', 'true', '', '', true, 'v2', 'stable'],
     ['v2-stable', 'refs/heads/main', 'true', 'v2.0.1', '', true, 'v2', 'stable'],
-    ['v2-stable', 'refs/heads/main', 'false', '', '', false, 'v2', 'stable'],
+    ['v2-stable', 'refs/heads/main', 'false', '', '', true, 'v2', 'stable'],
+    ['v2-stable', 'refs/heads/main', 'false', 'v2.0.1', '', true, 'v2', 'stable'],
+    ['v2-stable', 'refs/heads/main', 'false', '', 'v2.0.1', true, 'v2', 'stable'],
+    ['v2-stable', 'refs/heads/main', 'false', 'v2.0.0-rc.1', '', false, 'v2', 'stable'],
+    ['v2-stable', 'refs/heads/main', 'false', 'v1.14.11', '', false, 'v2', 'stable'],
     ['v2-stable', 'refs/heads/v2', 'true', '', '', false, 'v2', 'stable'],
+    ['v2-stable', 'refs/heads/v2', 'false', '', '', false, 'v2', 'stable'],
   ])(
     'enforces update-index-recovery.yml 1.x and v2 ref/tag boundaries and alias reconciliation: channel=%s ref=%s dry=%s withdraw=%s restore=%s',
     (channel, eventRef, dryRun, withdraw, restore, accepted, expectedMajorLine, expectedV2Channel) => {
@@ -1618,6 +1678,22 @@ describe('GitHub Actions workflow integrity', () => {
       );
       expect(aliasStep.run).toContain('SELECTED_BETA_STAGE');
       expect(aliasStep.run).toContain('publish-v2-oci-tags.sh --reconcile-beta-aliases');
+      expect(workflow.jobs.reconcile_v2_stable_aliases.needs).toEqual(['validate_recovery', 'reconcile']);
+      expect(workflow.jobs.reconcile_v2_stable_aliases.if).toContain("v2_channel == 'stable'");
+      expect(workflow.jobs.reconcile_v2_stable_aliases.if).toContain("selected_stable_version != ''");
+      expect(workflow.jobs.reconcile_v2_stable_aliases.if).toContain("selected_stable_stage == 'stable'");
+      const stableAliasStep = workflow.jobs.reconcile_v2_stable_aliases.steps.find(
+        (s) => s.name === 'Reconcile published Stable aliases to selected update-index target'
+      );
+      expect(stableAliasStep.run).toContain('publish-v2-oci-tags.sh --reconcile-stable-aliases');
+      expect(workflow.jobs.promote_v2_github_latest.needs).toEqual([
+        'validate_recovery',
+        'reconcile',
+        'reconcile_v2_stable_aliases',
+      ]);
+      expect(workflow.jobs.promote_v2_github_latest.if).toContain(
+        "needs.reconcile_v2_stable_aliases.result == 'success'"
+      );
       const script = workflow.jobs.validate_recovery.steps.find((s) => s.id === 'policy').run;
       const scratch = mkdtempSync(path.join(tmpdir(), 'cpamp-index-recovery-'));
       try {
@@ -1643,11 +1719,9 @@ describe('GitHub Actions workflow integrity', () => {
           expect(out).toContain(`v2_channel=${expectedV2Channel}`);
           expect(out).toContain(`dry_run=${dryRun}`);
           expect(out).toContain(
-            `allow_v2_beta=${channel === 'v2-beta' || channel === 'v2-rc' ? 'true' : 'false'}`
+            `allow_v2_beta=${channel === 'v2-beta' || channel === 'v2-rc' || channel === 'v2-stable' ? 'true' : 'false'}`
           );
-          expect(out).toContain(
-            `allow_v2_channel_dry_run=${channel === 'v2-stable' ? 'true' : 'false'}`
-          );
+          expect(out).toContain('allow_v2_channel_dry_run=false');
         }
       } finally {
         rmSync(scratch, { recursive: true, force: true });
@@ -1676,6 +1750,30 @@ describe('GitHub Actions workflow integrity', () => {
       });
       expect(result.status, `stage=${stage} version=${version}`).not.toBe(0);
       expect(result.stderr).toContain('Beta-only OCI alias reconciliation requires selected_beta_stage=beta');
+    }
+  });
+
+  it('fails closed in update-index-recovery.yml Stable-only alias reconciliation when selected_stable_stage is non-Stable', () => {
+    const workflow = parseYaml(readWorkflow('update-index-recovery.yml'));
+    const stableAliasStep = workflow.jobs.reconcile_v2_stable_aliases.steps.find(
+      (s) => s.name === 'Reconcile published Stable aliases to selected update-index target'
+    );
+    for (const [stage, version] of [
+      ['beta', 'v2.0.0-beta.5'],
+      ['rc', 'v2.0.0-rc.1'],
+      ['', 'v2.0.0'],
+    ]) {
+      const result = spawnSync('bash', ['-c', stableAliasStep.run], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          SELECTED_STABLE_STAGE: stage,
+          SELECTED_STABLE_VERSION: version,
+        },
+      });
+      expect(result.status, `stage=${stage} version=${version}`).not.toBe(0);
+      expect(result.stderr).toContain('Stable-only OCI alias reconciliation requires selected_stable_stage=stable');
     }
   });
 
@@ -1906,13 +2004,31 @@ describe('GitHub Actions workflow integrity', () => {
     expect(workflow.jobs.publish_update_index.with.v2_channel).toBe('${{ needs.prepare_release.outputs.release_channel }}');
     expect(workflow.jobs.reconcile_v2_beta_aliases.if).toContain("release_channel == 'beta'");
     expect(workflow.jobs.reconcile_v2_beta_aliases.if).not.toContain("release_channel == 'rc'");
+    expect(workflow.jobs.reconcile_v2_beta_aliases.if).not.toContain("release_channel == 'stable'");
     expect(workflow.jobs.reconcile_v2_beta_aliases.env.GITHUB_SHA).toBe('${{ needs.prepare_release.outputs.release_sha }}');
-    // GA-02: v2 recovery widens to beta+rc for prepare/recover/index, but not for Beta-only aliases.
+    // GA-02: v2 recovery widens to beta+rc+stable for prepare/recover/index, while keeping Beta aliases Beta-only and adding Stable aliases + Phase-2 GitHub Latest promotion.
     expect(workflow.jobs.prepare_release.steps.find((s) => s.id === 'v2_source').if).toContain("release_channel == 'rc'");
+    expect(workflow.jobs.prepare_release.steps.find((s) => s.id === 'v2_source').if).toContain("release_channel == 'stable'");
     expect(workflow.jobs.recover_v2_beta_release.if).toContain("release_channel == 'rc'");
+    expect(workflow.jobs.recover_v2_beta_release.if).toContain("release_channel == 'stable'");
+    expect(v2JobText).toContain("prerelease: ${{ needs.prepare_release.outputs.prerelease == 'true' }}");
+    expect(v2JobText).toContain('--expected-make-latest false');
     expect(workflow.jobs.publish_update_index.if).toContain("release_channel == 'rc'");
+    expect(workflow.jobs.publish_update_index.if).toContain("release_channel == 'stable'");
+    expect(workflow.jobs.reconcile_v2_stable_aliases.needs).toEqual(['prepare_release', 'publish_update_index']);
+    expect(workflow.jobs.reconcile_v2_stable_aliases.if).toContain("release_channel == 'stable'");
+    expect(workflow.jobs.promote_v2_github_latest.needs).toEqual([
+      'prepare_release',
+      'publish_update_index',
+      'reconcile_v2_stable_aliases',
+    ]);
+    expect(workflow.jobs.promote_v2_github_latest.if).toContain(
+      "needs.reconcile_v2_stable_aliases.result == 'success'"
+    );
     expect(workflow.jobs.notify_telegram.if).toContain("needs.prepare_release.outputs.release_channel == 'rc'");
-
+    expect(workflow.jobs.notify_telegram.if).toContain(
+      "needs.prepare_release.outputs.release_channel == 'stable' && needs.reconcile_v2_stable_aliases.result == 'success' && needs.promote_v2_github_latest.result == 'success'"
+    );
     const policyScript = workflow.jobs.prepare_release.steps.find((s) => s.id === 'policy').run;
     const cases = [
       ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '', '', '', '', '', false],
@@ -1944,8 +2060,13 @@ describe('GitHub Actions workflow integrity', () => {
       ['v2.0.0-rc.1', 'refs/heads/v2', 'true', 'false', '', '', '', '', '', false],
       ['v2.0.0-rc.1', 'refs/heads/v2', 'false', 'true', '12345', '', '', '', '', false],
       ['v2.0.0', 'refs/heads/main', 'true', 'false', '', '', '', '', '', true],
-      ['v2.0.0', 'refs/heads/main', 'false', 'true', '12345', '', '', '', '', false],
+      ['v2.0.0', 'refs/heads/main', 'true', 'false', '12345', '1', '', '', '', true],
+      ['v2.0.0', 'refs/heads/main', 'true', 'false', '12345', '', '', '54321', '', true],
+      ['v2.0.0', 'refs/heads/main', 'false', 'true', '12345', '', '', '', '', true],
+      ['v2.0.0', 'refs/heads/main', 'false', 'true', '12345', '1', '', '54321', '1', true],
+      ['v2.0.0', 'refs/heads/main', 'false', 'false', '12345', '', '', '', '', false],
       ['v2.0.0', 'refs/heads/v2', 'true', 'false', '', '', '', '', '', false],
+      ['v2.0.0', 'refs/heads/v2', 'false', 'true', '12345', '', '', '', '', false],
       ['v1.14.12', 'refs/heads/main', 'false', 'true', '12345', '', '67890', '', '', true],
       ['v1.14.12', 'refs/heads/main', 'false', 'true', '12345', '1', '67890', '', '', false],
       ['v1.14.12', 'refs/heads/main', 'false', 'true', '12345', '', '67890', '54321', '', false],
@@ -1996,7 +2117,7 @@ describe('GitHub Actions workflow integrity', () => {
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   it('verifies attempt-scoped provenance, checkpoint binding, stale cross-attempt rejection, and minimum recovery contract diagnostics (F01, F02, F03, F05 / T01, T06, T07)', async () => {
     const {
@@ -2982,14 +3103,13 @@ describe('GitHub Actions workflow integrity', () => {
     }
   });
 
-  it('pins v2 recovery source verification to Beta/RC live only: RC accepts a tagged source run, rejects a v2 head_branch, and stable live stays rejected (GA-02)', async () => {
+  it('enforces v2 recovery source provenance for RC and Stable: accepts tagged source runs, rejects v2/main head_branch, and rejects non-canonical alpha (GA-02)', async () => {
     const { verifyV2RecoverySource } = await import('../bin/release/verify-v2-recovery-source.mjs');
     const repo = 'cpamp-hq/cpamp';
     const sha = 'a'.repeat(40);
     const failedRunId = '987654321';
-    const releaseTag = 'v2.0.0-rc.1';
 
-    const makeFixture = ({ headBranch, runTag = releaseTag } = {}) => {
+    const makeFixture = ({ headBranch, runTag = 'v2.0.0-rc.1' } = {}) => {
       const run = {
         id: Number(failedRunId),
         path: '.github/workflows/release.yml',
@@ -3032,33 +3152,161 @@ describe('GitHub Actions workflow integrity', () => {
       });
     };
 
-    // A tag-push RC source run carries the tag as head_branch and clears the
-    // gate; it then reaches the job provenance check (empty fixture fails closed).
-    const taggedRc = await makeFixture({ headBranch: releaseTag }).then(
-      () => null,
-      (error) => error.message
-    );
-    expect(taggedRc).not.toBeNull();
-    expect(taggedRc).not.toMatch(/head_branch/);
-    expect(taggedRc).toMatch(
-      /no jobs recorded for attempt 1|Release preflight must have succeeded|Build release assets must have succeeded/
-    );
-
-    // A v2-headed (or any other mismatched) RC source run is rejected at the
-    // head_branch gate before any job/artifact provenance is trusted.
-    for (const headBranch of ['v2', 'main']) {
-      await expect(makeFixture({ headBranch })).rejects.toThrow(
-        `Failed source run head_branch (${headBranch}) does not match ${releaseTag}`
+    // Tag-push RC and Stable source runs carry the exact tag as head_branch and
+    // clear the policy/branch gate; empty fixtures then fail closed at job provenance.
+    for (const runTag of ['v2.0.0-rc.1', 'v2.0.0']) {
+      const taggedErr = await makeFixture({ headBranch: runTag, runTag }).then(
+        () => null,
+        (error) => error.message
       );
+      expect(taggedErr).not.toBeNull();
+      expect(taggedErr).not.toMatch(/head_branch/);
+      expect(taggedErr).toMatch(
+        /no jobs recorded for attempt 1|Release preflight must have succeeded|Build release assets must have succeeded/
+      );
+
+      // A v2-headed or main-headed source run is rejected at the head_branch gate.
+      for (const headBranch of ['v2', 'main']) {
+        await expect(makeFixture({ headBranch, runTag })).rejects.toThrow(
+          `Failed source run head_branch (${headBranch}) does not match ${runTag}`
+        );
+      }
     }
 
-    // Stable live recovery stays rejected before any network IO, for both the
-    // main and v2 heading variants.
-    for (const headBranch of ['main', 'v2']) {
-      await expect(
-        makeFixture({ headBranch, runTag: 'v2.0.0' })
-      ).rejects.toThrow(/only permits v2 Beta\/RC live recovery, got v2\.0\.0 \(stable\)/);
-    }
+    // Non-canonical v2 alpha tags remain rejected before any network IO.
+    await expect(
+      makeFixture({ headBranch: 'v2.0.0-alpha.1', runTag: 'v2.0.0-alpha.1' })
+    ).rejects.toThrow(/Expected a canonical v2 release tag/);
+
+    // Recoverable v2 Stable failures in Reconcile v2 Stable image aliases or Promote v2 Stable GitHub Latest
+    // are accepted by verifyV2RecoverySource, and a v2-headed checkpoint run is rejected (must be main).
+    const makeFullStableRun = ({ failedJobName, checkpointHeadBranch = null }) => {
+      const dockerFailed = failedJobName === 'Build and publish Docker images';
+      const baseJobs = dockerFailed
+        ? [
+            { id: 1, run_attempt: 1, name: 'Release preflight', status: 'completed', conclusion: 'success', started_at: '2026-12-22T10:00:00Z', completed_at: '2026-12-22T10:01:00Z' },
+            { id: 2, run_attempt: 1, name: 'Build release assets', status: 'completed', conclusion: 'success', started_at: '2026-12-22T10:01:05Z', completed_at: '2026-12-22T10:05:00Z' },
+            { id: 3, run_attempt: 1, name: 'Inspect GitHub Release state', status: 'completed', conclusion: 'success', started_at: '2026-12-22T10:05:05Z', completed_at: '2026-12-22T10:05:30Z' },
+            { id: 4, run_attempt: 1, name: 'Build and publish Docker images', status: 'completed', conclusion: 'failure', started_at: '2026-12-22T10:05:35Z', completed_at: '2026-12-22T10:10:00Z' },
+            { id: 5, run_attempt: 1, name: 'Package v2 release assets', status: 'completed', conclusion: 'skipped', started_at: '2026-12-22T10:10:05Z', completed_at: '2026-12-22T10:10:06Z' },
+          ]
+        : [
+            { id: 1, run_attempt: 1, name: 'Release preflight', status: 'completed', conclusion: 'success', started_at: '2026-12-22T10:00:00Z', completed_at: '2026-12-22T10:01:00Z' },
+            { id: 2, run_attempt: 1, name: 'Build release assets', status: 'completed', conclusion: 'success', started_at: '2026-12-22T10:01:05Z', completed_at: '2026-12-22T10:05:00Z' },
+            { id: 3, run_attempt: 1, name: 'Inspect GitHub Release state', status: 'completed', conclusion: 'success', started_at: '2026-12-22T10:05:05Z', completed_at: '2026-12-22T10:05:30Z' },
+            { id: 4, run_attempt: 1, name: 'Build and publish Docker images', status: 'completed', conclusion: 'success', started_at: '2026-12-22T10:05:35Z', completed_at: '2026-12-22T10:10:00Z' },
+            { id: 5, run_attempt: 1, name: 'Package v2 release assets', status: 'completed', conclusion: 'success', started_at: '2026-12-22T10:10:05Z', completed_at: '2026-12-22T10:12:00Z' },
+            { id: 6, run_attempt: 1, name: 'Publish GitHub Release', status: 'completed', conclusion: 'success', started_at: '2026-12-22T10:12:05Z', completed_at: '2026-12-22T10:12:30Z' },
+            { id: 7, run_attempt: 1, name: 'publish_update_index / publish', status: 'completed', conclusion: 'success', started_at: '2026-12-22T10:12:35Z', completed_at: '2026-12-22T10:13:00Z' },
+            {
+              id: 8,
+              run_attempt: 1,
+              name: 'Reconcile v2 Stable image aliases',
+              status: 'completed',
+              conclusion: failedJobName === 'Reconcile v2 Stable image aliases' ? 'failure' : 'success',
+              started_at: '2026-12-22T10:13:05Z',
+              completed_at: '2026-12-22T10:14:00Z',
+            },
+            {
+              id: 9,
+              run_attempt: 1,
+              name: 'Promote v2 Stable GitHub Latest',
+              status: 'completed',
+              conclusion:
+                failedJobName === 'Promote v2 Stable GitHub Latest'
+                  ? 'failure'
+                  : failedJobName === 'Reconcile v2 Stable image aliases'
+                    ? 'skipped'
+                    : 'success',
+              started_at: '2026-12-22T10:14:05Z',
+              completed_at: '2026-12-22T10:14:30Z',
+            },
+          ];
+      const run = {
+        id: Number(failedRunId),
+        path: '.github/workflows/release.yml',
+        name: 'Build and Release',
+        event: 'push',
+        status: 'completed',
+        conclusion: 'failure',
+        head_sha: sha,
+        head_branch: 'v2.0.0',
+        run_attempt: 1,
+        run_started_at: '2026-12-22T10:00:00Z',
+        workflow_id: 42,
+        repository: { full_name: repo },
+        head_repository: { full_name: repo },
+      };
+      const cpRunId = '555444333';
+      const cpRun = {
+        id: Number(cpRunId),
+        path: '.github/workflows/release-publish-recovery.yml',
+        name: 'Recover Release Publication',
+        event: 'workflow_dispatch',
+        status: 'completed',
+        conclusion: 'failure',
+        head_sha: 'b'.repeat(40),
+        head_branch: checkpointHeadBranch || 'main',
+        run_attempt: 1,
+        run_started_at: '2026-12-22T10:20:00Z',
+        workflow_id: 43,
+        repository: { full_name: repo },
+        head_repository: { full_name: repo },
+      };
+      const fetchImpl = async (url) => {
+        const ok = (body) => new Response(JSON.stringify(body), { status: 200 });
+        if (url.endsWith(`/actions/runs/${failedRunId}`)) return ok(run);
+        if (url.endsWith(`/actions/runs/${failedRunId}/attempts/1`)) return ok(run);
+        if (url.endsWith('/actions/workflows/42')) {
+          return ok({ id: 42, path: '.github/workflows/release.yml', name: 'Build and Release', state: 'active' });
+        }
+        if (url.includes(`/actions/runs/${failedRunId}/attempts/1/jobs`)) return ok({ jobs: baseJobs });
+        const artifacts = dockerFailed
+          ? [
+              { id: 7001, name: 'release-assets-v2.0.0-attempt-1', expired: false, size_in_bytes: 50000, created_at: '2026-12-22T10:04:30Z', workflow_run: { id: Number(failedRunId), head_sha: sha, head_branch: 'v2.0.0' } },
+            ]
+          : [
+              { id: 7001, name: 'release-assets-v2.0.0-attempt-1', expired: false, size_in_bytes: 50000, created_at: '2026-12-22T10:04:30Z', workflow_run: { id: Number(failedRunId), head_sha: sha, head_branch: 'v2.0.0' } },
+              { id: 7002, name: 'embedded-candidate-v2.0.0-attempt-1', expired: false, size_in_bytes: 8000, created_at: '2026-12-22T10:09:30Z', workflow_run: { id: Number(failedRunId), head_sha: sha, head_branch: 'v2.0.0' } },
+              { id: 7003, name: 'embedded-oci-slim-v2.0.0-attempt-1', expired: false, size_in_bytes: 120000, created_at: '2026-12-22T10:09:35Z', workflow_run: { id: Number(failedRunId), head_sha: sha, head_branch: 'v2.0.0' } },
+              { id: 7004, name: 'embedded-oci-full-v2.0.0-attempt-1', expired: false, size_in_bytes: 140000, created_at: '2026-12-22T10:09:40Z', workflow_run: { id: Number(failedRunId), head_sha: sha, head_branch: 'v2.0.0' } },
+              { id: 7005, name: 'v2-release-bundle-v2.0.0-attempt-1', expired: false, size_in_bytes: 90000, created_at: '2026-12-22T10:11:30Z', workflow_run: { id: Number(failedRunId), head_sha: sha, head_branch: 'v2.0.0' } },
+            ];
+        if (url.includes(`/actions/runs/${failedRunId}/artifacts`)) {
+          return ok({ total_count: artifacts.length, artifacts });
+        }
+        const artifactMatch = url.match(/\/actions\/artifacts\/(\d+)$/);
+        if (artifactMatch) {
+          const found = artifacts.find((item) => item.id === Number(artifactMatch[1]));
+          if (found) return ok(found);
+        }
+        if (url.endsWith(`/actions/runs/${cpRunId}`)) return ok(cpRun);
+        if (url.endsWith(`/actions/runs/${cpRunId}/attempts/1`)) return ok(cpRun);
+        if (url.endsWith('/actions/workflows/43')) {
+          return ok({ id: 43, path: '.github/workflows/release-publish-recovery.yml', name: 'Recover Release Publication', state: 'active' });
+        }
+        return new Response('{}', { status: 404 });
+      };
+      return verifyV2RecoverySource({
+        apiBase: 'https://api.github.invalid',
+        repository: repo,
+        token: 'fixture-token',
+        releaseTag: 'v2.0.0',
+        releaseSha: sha,
+        failedRunId,
+        ...(checkpointHeadBranch ? { recoveryCheckpointRunId: cpRunId } : {}),
+        fetchImpl,
+      });
+    };
+    const aliasesFailed = await makeFullStableRun({ failedJobName: 'Reconcile v2 Stable image aliases' });
+    expect(aliasesFailed.stable_aliases_job_conclusion).toBe('failure');
+    expect(aliasesFailed.promote_latest_job_conclusion).toBe('skipped');
+    const latestFailed = await makeFullStableRun({ failedJobName: 'Promote v2 Stable GitHub Latest' });
+    expect(latestFailed.stable_aliases_job_conclusion).toBe('success');
+    expect(latestFailed.promote_latest_job_conclusion).toBe('failure');
+    await expect(
+      makeFullStableRun({ failedJobName: 'Build and publish Docker images', checkpointHeadBranch: 'v2' })
+    ).rejects.toThrow(/Checkpoint run head_branch \(v2\) must be main for v2 Stable recovery/);
   });
 
   it('enforces YAML-derived exact job identity matching for release, recovery, and reusable workflows (F06 / T04, T05)', async () => {
@@ -3094,6 +3342,8 @@ describe('GitHub Actions workflow integrity', () => {
       publish: deriveWorkflowJobName(releaseYaml, 'publish_github_release'),
       publishIndex: deriveWorkflowJobName(releaseYaml, 'publish_update_index'),
       reconcileAliases: deriveWorkflowJobName(releaseYaml, 'reconcile_v2_beta_aliases'),
+      reconcileStableAliases: deriveWorkflowJobName(releaseYaml, 'reconcile_v2_stable_aliases'),
+      promoteLatest: deriveWorkflowJobName(releaseYaml, 'promote_v2_github_latest'),
       notify: deriveWorkflowJobName(releaseYaml, 'notify_telegram'),
     };
     const derivedRecovery = {
@@ -3101,6 +3351,8 @@ describe('GitHub Actions workflow integrity', () => {
       recoverV2: deriveWorkflowJobName(recoveryYaml, 'recover_v2_beta_release'),
       publishIndex: deriveWorkflowJobName(recoveryYaml, 'publish_update_index'),
       reconcileAliases: deriveWorkflowJobName(recoveryYaml, 'reconcile_v2_beta_aliases'),
+      reconcileStableAliases: deriveWorkflowJobName(recoveryYaml, 'reconcile_v2_stable_aliases'),
+      promoteLatest: deriveWorkflowJobName(recoveryYaml, 'promote_v2_github_latest'),
       notify: deriveWorkflowJobName(recoveryYaml, 'notify_telegram'),
     };
 
@@ -3113,10 +3365,13 @@ describe('GitHub Actions workflow integrity', () => {
     }
     expect(derivedRelease.publishIndex).toBe('publish_update_index / publish');
     expect(derivedRelease.reconcileAliases).toBe('Reconcile v2 Beta image aliases');
+    expect(derivedRelease.reconcileStableAliases).toBe('Reconcile v2 Stable image aliases');
+    expect(derivedRelease.promoteLatest).toBe('Promote v2 Stable GitHub Latest');
     expect(derivedRecovery.publishIndex).toBe('publish_update_index / publish');
     expect(derivedRecovery.reconcileAliases).toBe('Reconcile v2 Beta image aliases');
+    expect(derivedRecovery.reconcileStableAliases).toBe('Reconcile v2 Stable image aliases');
+    expect(derivedRecovery.promoteLatest).toBe('Promote v2 Stable GitHub Latest');
     expect(derivedRecovery.notify).toBe('Optionally recover Telegram notification');
-
     const releaseTag = 'v2.0.0-beta.5';
     const releaseSha = 'a'.repeat(40);
     const dispatchV2Sha = 'd'.repeat(40);
@@ -4453,6 +4708,27 @@ exit 0
       'RELEASE_POST_PATH: ${{ steps.release_source.outputs.release_post }}'
     );
     expect(deliveryStep).toContain('run: bash bin/release/send-telegram-release.sh');
+  });
+  it('accepts v2 Stable Telegram recovery from refs/heads/main and rejects refs/heads/v2', () => {
+    const workflow = parseYaml(readWorkflow('release-telegram-recovery.yml'));
+    const step = workflow.jobs.notify.steps.find((s) => s.id === 'release_source');
+    const nodeSnippetMatch = step.run.match(/<<'NODE'\n([\s\S]*?)\nNODE/);
+    expect(nodeSnippetMatch).toBeTruthy();
+    const ok = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-', 'v2.0.0', 'refs/heads/main'],
+      { cwd: repoRoot, encoding: 'utf8', input: nodeSnippetMatch[1] }
+    );
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(ok.stdout.trim()).toBe('2 false stable origin/main');
+
+    const wrongBranch = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-', 'v2.0.0', 'refs/heads/v2'],
+      { cwd: repoRoot, encoding: 'utf8', input: nodeSnippetMatch[1] }
+    );
+    expect(wrongBranch.status).not.toBe(0);
+    expect(wrongBranch.stderr).toContain('v2 stable recovery requires refs/heads/main');
   });
 
   it('does not retain the main-only standalone Demo and Docs workflow', () => {
