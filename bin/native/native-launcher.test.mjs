@@ -8993,4 +8993,246 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       assert.equal(existsSync(path.join(slotsDir, 'v2.0.0')), false, `base version ${baseVer} must prune superseded v2.0.0 slot`);
     }
   });
+
+  it('persists install --http-addr to unit and cpamp.env and aligns subsequent --refresh', () => {
+    const baseDir = makeTempDir('cpamp-install-http-addr-');
+    const { homeDir } = createMockNativeHome(baseDir);
+    const ctl = path.join(homeDir, 'cpampctl');
+    const systemdDir = path.join(baseDir, 'systemd');
+    const envPath = path.join(homeDir, 'cpamp.env');
+    const unitPath = path.join(systemdDir, 'cpamp.service');
+    mkdirSync(systemdDir, { recursive: true });
+    writeFileSync(envPath, 'CPAMP_CUSTOM_KEEP=1\n', { mode: 0o600 });
+
+    const cleanEnv = {
+      PATH: process.env.PATH || '',
+      HOME: process.env.HOME || '',
+    };
+
+    const badAddrRes = spawnSync(
+      'bash',
+      [ctl, 'install', '--home', homeDir, '--unit-dir', systemdDir, '--http-addr', 'bad-addr', '--no-systemctl'],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.notEqual(badAddrRes.status, 0);
+
+    const installRes = spawnSync(
+      'bash',
+      [ctl, 'install', '--home', homeDir, '--unit-dir', systemdDir, '--http-addr', '127.0.0.1:19317', '--no-systemctl'],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.equal(installRes.status, 0, `install stderr: ${installRes.stderr}`);
+    assert.match(readFileSync(unitPath, 'utf8'), /^Environment="HTTP_ADDR=127\.0\.0\.1:19317"$/m);
+    const envAfter = readFileSync(envPath, 'utf8');
+    assert.match(envAfter, /^CPAMP_CUSTOM_KEEP=1$/m);
+    assert.match(envAfter, /^HTTP_ADDR=127\.0\.0\.1:19317$/m);
+    assert.equal(statSync(envPath).mode & 0o777, 0o600);
+
+    // Subsequent --refresh without --http-addr aligns unit with cpamp.env.
+    const refreshRes = spawnSync(
+      'bash',
+      [ctl, 'install', '--refresh', '--home', homeDir, '--unit-dir', systemdDir, '--no-systemctl'],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.equal(refreshRes.status, 0, `refresh stderr: ${refreshRes.stderr}`);
+    assert.match(readFileSync(unitPath, 'utf8'), /^Environment="HTTP_ADDR=127\.0\.0\.1:19317"$/m);
+
+    // Conflicting caller HTTP_ADDR warns that cpamp.env overrides unit HTTP_ADDR.
+    const warnRes = spawnSync(
+      'bash',
+      [ctl, 'install', '--refresh', '--home', homeDir, '--unit-dir', systemdDir, '--no-systemctl'],
+      { env: { ...cleanEnv, HTTP_ADDR: '0.0.0.0:18317' }, encoding: 'utf8' }
+    );
+    assert.equal(warnRes.status, 0, `warn refresh stderr: ${warnRes.stderr}`);
+    assert.match(warnRes.stderr, /cpamp\.env defines HTTP_ADDR=127\.0\.0\.1:19317/);
+    assert.match(warnRes.stderr, /--http-addr/);
+
+    // Internal refresh marker prefers cpamp.env HTTP_ADDR silently without warning.
+    const silentRefreshRes = spawnSync(
+      'bash',
+      [ctl, 'install', '--refresh', '--home', homeDir, '--unit-dir', systemdDir, '--no-systemctl'],
+      { env: { ...cleanEnv, HTTP_ADDR: '0.0.0.0:18317', CPAMP_INTERNAL_UNIT_REFRESH: '1' }, encoding: 'utf8' }
+    );
+    assert.equal(silentRefreshRes.status, 0, `silent refresh stderr: ${silentRefreshRes.stderr}`);
+    assert.doesNotMatch(silentRefreshRes.stderr, /overrides unit Environment=/);
+    assert.match(readFileSync(unitPath, 'utf8'), /^Environment="HTTP_ADDR=127\.0\.0\.1:19317"$/m);
+
+    // install --http-addr fails cleanly before mutating unit when cpamp.env is a symlink.
+    const symBase = makeTempDir('cpamp-install-sym-env-');
+    const { homeDir: symHome } = createMockNativeHome(symBase);
+    const symCtl = path.join(symHome, 'cpampctl');
+    const symUnitDir = path.join(symBase, 'systemd');
+    const symUnitPath = path.join(symUnitDir, 'cpamp.service');
+    const symTarget = path.join(symBase, 'target.env');
+    const symEnvPath = path.join(symHome, 'cpamp.env');
+    mkdirSync(symUnitDir, { recursive: true });
+    writeFileSync(symTarget, 'HTTP_ADDR=127.0.0.1:18317\n', { mode: 0o600 });
+    symlinkSync(symTarget, symEnvPath);
+    const sentinelUnit = '[Unit]\nDescription=sentinel\n';
+    writeFileSync(symUnitPath, sentinelUnit, { mode: 0o644 });
+    const symRes = spawnSync(
+      'bash',
+      [symCtl, 'install', '--home', symHome, '--unit-dir', symUnitDir, '--http-addr', '127.0.0.1:19399', '--no-systemctl'],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.notEqual(symRes.status, 0);
+    assert.match(symRes.stderr, /Refusing symlinked cpamp\.env/);
+    assert.equal(readFileSync(symUnitPath, 'utf8'), sentinelUnit);
+    assert.equal(readdirSync(symHome).filter((name) => name.startsWith('cpamp.env.tmp.')).length, 0);
+  });
+
+  it('resolves instance env and forwards args in cpampctl access show', () => {
+    const baseDir = makeTempDir('cpamp-access-show-');
+    const { homeDir } = createMockNativeHome(baseDir);
+    const ctl = path.join(homeDir, 'cpampctl');
+    const systemdDir = path.join(baseDir, 'systemd');
+    mkdirSync(systemdDir, { recursive: true });
+
+    const dumpFile = path.join(baseDir, 'access-dump.json');
+    const stubCpamp = path.join(homeDir, 'bin/cpamp');
+    writeFileSync(
+      stubCpamp,
+      [
+        '#!/usr/bin/env node',
+        'const fs = require("node:fs");',
+        `fs.writeFileSync(${JSON.stringify(dumpFile)}, JSON.stringify({`,
+        '  args: process.argv.slice(2),',
+        '  USAGE_DB_PATH: process.env.USAGE_DB_PATH || "",',
+        '  USAGE_DATA_DIR: process.env.USAGE_DATA_DIR || "",',
+        '  CPAMP_PUBLIC_ORIGIN: process.env.CPAMP_PUBLIC_ORIGIN || "",',
+        '  CPAMP_INGRESS_CONTROL_URL: process.env.CPAMP_INGRESS_CONTROL_URL || "",',
+        '  CPAMP_INGRESS_CONTROL_ADDR: process.env.CPAMP_INGRESS_CONTROL_ADDR || "",',
+        '  CPAMP_INGRESS_CONTROL_TOKEN: process.env.CPAMP_INGRESS_CONTROL_TOKEN || "",',
+        '}));',
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    chmodSync(stubCpamp, 0o755);
+
+    const cleanEnv = {
+      PATH: process.env.PATH || '',
+      HOME: process.env.HOME || '',
+    };
+
+    // 1. Defaults without unit or cpamp.env.
+    const defRes = spawnSync('bash', [ctl, 'access', 'show', '--home', homeDir, '--unit-dir', systemdDir], {
+      env: cleanEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(defRes.status, 0, `default stderr: ${defRes.stderr}`);
+    const defDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.deepEqual(defDump.args, ['access', 'show']);
+    assert.equal(defDump.USAGE_DB_PATH, path.join(homeDir, 'data/usage.sqlite'));
+    assert.equal(defDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18320');
+
+    // 2. Unit Environment= provides fallback, cpamp.env overrides unit, caller overrides both, extra args pass through.
+    writeFileSync(
+      path.join(systemdDir, 'cpamp.service'),
+      [
+        '[Service]',
+        `Environment="USAGE_DB_PATH=${path.join(baseDir, 'unit.sqlite')}"`,
+        'Environment="CPAMP_INGRESS_CONTROL_ADDR=127.0.0.1:18321"',
+        '',
+      ].join('\n')
+    );
+    writeFileSync(
+      path.join(homeDir, 'cpamp.env'),
+      [
+        `USAGE_DB_PATH=${path.join(baseDir, 'envfile.sqlite')}`,
+        'CPAMP_PUBLIC_ORIGIN=https://env.example.com',
+        'CPAMP_INGRESS_CONTROL_ADDR=127.0.0.1:18322',
+        'CPAMP_INGRESS_CONTROL_TOKEN=tok-123',
+        '',
+      ].join('\n'),
+      { mode: 0o600 }
+    );
+
+    const fileRes = spawnSync(
+      'bash',
+      [
+        ctl,
+        'access',
+        'show',
+        '--home',
+        homeDir,
+        '--unit-dir',
+        systemdDir,
+        '--origin',
+        'https://flag.example.com',
+        '--db-path',
+        '/tmp/override.sqlite',
+      ],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.equal(fileRes.status, 0, `file stderr: ${fileRes.stderr}`);
+    const fileDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.deepEqual(fileDump.args, [
+      'access',
+      'show',
+      '--origin',
+      'https://flag.example.com',
+      '--db-path',
+      '/tmp/override.sqlite',
+    ]);
+    assert.equal(fileDump.USAGE_DB_PATH, path.join(baseDir, 'envfile.sqlite'));
+    assert.equal(fileDump.CPAMP_PUBLIC_ORIGIN, 'https://env.example.com');
+    assert.equal(fileDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18322');
+    assert.equal(fileDump.CPAMP_INGRESS_CONTROL_TOKEN, 'tok-123');
+
+    const callerRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', '--home', homeDir, '--unit-dir', systemdDir],
+      {
+        env: {
+          ...cleanEnv,
+          USAGE_DB_PATH: path.join(baseDir, 'caller.sqlite'),
+          CPAMP_INGRESS_CONTROL_URL: 'http://127.0.0.1:19999',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(callerRes.status, 0, `caller stderr: ${callerRes.stderr}`);
+    const callerDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(callerDump.USAGE_DB_PATH, path.join(baseDir, 'caller.sqlite'));
+    assert.equal(callerDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:19999');
+
+
+    const upperSchemeRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', '--home', homeDir, '--unit-dir', systemdDir],
+      {
+        env: {
+          ...cleanEnv,
+          CPAMP_INGRESS_CONTROL_ADDR: 'HTTP://127.0.0.1:18322',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(upperSchemeRes.status, 0, `upper scheme stderr: ${upperSchemeRes.stderr}`);
+    const upperSchemeDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(upperSchemeDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18322');
+    // 3. Unreadable cpamp.env surfaces a clear permission error suggesting sudo (non-root only).
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const envPath = path.join(homeDir, 'cpamp.env');
+      chmodSync(envPath, 0o000);
+      try {
+        const permRes = spawnSync('bash', [ctl, 'access', 'show', '--home', homeDir, '--unit-dir', systemdDir], {
+          env: cleanEnv,
+          encoding: 'utf8',
+        });
+        assert.notEqual(permRes.status, 0);
+        assert.match(permRes.stderr, /Permission denied.*cpamp\.env.*sudo/);
+        const helpRes = spawnSync(
+          'bash',
+          [ctl, 'access', 'show', '--home', homeDir, '--unit-dir', systemdDir, '--help'],
+          { env: cleanEnv, encoding: 'utf8' }
+        );
+        assert.equal(helpRes.status, 0, `help stderr: ${helpRes.stderr}`);
+        assert.match(helpRes.stdout, /access show \[opts\]/);
+      } finally {
+        chmodSync(envPath, 0o600);
+      }
+    }
+  });
 });
