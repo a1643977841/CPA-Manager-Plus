@@ -661,6 +661,36 @@ func TestPatchCodexInspectionPreservesUntouchedFieldsAndDoesNotNotifyOrStartColl
 	if res.Config.CodexInspection.Schedule.TimeZone != "" {
 		t.Fatalf("timeZone = %q, want empty", res.Config.CodexInspection.Schedule.TimeZone)
 	}
+	// Fractional threshold in (0, 1] is normalized before persistence so SQLite matches response.
+	fractionThreshold := 0.5
+	res, err = svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
+		UsedPercentThreshold: &fractionThreshold,
+	})
+	if err != nil {
+		t.Fatalf("fractional threshold patch failed: %v", err)
+	}
+	if res.Config.CodexInspection.UsedPercentThreshold != 50 {
+		t.Fatalf("fractional threshold response = %v, want 50", res.Config.CodexInspection.UsedPercentThreshold)
+	}
+	var rawAfterFraction string
+	if err := st.SQLDB().QueryRowContext(t.Context(), `select value from settings where key = 'manager_config_v1'`).Scan(&rawAfterFraction); err != nil {
+		t.Fatalf("query raw manager_config_v1: %v", err)
+	}
+	var rawDoc struct {
+		CodexInspection map[string]any `json:"codexInspection"`
+	}
+	if err := json.Unmarshal([]byte(rawAfterFraction), &rawDoc); err != nil {
+		t.Fatalf("unmarshal manager_config_v1: %v", err)
+	}
+	if got := rawDoc.CodexInspection["usedPercentThreshold"]; got != float64(50) {
+		t.Fatalf("stored usedPercentThreshold = %#v, want 50", got)
+	}
+	zeroThreshold := 0.0
+	if _, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
+		UsedPercentThreshold: &zeroThreshold,
+	}); err == nil {
+		t.Fatal("expected usedPercentThreshold=0 to fail validation")
+	}
 
 	// Multi-target normalization deduplicates and aligns targetType to targetTypes[0].
 	targets := []string{model.CodexInspectionTargetXAI, model.CodexInspectionTargetCodex, model.CodexInspectionTargetXAI}

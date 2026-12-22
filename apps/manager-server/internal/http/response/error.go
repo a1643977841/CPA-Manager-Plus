@@ -62,7 +62,7 @@ func ManagerConfigErrorStatus(err error) int {
 		strings.Contains(message, "timeout must be greater than 0"),
 		strings.Contains(message, "retries must be 0 or greater"),
 		strings.Contains(message, "sampleSize must be 0 or greater"),
-		strings.Contains(message, "usedPercentThreshold must be between 0 and 100"),
+		strings.Contains(message, "usedPercentThreshold must be greater than 0 and at most 100"),
 		strings.Contains(message, "quotaWindowMode must be"),
 		strings.Contains(message, "autoActionMode must be"),
 		strings.Contains(message, "schedule.mode must be"),

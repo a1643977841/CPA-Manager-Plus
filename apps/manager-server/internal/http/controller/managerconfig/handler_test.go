@@ -1153,6 +1153,7 @@ func TestHandlerPatchCodexInspectionValidationAndBehavior(t *testing.T) {
 		{name: "retries_negative", body: `{"codexInspection":{"retries":-1}}`},
 		{name: "sample_size_negative", body: `{"codexInspection":{"sampleSize":-1}}`},
 		{name: "threshold_over_100", body: `{"codexInspection":{"usedPercentThreshold":999}}`},
+		{name: "threshold_zero", body: `{"codexInspection":{"usedPercentThreshold":0}}`},
 		{name: "threshold_negative", body: `{"codexInspection":{"usedPercentThreshold":-1}}`},
 		{name: "quota_window_mode_invalid", body: `{"codexInspection":{"quotaWindowMode":"bogus"}}`},
 		{name: "auto_action_mode_invalid", body: `{"codexInspection":{"autoActionMode":"bogus"}}`},

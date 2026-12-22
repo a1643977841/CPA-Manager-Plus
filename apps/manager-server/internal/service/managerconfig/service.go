@@ -789,8 +789,11 @@ func normalizeCodexInspectionPatch(patch store.ManagerCodexInspectionPatch) (sto
 	}
 	if patch.UsedPercentThreshold != nil {
 		threshold := *patch.UsedPercentThreshold
-		if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold < 0 || threshold > 100 {
-			return store.ManagerCodexInspectionPatch{}, errors.New("usedPercentThreshold must be between 0 and 100")
+		if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold <= 0 || threshold > 100 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("usedPercentThreshold must be greater than 0 and at most 100")
+		}
+		if threshold <= 1 {
+			threshold *= 100
 		}
 		normalized.UsedPercentThreshold = &threshold
 	}
