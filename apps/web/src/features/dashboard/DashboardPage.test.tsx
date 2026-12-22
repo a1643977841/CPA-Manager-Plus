@@ -169,15 +169,19 @@ vi.mock('@/services/api/usageService', () => ({
   },
 }));
 
-vi.mock('@/features/monitoring/services/monitoringMetaService', () => ({
-  loadMonitoringMetaPayload: vi.fn(async () => ({
-    authFiles: [],
-    authFilesLoaded: true,
-    channels: [],
-    channelsLoaded: true,
-    error: '',
-  })),
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    loadMonitoringMetaPayload: vi.fn(async () => ({
+      authFiles: [],
+      authFilesLoaded: true,
+      channels: [],
+      channelsLoaded: true,
+      error: '',
+    })),
+  };
+});
 vi.stubGlobal('window', {
   setInterval: () => 0,
   clearInterval: () => undefined,

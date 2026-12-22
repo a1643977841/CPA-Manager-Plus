@@ -27,7 +27,7 @@ import {
   type ModelPriceUsageSummaryResponse,
 } from '@/services/api/usageService';
 import { useAuthStore, useNotificationStore } from '@/stores';
-import { useUsageData } from '@/features/monitoring/hooks/useUsageData';
+import { useUsageData } from '@/entities/monitoring';
 import {
   resolveAcknowledgedPendingModelsAfterSync,
   useModelPriceAttention,

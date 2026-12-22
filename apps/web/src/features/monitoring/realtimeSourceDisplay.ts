@@ -5,7 +5,7 @@ import {
   isGenericMonitoringProviderLabel,
   isKeyDisambiguatedLabel,
   isRedundantMonitoringLabel,
-} from '@/features/monitoring/model/sourceDisplay';
+} from '@/entities/monitoring';
 import { isOpaqueUsageSourceId } from '@/utils/usage';
 
 const hasReadableRealtimeValue = (value: string | null | undefined) => {

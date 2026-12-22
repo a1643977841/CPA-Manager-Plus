@@ -22,15 +22,15 @@ import {
 } from '@/services/api/usageService';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
-import { loadMonitoringMetaPayload } from '@/features/monitoring/services/monitoringMetaService';
-import { buildMonitoringAuthMetaMap } from '@/features/monitoring/model/authMeta';
 import {
   buildApiKeyDisplayMap,
+  buildAuthFileMapFromMeta,
+  buildMonitoringAuthMetaMap,
   isMaskedApiKeyPreview,
+  loadMonitoringMetaPayload,
   resolveApiKeyDisplayName,
-} from '@/features/monitoring/model/apiKeys';
-import { buildAuthFileMapFromMeta } from '@/features/monitoring/model/sourceDisplay';
-import type { MonitoringChannelMeta } from '@/features/monitoring/model/types';
+  type MonitoringChannelMeta,
+} from '@/entities/monitoring';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import { normalizeRoutingStrategy } from '@/utils/routingStrategy';
 import {

@@ -3,13 +3,14 @@ import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import type { DashboardChannelHealth, DashboardRecentFailure } from '@/services/api/usageService';
 import type { CredentialInfo } from '@/types/sourceInfo';
-import type { MonitoringAuthMeta, MonitoringChannelMeta } from '@/features/monitoring/model/types';
-import type { ApiKeyDisplayInfo } from '@/features/monitoring/model/apiKeys';
 import {
   buildMonitoringSourceDisplay,
   isRedundantMonitoringLabel,
+  type ApiKeyDisplayInfo,
+  type MonitoringAuthMeta,
+  type MonitoringChannelMeta,
   type MonitoringSourceDisplay,
-} from '@/features/monitoring/model/sourceDisplay';
+} from '@/entities/monitoring';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import { maskSensitiveText, truncateText } from '@/utils/format';
 import { formatDurationMs } from '@/utils/usage';

@@ -56,4 +56,60 @@ describe('MonitoringFiltersPanel time ranges', () => {
     expect(labelPositions.every((position) => position >= 0)).toBe(true);
     expect(labelPositions).toEqual([...labelPositions].sort((left, right) => left - right));
   });
+
+  it('renders visible and clearable active drilldown chips such as auth_index', () => {
+    const markup = renderToStaticMarkup(
+      <MonitoringFiltersPanel
+        timeRange="today"
+        customRange={null}
+        autoRefreshMs="30000"
+        selectedAccount="all"
+        selectedProvider="all"
+        selectedModel="all"
+        selectedChannel="all"
+        selectedApiKeyHash="all"
+        selectedStatus="all"
+        searchInput=""
+        accountOptions={[]}
+        providerOptions={[]}
+        modelOptions={[]}
+        channelOptions={[]}
+        apiKeyOptions={[]}
+        statusOptions={[]}
+        combinedError={null}
+        usageStatisticsEnabled
+        overallLoading={false}
+        activeDrilldownFilters={[
+          {
+            key: 'auth_index',
+            label: 'auth_index',
+            value: 'auth-idx-7',
+            onClear: () => {},
+          },
+        ]}
+        t={t}
+        onTimeRangeChange={() => {}}
+        onCustomRangeApply={() => {}}
+        onAutoRefreshChange={() => {}}
+        onRefreshAll={() => {}}
+        onAccountFilterChange={() => {}}
+        onProviderChange={() => {}}
+        onModelChange={() => {}}
+        onChannelChange={() => {}}
+        onApiKeyChange={() => {}}
+        onStatusChange={() => {}}
+        onSearchChange={() => {}}
+        onClearFilters={() => {}}
+      />
+    );
+
+    expect(markup).toContain('data-drilldown-key="auth_index"');
+    expect(markup).toContain('auth_index: auth-idx-7');
+    const filterBarIndex = markup.indexOf('filterBar');
+    const chipRowIndex = markup.indexOf('drilldownChipRow');
+    expect(filterBarIndex).toBeGreaterThanOrEqual(0);
+    expect(chipRowIndex).toBeGreaterThan(filterBarIndex);
+    const betweenBarAndChip = markup.slice(filterBarIndex, chipRowIndex);
+    expect(betweenBarAndChip).toContain('</div></div>');
+  });
 });

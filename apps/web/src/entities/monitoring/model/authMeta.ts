@@ -1,8 +1,8 @@
 import type { AuthFileItem } from '@/types/authFile';
 import { normalizeAuthIndex } from '@/utils/usage';
 import { resolveAuthFilePlanType } from '@/utils/plans';
-import { buildLegacyAuthIndexAliases } from '../legacyAuthIndexAliases';
 import { extractHost, isRecord, parseBoolean, readString } from './base';
+import { buildLegacyAuthIndexAliases } from './legacyAuthIndexAliases';
 import type { MonitoringAuthMeta, MonitoringChannelMeta } from './types';
 
 export const normalizeOpenAIChannel = (

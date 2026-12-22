@@ -121,22 +121,26 @@ vi.mock('@/components/common/useDatabaseMaintenance', () => ({
   useDatabaseMaintenance: () => ({ status: null }),
 }));
 
-vi.mock('@/features/monitoring/hooks/useUsageData', () => ({
-  useUsageData: () => ({
-    loading: false,
-    error: '',
-    modelPrices: {
-      'gpt-5': { prompt: 10, completion: 20, cache: 1 },
-    },
-    apiKeyAliases: [],
-    apiKeyAliasesLoaded: true,
-    apiKeyAliasesError: false,
-    loadApiKeyAliases: vi.fn(async () => undefined),
-    exportUsage: vi.fn(),
-    importUsage: vi.fn(),
-    cancelUsageImport: vi.fn(),
-  }),
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    useUsageData: () => ({
+      loading: false,
+      error: '',
+      modelPrices: {
+        'gpt-5': { prompt: 10, completion: 20, cache: 1 },
+      },
+      apiKeyAliases: [],
+      apiKeyAliasesLoaded: true,
+      apiKeyAliasesError: false,
+      loadApiKeyAliases: vi.fn(async () => undefined),
+      exportUsage: vi.fn(),
+      importUsage: vi.fn(),
+      cancelUsageImport: vi.fn(),
+    }),
+  };
+});
 
 vi.mock('@/features/monitoring/hooks/useMonitoringData', () => {
   const accountRows = [

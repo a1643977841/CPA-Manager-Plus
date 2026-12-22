@@ -281,6 +281,7 @@
 
 .panelHeader {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
@@ -777,6 +778,8 @@
 .tableWrap {
   align-self: start;
   overflow-x: auto;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
 
   table {
@@ -1183,69 +1186,6 @@
   font-weight: 700;
 }
 
-.insightList {
-  display: grid;
-  gap: 10px;
-}
-
-.insightItem {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 4px 10px;
-  min-width: 0;
-  padding: 12px;
-  border: 1px solid var(--border-color);
-  border-radius: var(--app-radius-md);
-  background: var(--surface-subtle);
-  color: var(--text-primary);
-  text-align: left;
-  cursor: pointer;
-
-  > span {
-    grid-row: span 2;
-    display: inline-grid;
-    width: 30px;
-    height: 30px;
-    place-items: center;
-    border-radius: var(--app-radius-sm);
-    background: color-mix(in srgb, currentColor 10%, var(--bg-primary));
-  }
-
-  strong,
-  em {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  strong {
-    white-space: nowrap;
-  }
-
-  em {
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-style: normal;
-    line-height: 1.45;
-  }
-}
-
-.insightinfo {
-  color: var(--primary-text);
-}
-
-.insightsuccess {
-  color: var(--success-color);
-}
-
-.insightwarning {
-  color: var(--data-badge-warning-text);
-}
-
-.insightdanger {
-  color: var(--error-color);
-}
-
 .tableWrap .compactTable,
 .compactTable {
   min-width: 760px;
@@ -1270,161 +1210,6 @@
     width: 16px;
     height: 16px;
     accent-color: var(--primary-color);
-  }
-}
-
-.providerList,
-.providerShareList,
-.hotCombinationList {
-  display: grid;
-  gap: 10px;
-  min-width: 0;
-}
-
-.providerItem {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(110px, 0.5fr) minmax(110px, 0.5fr);
-  gap: 10px;
-  align-items: center;
-  min-width: 0;
-  padding: 10px;
-  border: 1px solid var(--border-color);
-  border-radius: var(--app-radius-md);
-  background: var(--surface-subtle);
-
-  div {
-    display: grid;
-    gap: 3px;
-    min-width: 0;
-  }
-
-  strong,
-  span {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  div span {
-    color: var(--text-secondary);
-    font-size: 12px;
-  }
-}
-
-.providerMeter,
-.quotaMeter {
-  position: relative;
-  display: inline-grid;
-  min-height: 28px;
-  align-items: center;
-  overflow: hidden;
-  border-radius: var(--app-radius-sm);
-  background: var(--bg-primary);
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-
-  i {
-    position: absolute;
-    inset: 0 auto 0 0;
-    z-index: 0;
-    background: color-mix(in srgb, var(--primary-color) 18%, transparent);
-  }
-
-  b {
-    position: relative;
-    z-index: 1;
-    padding: 0 8px;
-  }
-}
-
-.providerShareList span {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 8px;
-  align-items: center;
-  min-height: 32px;
-  padding: 0 4px;
-  color: var(--text-secondary);
-  font-size: 12px;
-
-  i {
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-  }
-
-  b {
-    overflow: hidden;
-    color: var(--text-primary);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  em {
-    font-style: normal;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-  }
-}
-
-.quotaStatus {
-  display: inline-flex;
-  align-items: center;
-  min-height: 24px;
-  padding: 2px 8px;
-  border-radius: var(--app-radius-pill);
-  font-size: 12px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-
-.quotanormal {
-  background: color-mix(in srgb, var(--success-color) 12%, var(--bg-primary));
-  color: var(--success-color);
-}
-
-.quotawarning {
-  background: var(--data-badge-warning-bg);
-  color: var(--data-badge-warning-text);
-}
-
-.quotaexhausted {
-  background: color-mix(in srgb, var(--error-color) 12%, var(--bg-primary));
-  color: var(--error-color);
-}
-
-.hotCombinationList div {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 10px;
-  align-items: center;
-  min-width: 0;
-  padding: 10px;
-  border: 1px solid var(--border-color);
-  border-radius: var(--app-radius-md);
-  background: var(--surface-subtle);
-
-  span {
-    display: grid;
-    gap: 3px;
-    min-width: 0;
-  }
-
-  strong,
-  em {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  em {
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-style: normal;
   }
 }
 
@@ -2315,10 +2100,6 @@
     grid-template-columns: 1fr;
   }
 
-  .providerItem {
-    grid-template-columns: 1fr;
-  }
-
   .heatmapToolbar {
     justify-content: flex-start;
     width: 100%;
@@ -2357,5 +2138,952 @@
 
   .chartCanvas {
     min-width: 560px;
+  }
+}
+
+// Phase 2 Insights & Analytics Workspace styles
+.compareToggleActive:global(.btn.btn-secondary),
+:global([data-theme='dark']) .compareToggleActive:global(.btn.btn-secondary) {
+  border-color: var(--primary-color);
+  background: var(--app-accent-soft);
+  color: var(--primary-text);
+}
+
+.filterGridSix {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.activeFilterChipBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-color);
+}
+
+.activeFilterChipList {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.activeFilterChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--control-height-xs);
+  padding: 0 10px;
+  border: 1px solid var(--border-hover);
+  border-radius: var(--app-radius-pill);
+  background: var(--app-accent-soft);
+  color: var(--primary-text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease;
+
+  &:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.activeFilterChipMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.narrowedCountLabel {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.noticeBanner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--data-badge-info-border);
+  border-radius: var(--app-radius-md);
+  background: var(--data-badge-info-bg);
+  color: var(--data-badge-info-text);
+  font-size: 13px;
+  line-height: 1.45;
+
+  svg {
+    flex-shrink: 0;
+  }
+}
+
+.tabContent {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.headlineMetricGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.metricTileWrap {
+  position: relative;
+  min-width: 0;
+  border-radius: var(--app-radius-md);
+  transition: box-shadow 0.15s ease;
+}
+
+.metricTileActive {
+  box-shadow: 0 0 0 2px var(--primary-color);
+}
+
+.metricTileDisabled {
+  opacity: 0.72;
+}
+
+.metricTileButton {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--app-radius-md);
+
+  &:disabled {
+    cursor: not-allowed;
+  }
+}
+
+.metricTileCornerAccessory {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+
+  > * {
+    pointer-events: auto;
+  }
+}
+
+.partialPricingBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--data-badge-warning-border);
+  border-radius: var(--app-radius-pill);
+  background: var(--data-badge-warning-bg);
+  color: var(--data-badge-warning-text);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.panelCard {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 16px 18px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--bg-primary);
+}
+
+.panelCardFocused {
+  border-color: var(--primary-color);
+  box-shadow: 0 0 0 1px var(--primary-color);
+}
+
+.panelTitleGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.panelTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.panelSubtitle {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.panelActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.metricDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--metric-color, var(--primary-color));
+  flex-shrink: 0;
+}
+
+.chartWrap {
+  width: 100%;
+  min-width: 0;
+}
+
+.anatomyCompactCard {
+  padding: 14px;
+}
+
+.anatomyCallouts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.anatomyStatPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-pill);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 12px;
+
+  strong {
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.anatomyBar {
+  display: flex;
+  width: 100%;
+  height: 12px;
+  overflow: hidden;
+  border-radius: var(--app-radius-pill);
+  background: var(--bg-tertiary);
+  gap: 1px;
+}
+
+.anatomyBarSegment {
+  height: 100%;
+  min-width: 3px;
+  transition: width 0.2s ease;
+}
+
+.anatomyBarEmpty {
+  width: 100%;
+  height: 100%;
+  background: var(--bg-tertiary);
+}
+
+.anatomySegCacheRead {
+  background: var(--data-teal-base);
+}
+
+.anatomySegCacheWrite {
+  background: var(--data-cyan-base);
+}
+
+.anatomySegUncachedInput {
+  background: var(--data-blue-base);
+}
+
+.anatomySegRegularOutput {
+  background: var(--data-emerald-base);
+}
+
+.anatomySegReasoningOutput {
+  background: var(--data-violet-base);
+}
+
+.anatomyLegend {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 12px;
+}
+
+.anatomyLegendItem {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.anatomySwatch {
+  width: 10px;
+  height: 10px;
+  border-radius: var(--radius-data-sm);
+  flex-shrink: 0;
+}
+
+.anatomyLegendLabel {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.anatomyLegendValue {
+  margin-left: auto;
+  color: var(--text-primary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.anatomyLegendPct {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.entityRankingGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.rankList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rankItemWrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rankRowButton {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--app-radius-sm);
+  background: var(--bg-tertiary);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    border-color: var(--border-hover);
+    background: var(--surface-subtle-hover);
+  }
+
+  &:disabled {
+    cursor: default;
+  }
+}
+
+.rankRowActive {
+  border-color: var(--primary-color);
+  background: var(--app-accent-soft);
+}
+
+.rankRowTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rankRowName {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rankRowStats {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+}
+
+.rankBarTrack {
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--app-radius-pill);
+  background: var(--border-color);
+}
+
+.rankBarFill {
+  width: calc(var(--rank-share, 0) * 100%);
+  height: 100%;
+  border-radius: var(--app-radius-pill);
+  background: var(--rank-color, var(--primary-color));
+  transition: width 0.2s ease;
+}
+
+.rankInspectButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-sm);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--border-hover);
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+}
+
+.retentionTruncatedBadge {
+  padding: 2px 8px;
+  border: 1px solid var(--data-badge-warning-border);
+  border-radius: var(--app-radius-pill);
+  background: var(--data-badge-warning-bg);
+  color: var(--data-badge-warning-text);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.inlineErrorText {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: 13px;
+}
+
+.keySearchWrap {
+  width: 100%;
+  max-width: 260px;
+
+  :global(.form-group) {
+    margin-bottom: 0;
+  }
+}
+
+.comparisonTable,
+.matrixTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+
+  th,
+  td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border-color);
+    text-align: left;
+    white-space: nowrap;
+  }
+
+  th {
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+}
+
+.sortHeaderButton {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.sortHeaderActive {
+  color: var(--primary-text);
+}
+
+.comparisonRow {
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+
+  &:hover {
+    background: var(--surface-subtle-hover);
+  }
+}
+
+.comparisonRowActive {
+  background: var(--app-accent-soft);
+}
+
+.keyIdentityCell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+}
+
+.keyPrimaryLabel {
+  color: var(--text-primary);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.keyMaskedSub {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.inlineIconButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--app-radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+}
+
+.numericCell {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.miniSparkline {
+  display: block;
+}
+
+.sparklineEmpty {
+  color: var(--text-muted);
+}
+
+.matrixRowHeader {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.matrixCell {
+  padding: 4px;
+}
+
+.matrixCellActive {
+  background: var(--app-accent-soft);
+}
+
+.matrixCellButton {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-xs);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+
+  span {
+    color: var(--text-secondary);
+    font-size: 11px;
+  }
+
+  &:hover:not(:disabled) {
+    border-color: var(--primary-color);
+  }
+
+  &:disabled {
+    cursor: default;
+  }
+}
+
+.matrixCellEmpty {
+  color: var(--text-muted);
+}
+
+.sankeySvgWrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.sankeySvg {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 260px;
+}
+
+.sankeyColumnTitle {
+  fill: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.sankeyLink {
+  transition: fill-opacity 0.15s ease;
+}
+
+.sankeyNode {
+  transition: opacity 0.15s ease;
+}
+
+.sankeyNodeClickable {
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.sankeyNodeLabel {
+  fill: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  paint-order: stroke;
+  stroke: var(--bg-primary);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.sankeyMobileNote {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px dashed var(--border-color);
+  border-radius: var(--app-radius-sm);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.heatmapStorageNotice {
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--data-badge-info-border);
+  border-radius: var(--app-radius-sm);
+  background: var(--data-badge-info-bg);
+  color: var(--data-badge-info-text);
+  font-size: 12px;
+}
+
+.telemetryStatusBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--bg-primary);
+}
+
+.telemetryBannerLead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  min-width: 0;
+}
+
+.telemetryBannerNote {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+
+  svg {
+    flex-shrink: 0;
+    color: var(--primary-text);
+  }
+}
+
+.telemetryControlRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.telemetryCellPrimary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+
+  strong {
+    color: var(--text-primary);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+.telemetryCellStack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.telemetrySubMeta {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetryRowActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.telemetryMoversGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.telemetryMoverColumn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
+}
+
+.telemetryColumnHeading {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.telemetryColumnEmpty {
+  margin: 0;
+  padding: 8px 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.telemetryMoverList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.telemetryMoverItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-sm);
+  background: var(--bg-primary);
+}
+
+.telemetryMoverMain {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.telemetryMoverKey {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.telemetryMoverMetrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.telemetryDeltaBadge {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetryZScoreChip {
+  padding: 2px 7px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-pill);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetryLaneChips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.telemetryLaneChip {
+  gap: 6px;
+}
+
+.telemetryLaneDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.telemetryChipGroup {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.telemetrySummaryCell {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.telemetrySubstitutionPair {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.telemetryPairArrow {
+  color: var(--text-muted);
+}
+
+@media (max-width: 1200px) {
+  .headlineMetricGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .filterGridSix {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .entityRankingGrid,
+  .telemetryMoversGrid {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 760px) {
+  .filterBar > .filterGridSix {
+    display: none;
+  }
+
+  .headlineMetricGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .sankeySvgWrap {
+    display: none;
+  }
+
+  .sankeyMobileNote {
+    display: flex;
+  }
+}
+@media (max-width: 480px) {
+  .rankRowTop {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .rankRowName {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .rankRowStats {
+    flex-wrap: wrap;
+    flex-shrink: 1;
+    min-width: 0;
+    gap: 6px 10px;
   }
 }

@@ -515,6 +515,24 @@ describe('monitoringCenterPageModel filter options', () => {
     );
     expect(initialFromApiKeyId.selectedApiKeyHash).toBe('all');
     expect(initialFromApiKeyId.activeDataTab).toBe('realtime');
+
+    const initialFromTabAndAccount = buildMonitoringInitialStateFromQuery(
+      '?tab=accounts&account=acct-1&channel=ch-1',
+      {
+        ...getDefaultMonitoringCenterUiState(),
+        activeDataTab: 'realtime',
+      }
+    );
+    expect(initialFromTabAndAccount.activeDataTab).toBe('accounts');
+    expect(initialFromTabAndAccount.selectedAccount).toBe('acct-1');
+    expect(initialFromTabAndAccount.selectedChannel).toBe('ch-1');
+
+    const initialFromProviderUnknown = buildMonitoringInitialStateFromQuery(
+      '?from_ms=1700000000000&to_ms=1700003600000&provider=unknown',
+      getDefaultMonitoringCenterUiState()
+    );
+    expect(initialFromProviderUnknown.selectedProvider).toBe('unknown');
+    expect(initialFromProviderUnknown.activeDataTab).toBe('realtime');
   });
 });
 

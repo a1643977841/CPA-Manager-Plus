@@ -1,0 +1,229 @@
+import { useTranslation } from 'react-i18next';
+import { MetricSummaryCard } from '@/components/common/MetricSummaryCard';
+import { IconInfo, IconTriangleAlert } from '@/components/ui/icons';
+import type { AnalyticsDistributionStats } from '@/services/api/usageService';
+import { formatCompactNumber, formatDurationMs, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
+import { PerformanceChart } from '../charts/PerformanceChart';
+import type { UseUsageAnalyticsReturn } from '../hooks/useUsageAnalytics';
+import { formatLocalDateTime } from '../model/filters';
+import type { EntityDrawerTarget } from './EntityDetailDrawer';
+import { ModelProviderMatrixPanel } from './ModelProviderMatrixPanel';
+import { MoversPanel } from './MoversPanel';
+import { StabilityLanesPanel } from './StabilityLanesPanel';
+import { SubstitutionPairsPanel } from './SubstitutionPairsPanel';
+import styles from '../UsageAnalyticsPage.module.scss';
+
+export interface PerformanceTabProps {
+  usage: UseUsageAnalyticsReturn;
+  onInspectEntity?: (target: EntityDrawerTarget) => void;
+}
+
+const formatTpsStat = (value: number): string => `${value.toFixed(1)} tok/s`;
+
+const formatStatValue = (
+  stats: AnalyticsDistributionStats | undefined,
+  field: 'p50' | 'p95',
+  formatter: (val: number) => string
+): string => {
+  if (!stats || stats.samples === 0) return UNAVAILABLE_COST_DISPLAY;
+  const raw = stats[field];
+  if (raw === null || !Number.isFinite(raw)) return UNAVAILABLE_COST_DISPLAY;
+  return formatter(raw);
+};
+
+export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) {
+  const { t, i18n } = useTranslation();
+  const telemetry = usage.telemetryData;
+  const summary = telemetry?.summary;
+  const anySampled = Boolean(
+    summary && (summary.latency.sampled || summary.ttft.sampled || summary.tps.sampled)
+  );
+  const telemetryGranularity: 'hour' | 'day' =
+    telemetry?.window.granularity === 'day'
+      ? 'day'
+      : telemetry?.window.granularity === 'hour'
+        ? 'hour'
+        : usage.resolvedGranularity;
+
+  const buildStatMeta = (
+    stats: AnalyticsDistributionStats | undefined,
+    formatter: (val: number) => string
+  ): string => {
+    if (!stats || stats.samples === 0) {
+      return t('usage_analytics.telemetry_kpi_no_samples');
+    }
+    const p95Text = formatStatValue(stats, 'p95', formatter);
+    return t('usage_analytics.telemetry_kpi_p95_samples_meta', {
+      p95: p95Text,
+      count: formatCompactNumber(stats.samples),
+    });
+  };
+
+  return (
+    <div className={styles.tabContent} data-testid="performance-tab">
+      {usage.telemetryError ? (
+        <div className={styles.alertPanel} data-testid="telemetry-error-banner">
+          <IconTriangleAlert size={18} />
+          <div>
+            <strong>{t('usage_analytics.telemetry_error_title')}</strong>
+            <span>{usage.telemetryError}</span>
+          </div>
+        </div>
+      ) : null}
+
+      {telemetry ? (
+        <div className={styles.telemetryStatusBanner} data-testid="telemetry-coverage-banner">
+          <div className={styles.telemetryBannerLead}>
+            <span
+              className={`status-pill ${anySampled ? 'is-warning' : 'is-info'}`}
+              data-testid="telemetry-sampling-badge"
+            >
+              {anySampled
+                ? t('usage_analytics.telemetry_sampled_badge')
+                : t('usage_analytics.telemetry_exact_badge')}
+            </span>
+
+            {telemetry.coverage.is_truncated_by_retention ? (
+              <span className={styles.telemetryBannerNote} data-testid="telemetry-retention-notice">
+                <IconInfo size={14} />
+                <span>
+                  {t('usage_analytics.telemetry_retention_truncated_notice', {
+                    retained: formatCompactNumber(telemetry.coverage.retained_requests),
+                    fact: formatCompactNumber(telemetry.coverage.fact_requests),
+                  })}
+                  {telemetry.coverage.retention_start_ms
+                    ? ` (${formatLocalDateTime(
+                        telemetry.coverage.retention_start_ms,
+                        i18n.language || 'en-US'
+                      )})`
+                    : ''}
+                </span>
+              </span>
+            ) : null}
+
+            {telemetry.coverage.missing_response_model_calls > 0 ? (
+              <span
+                className={styles.telemetryBannerNote}
+                data-testid="telemetry-missing-response-model-notice"
+              >
+                {t('usage_analytics.telemetry_missing_response_model_notice', {
+                  count: formatCompactNumber(telemetry.coverage.missing_response_model_calls),
+                })}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : usage.telemetryLoading ? (
+        <div className={styles.noticeBanner} data-testid="telemetry-loading-banner">
+          <IconInfo size={16} />
+          <span>{t('common.loading')}</span>
+        </div>
+      ) : null}
+
+      <div className={styles.headlineMetricGrid} data-testid="telemetry-kpi-grid">
+        <MetricSummaryCard
+          label={t('usage_analytics.col_success_rate')}
+          value={
+            summary && summary.total_calls > 0
+              ? `${summary.success_rate.toFixed(1)}%`
+              : UNAVAILABLE_COST_DISPLAY
+          }
+          meta={
+            summary
+              ? t('usage_analytics.failed_calls_meta', {
+                  failed: formatCompactNumber(summary.failed_calls),
+                  total: formatCompactNumber(summary.total_calls),
+                })
+              : UNAVAILABLE_COST_DISPLAY
+          }
+          icon="success"
+          accent={summary && summary.failed_calls > 0 && summary.success_rate < 95 ? 'amber' : 'green'}
+          tone={
+            summary && summary.total_calls > 0
+              ? summary.failed_calls > 0 && summary.success_rate < 95
+                ? 'warn'
+                : 'good'
+              : undefined
+          }
+        />
+
+        <MetricSummaryCard
+          label={t('usage_analytics.telemetry_kpi_tps_p50')}
+          value={formatStatValue(summary?.tps, 'p50', formatTpsStat)}
+          meta={buildStatMeta(summary?.tps, formatTpsStat)}
+          icon="tokens"
+          accent="teal"
+        />
+
+        <MetricSummaryCard
+          label={t('usage_analytics.telemetry_kpi_ttft_p50')}
+          value={formatStatValue(summary?.ttft, 'p50', formatDurationMs)}
+          meta={buildStatMeta(summary?.ttft, formatDurationMs)}
+          icon="trend"
+          accent="cyan"
+        />
+
+        <MetricSummaryCard
+          label={t('usage_analytics.telemetry_kpi_latency_p50')}
+          value={formatStatValue(summary?.latency, 'p50', formatDurationMs)}
+          meta={buildStatMeta(summary?.latency, formatDurationMs)}
+          icon="latency"
+          accent="indigo"
+        />
+      </div>
+
+      <PerformanceChart
+        buckets={telemetry?.buckets ?? []}
+        scatter={telemetry?.scatter ?? []}
+        granularity={telemetryGranularity}
+        view={usage.perfView}
+        onViewChange={usage.setPerfView}
+        tpsMode={usage.tpsMode}
+        onTpsModeChange={usage.setTpsMode}
+        dimension={usage.perfDimension}
+        onDimensionChange={usage.setPerfDimension}
+        loading={usage.telemetryLoading}
+      />
+
+      <ModelProviderMatrixPanel
+        matrixRows={telemetry?.model_provider_matrix ?? []}
+        dimensionRows={telemetry?.by_dimension ?? []}
+        dimension={usage.perfDimension}
+        bounds={usage.bounds}
+        activeFilters={usage.filters}
+        credentialDisplayContext={usage.credentialDisplayContext}
+        rankings={usage.rankings}
+        onInspectEntity={onInspectEntity}
+      />
+
+      <MoversPanel
+        movers={
+          telemetry?.movers ?? {
+            risers: [],
+            fallers: [],
+            baseline_mode: 'unavailable',
+          }
+        }
+        dimension={usage.perfDimension}
+        credentialDisplayContext={usage.credentialDisplayContext}
+      />
+
+      <StabilityLanesPanel
+        buckets={telemetry?.buckets ?? []}
+        failureGroups={telemetry?.failure_groups ?? []}
+        granularity={telemetryGranularity}
+        bounds={usage.bounds}
+        activeFilters={usage.filters}
+        credentialDisplayContext={usage.credentialDisplayContext}
+      />
+
+      <SubstitutionPairsPanel
+        pairs={telemetry?.substitution_pairs ?? []}
+        missingResponseModelCalls={telemetry?.coverage.missing_response_model_calls ?? 0}
+        bounds={usage.bounds}
+        activeFilters={usage.filters}
+        credentialDisplayContext={usage.credentialDisplayContext}
+      />
+    </div>
+  );
+}

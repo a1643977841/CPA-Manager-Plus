@@ -3,20 +3,21 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MonitoringAnalyticsResponse } from '@/services/api/usageService';
 import type { MonitoringDataTab } from '../monitoringCenterUiState';
-import type { UseMonitoringAnalyticsParams } from './useMonitoringAnalytics';
+import type { UseMonitoringAnalyticsParams } from '@/entities/monitoring';
 
 const { loadMonitoringMetaPayloadMock, useMonitoringAnalyticsMock } = vi.hoisted(() => ({
   loadMonitoringMetaPayloadMock: vi.fn(),
   useMonitoringAnalyticsMock: vi.fn(),
 }));
 
-vi.mock('../services/monitoringMetaService', () => ({
-  loadMonitoringMetaPayload: loadMonitoringMetaPayloadMock,
-}));
-
-vi.mock('./useMonitoringAnalytics', () => ({
-  useMonitoringAnalytics: useMonitoringAnalyticsMock,
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    loadMonitoringMetaPayload: loadMonitoringMetaPayloadMock,
+    useMonitoringAnalytics: useMonitoringAnalyticsMock,
+  };
+});
 
 import { useMonitoringData, type UseMonitoringDataReturn } from './useMonitoringData';
 import type { MonitoringMetaPayload } from '../model/types';

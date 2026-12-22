@@ -33,7 +33,11 @@ import {
   type AccountDisplayMode,
   type AccountSortKey,
 } from '@/features/monitoring/accountOverviewState';
-import type { MonitoringCenterUiState } from '@/features/monitoring/monitoringCenterUiState';
+import {
+  MONITORING_DATA_TABS,
+  type MonitoringCenterUiState,
+  type MonitoringDataTab,
+} from '@/features/monitoring/monitoringCenterUiState';
 import type {
   AccountQuotaEntry,
   AccountQuotaState,
@@ -86,7 +90,7 @@ import {
   formatApiKeyDisplayName,
   resolveApiKeyDisplayName,
   type ApiKeyDisplayInfo,
-} from '@/features/monitoring/model/apiKeys';
+} from '@/entities/monitoring';
 
 export type StatusFilter = 'all' | 'success' | 'failed';
 
@@ -145,6 +149,14 @@ const parseQueryTimestamp = (params: URLSearchParams, key: string) => {
   return Number.isFinite(value) && value > 0 ? value : null;
 };
 
+const MONITORING_DATA_TAB_SET = new Set<string>(MONITORING_DATA_TABS);
+
+const parseMonitoringQueryTab = (rawTab: string | null): MonitoringDataTab | null => {
+  const trimmed = rawTab?.trim();
+  if (!trimmed || !MONITORING_DATA_TAB_SET.has(trimmed)) return null;
+  return trimmed as MonitoringDataTab;
+};
+
 export const buildMonitoringInitialStateFromQuery = (
   search: string,
   state: MonitoringCenterUiState
@@ -152,13 +164,18 @@ export const buildMonitoringInitialStateFromQuery = (
   const params = new URLSearchParams(search);
   const fromMs = parseQueryTimestamp(params, 'from_ms');
   const toMs = parseQueryTimestamp(params, 'to_ms');
+  const requestedTab = parseMonitoringQueryTab(params.get('tab'));
   const model = params.get('model')?.trim();
   const apiKeyHash = params.get('api_key_hash')?.trim();
   const apiKeyId = params.get('apiKeyId')?.trim();
   const status = params.get('status')?.trim();
   const provider = params.get('provider')?.trim();
+  const account = params.get('account')?.trim();
+  const channel = params.get('channel')?.trim();
   const authFile = params.get('auth_file')?.trim();
   const authIndex = params.get('auth_index')?.trim();
+  const clientCategory = params.get('client_category')?.trim();
+  const failCode = params.get('fail_code')?.trim();
   const projectId = params.get('project_id')?.trim();
   const requestType = params.get('request_type')?.trim();
   const searchQuery = params.get('search')?.trim();
@@ -177,11 +194,25 @@ export const buildMonitoringInitialStateFromQuery = (
   const hasStructuredScopeFilter = Boolean(
     authFile ||
     authIndex ||
+    clientCategory ||
+    failCode ||
     projectId ||
     requestType ||
     minLatencyMs ||
     cacheStatus ||
     headerTraceId
+  );
+  const hasDrilldownScope = Boolean(
+    hasRange ||
+    model ||
+    apiKeyHash ||
+    apiKeyId ||
+    status ||
+    provider ||
+    account ||
+    channel ||
+    searchQuery ||
+    hasStructuredScopeFilter
   );
 
   return {
@@ -189,8 +220,10 @@ export const buildMonitoringInitialStateFromQuery = (
     timeRange: hasRange ? 'custom' : state.timeRange,
     customStartInput: hasRange ? formattedRangeStart : state.customStartInput,
     customEndInput: hasRange ? customEndInput : state.customEndInput,
+    selectedAccount: account || state.selectedAccount,
     selectedModel: model || state.selectedModel,
     selectedProvider: provider || state.selectedProvider,
+    selectedChannel: channel || state.selectedChannel,
     selectedApiKeyHash: apiKeyHash || (apiKeyId ? 'all' : state.selectedApiKeyHash),
     selectedHeaderTraceId: headerTraceId || state.selectedHeaderTraceId,
     selectedStatus:
@@ -198,17 +231,7 @@ export const buildMonitoringInitialStateFromQuery = (
         ? status
         : state.selectedStatus,
     searchInput: searchQuery || state.searchInput,
-    activeDataTab:
-      hasRange ||
-      model ||
-      apiKeyHash ||
-      apiKeyId ||
-      status ||
-      provider ||
-      searchQuery ||
-      hasStructuredScopeFilter
-        ? 'realtime'
-        : state.activeDataTab,
+    activeDataTab: requestedTab ?? (hasDrilldownScope ? 'realtime' : state.activeDataTab),
   };
 };
 
