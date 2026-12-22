@@ -35,7 +35,13 @@ import { useClientPagination } from '@/hooks/list';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { pluginsApi, pluginStoreApi } from '@/services/api';
 import type { ApiClientRequestScope } from '@/services/api/client';
-import { pickLocalizedText, useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
+import {
+  pickLocalizedText,
+  useAuthStore,
+  useConfigStore,
+  useNotificationStore,
+  usePluginCatalogStore,
+} from '@/stores';
 import { getErrorMessage, isRecord } from '@/utils/helpers';
 import { decodePlainHtmlEntities } from '@/utils/plainHtmlEntities';
 import { resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
@@ -56,11 +62,16 @@ import {
   PLUGIN_RESOURCES_SETTLE_REFRESH_DELAY_MS,
 } from './pluginResources';
 import {
+  buildInstalledPluginsMap,
   CPAMP_NATIVE_CAPABILITY_CHIPS,
   filterStorePlugins,
   groupStorePluginsByShelf,
+  isStoreEntryEffectiveInstalled,
+  isStoreEntryEffectiveUpdate,
+  resolveStoreEntryInstallConflict,
   sortStorePluginsByShelf,
   type StoreAdaptationFilter,
+  type StoreEntryInstallConflict,
   type StoreShelf,
   type StoreSourceFilter,
 } from './pluginStoreLogic';
@@ -572,6 +583,8 @@ export function PluginStorePage({
   );
   const showNotification = useNotificationStore((state) => state.showNotification);
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
+  const catalogPlugins = usePluginCatalogStore((state) => state.plugins);
+  const ensurePluginCatalogLoaded = usePluginCatalogStore((state) => state.ensureLoaded);
 
   const initialUiState = useMemo(() => readPluginStoreUiState(), []);
   const [data, setData] = useState<PluginStoreResponse | null>(null);
@@ -751,7 +764,12 @@ export function PluginStorePage({
     setCpampSourceStatus(status);
   }, [connected, operationEpoch, requestScope, sessionMode, supportsPlugin]);
 
-  useHeaderRefresh(loadStore, active && connected && supportsPlugin);
+  const handleHeaderRefresh = useCallback(async () => {
+    void Promise.resolve(ensurePluginCatalogLoaded?.({ force: true })).catch(() => undefined);
+    await loadStore();
+  }, [ensurePluginCatalogLoaded, loadStore]);
+
+  useHeaderRefresh(handleHeaderRefresh, active && connected && supportsPlugin);
 
   useEffect(() => {
     if (!active) return;
@@ -759,20 +777,65 @@ export function PluginStorePage({
   }, [active, loadStore]);
 
   useEffect(() => {
+    if (!active || !connected || !supportsPlugin) return;
+    void Promise.resolve(ensurePluginCatalogLoaded?.()).catch(() => undefined);
+  }, [active, connected, ensurePluginCatalogLoaded, supportsPlugin]);
+
+  useEffect(() => {
     if (!active) return;
     void loadCpampSourceStatus();
   }, [active, loadCpampSourceStatus]);
 
+  const installedPluginsById = useMemo(
+    () => buildInstalledPluginsMap(catalogPlugins ?? []),
+    [catalogPlugins]
+  );
+
+  const conflictsByEntryKey = useMemo(() => {
+    const map = new Map<string, StoreEntryInstallConflict>();
+    for (const entry of data?.plugins ?? []) {
+      const conflict = resolveStoreEntryInstallConflict(entry, installedPluginsById);
+      if (conflict) {
+        map.set(getStoreEntryKey(entry), conflict);
+      }
+    }
+    return map;
+  }, [data?.plugins, installedPluginsById]);
+
+  const sourceLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const source of data?.sources ?? []) {
+      if (!source.id) continue;
+      const label = isCpampPluginStoreSource({ isCpamp: source.isCpamp, sourceUrl: source.url })
+        ? t('plugin_store.cpamp_source_name')
+        : isDefaultPluginStoreSource({ sourceId: source.id, sourceName: source.name })
+          ? t('plugin_store.cli_proxy_api_source')
+          : decodePlainHtmlEntities(source.name).trim() || source.id;
+      map.set(source.id, label);
+    }
+    return map;
+  }, [data?.sources, t]);
+
   const stats = useMemo(() => {
     const plugins = data?.plugins ?? [];
-    const installed = plugins.filter((plugin) => plugin.installed).length;
+    let installed = 0;
+    let updates = 0;
+    for (const plugin of plugins) {
+      const conflict = conflictsByEntryKey.get(getStoreEntryKey(plugin)) ?? null;
+      if (isStoreEntryEffectiveInstalled(plugin, conflict)) {
+        installed += 1;
+      }
+      if (isStoreEntryEffectiveUpdate(plugin, conflict)) {
+        updates += 1;
+      }
+    }
     return {
       total: plugins.length,
       installed,
       notInstalled: plugins.length - installed,
-      updates: plugins.filter((plugin) => plugin.installed && plugin.updateAvailable).length,
+      updates,
     };
-  }, [data?.plugins]);
+  }, [conflictsByEntryKey, data?.plugins]);
 
   const visiblePlugins = useMemo(
     () =>
@@ -785,9 +848,10 @@ export function PluginStorePage({
           statusFilter,
           sourceFilter,
           adaptationFilter,
+          installedPluginsById,
         })
       ),
-    [adaptationFilter, data?.plugins, filter, sourceFilter, statusFilter]
+    [adaptationFilter, data?.plugins, filter, installedPluginsById, sourceFilter, statusFilter]
   );
 
   const statusFilterTabs = useMemo<ReadonlyArray<SegmentedTabItem<StoreStatusFilter>>>(
@@ -986,7 +1050,7 @@ export function PluginStorePage({
   );
 
   const handleInstall = (entry: PluginStoreEntry) => {
-    if (!canContinueOperation()) return;
+    if (!canContinueOperation() || conflictsByEntryKey.has(getStoreEntryKey(entry))) return;
     const isUpdate = entry.installed && entry.updateAvailable;
     setInstallOptionsEntry(entry);
     setInstallOptionsIsUpdate(isUpdate);
@@ -1022,7 +1086,7 @@ export function PluginStorePage({
   }, [canContinueOperation, installOptionsEntry, installOptionsIsUpdate, installVersion, installingID, runInstall]);
 
   const handleDeleteInstalled = (entry: PluginStoreEntry) => {
-    if (!canContinueOperation() || installingID) return;
+    if (!canContinueOperation() || installingID || conflictsByEntryKey.has(getStoreEntryKey(entry))) return;
 
     const entryKey = getStoreEntryKey(entry);
     const title = getStoreEntryTitle(entry);
@@ -1139,7 +1203,7 @@ export function PluginStorePage({
   );
 
   const handleReinstall = (entry: PluginStoreEntry) => {
-    if (!canContinueOperation() || installingID) return;
+    if (!canContinueOperation() || installingID || conflictsByEntryKey.has(getStoreEntryKey(entry))) return;
 
     if (!isTrustedOfficialStorePlugin(entry)) {
       setGateEntry(entry);
@@ -1306,7 +1370,26 @@ export function PluginStorePage({
     const homepageURL = /^https?:\/\//i.test(entry.homepage) ? entry.homepage : '';
     const repositoryURL = buildRepositoryURL(entry.repository);
     const repoSlug = getPluginRepositorySlug(entry.repository);
-    const isUpdate = entry.installed && entry.updateAvailable;
+    const installConflict = conflictsByEntryKey.get(entryKey) ?? null;
+    const effectiveInstalled = isStoreEntryEffectiveInstalled(entry, installConflict);
+    const isUpdate = isStoreEntryEffectiveUpdate(entry, installConflict);
+    const conflictHint = installConflict
+      ? installConflict.kind === 'different-source'
+        ? t('plugin_store.id_conflict_different_source_hint', {
+            source:
+              (installConflict.installedSourceId &&
+                (sourceLabelById.get(installConflict.installedSourceId) ||
+                  installConflict.installedSourceId)) ||
+              t('plugin_store.unknown_source'),
+          })
+        : t('plugin_store.id_conflict_different_plugin_hint', {
+            installed:
+              installConflict.installedAuthor ||
+              installConflict.installedRepository ||
+              installConflict.installedName ||
+              t('plugin_store.id_conflict_unknown_local'),
+          })
+      : undefined;
     const trust = classifyPluginStoreOrigin(entry);
     const isTrusted = trust === 'cpamp' || trust === 'official';
     const isCpampSource = isCpampPluginStoreSource(entry);
@@ -1341,7 +1424,7 @@ export function PluginStorePage({
     const versionText =
       isUpdate && entry.installedVersion && entry.version
         ? t('plugin_store.version_arrow', { from: entry.installedVersion, to: entry.version })
-        : entry.installed && entry.installedVersion
+        : effectiveInstalled && entry.installedVersion
           ? `v${entry.installedVersion}`
           : entry.version
             ? `v${entry.version}`
@@ -1426,8 +1509,9 @@ export function PluginStorePage({
     const reinstallingCurrent = installingID === `${entryKey}:reinstall`;
     const deletingCurrent = installingID === `${entryKey}:delete`;
     const missingAuth = entry.authRequired && !entry.authConfigured;
-    const actionDisabled = !canOperate || missingAuth || Boolean(installingID);
-    const actionTitle = missingAuth ? t('plugin_store.auth_required_hint') : undefined;
+    const actionDisabled =
+      !canOperate || missingAuth || Boolean(installConflict) || Boolean(installingID);
+    const actionTitle = conflictHint || (missingAuth ? t('plugin_store.auth_required_hint') : undefined);
     const visibleCapabilities: readonly string[] =
       entry.cpampAdaptation && entry.cpampAdaptation.tier === 'native'
         ? CPAMP_NATIVE_CAPABILITY_CHIPS.filter((capability) =>
@@ -1475,14 +1559,18 @@ export function PluginStorePage({
                 )}
               </span>
             )}
-            {!entry.installed ? (
+            {installConflict ? (
+              <span className={styles.badgeWarn} title={conflictHint}>
+                {t('plugin_store.badge_id_conflict')}
+              </span>
+            ) : !effectiveInstalled ? (
               <span className={styles.badgeMuted}>{t('plugin_store.badge_not_installed')}</span>
             ) : isUpdate ? (
               <span className={styles.badgeWarn}>{t('plugin_store.badge_update')}</span>
             ) : (
               <span className={styles.badgeOn}>{t('plugin_store.badge_installed')}</span>
             )}
-            {entry.installed && entry.effectiveEnabled ? (
+            {effectiveInstalled && entry.effectiveEnabled ? (
               <span className={styles.badge}>{t('plugin_store.badge_effective')}</span>
             ) : null}
             {entry.authRequired ? (
@@ -1579,7 +1667,24 @@ export function PluginStorePage({
 
         <div className={styles.cardFooter}>
           <div className={styles.cardActions}>
-            {!entry.installed ? (
+            {installConflict ? (
+              <>
+                <Button
+                  size="sm"
+                  onClick={() => handleInstall(entry)}
+                  disabled={actionDisabled}
+                  loading={installingID === entryKey}
+                  title={actionTitle}
+                >
+                  <IconDownload size={14} />
+                  {t('plugin_store.install')}
+                </Button>
+                <Button variant="secondary" size="sm" onClick={handleManageInstalled}>
+                  <IconSettings size={14} />
+                  {t('plugin_store.manage')}
+                </Button>
+              </>
+            ) : !effectiveInstalled ? (
               <Button
                 size="sm"
                 onClick={() => handleInstall(entry)}
@@ -1602,7 +1707,7 @@ export function PluginStorePage({
                   <IconRefreshCw size={14} />
                   {t('plugin_store.reinstall_plugin')}
                 </Button>
-                {entry.updateAvailable ? (
+                {isUpdate ? (
                   <Button
                     size="sm"
                     onClick={() => handleInstall(entry)}
@@ -1621,7 +1726,7 @@ export function PluginStorePage({
               </>
             )}
           </div>
-          {entry.installed ? (
+          {effectiveInstalled ? (
             <div className={styles.deleteActions}>
               <Button
                 variant="secondary"

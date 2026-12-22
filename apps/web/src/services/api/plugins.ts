@@ -827,6 +827,14 @@ const normalizeStoreEntry = (value: unknown): PluginStoreEntry | null => {
         .filter(Boolean) as PluginStorePlatform[])
     : [];
   const locales = normalizeLocaleEntriesMap(value.locales);
+  const installedSourceId = asString(
+    value.installed_source_id ?? value.installedSourceId
+  ).trim();
+  const installSourceStatus = asString(
+    value.install_source_status ?? value.installSourceStatus
+  )
+    .trim()
+    .toLowerCase();
 
   return {
     storeId: asString(value.store_id ?? value.storeId).trim(),
@@ -857,6 +865,8 @@ const normalizeStoreEntry = (value: unknown): PluginStoreEntry | null => {
     ...(cpampAdaptation ? { cpampAdaptation } : {}),
     installed: asBoolean(value.installed),
     installedVersion: asString(value.installed_version ?? value.installedVersion).trim(),
+    ...(installedSourceId ? { installedSourceId } : {}),
+    ...(installSourceStatus ? { installSourceStatus } : {}),
     path: asString(value.path).trim(),
     configured: asBoolean(value.configured),
     registered: asBoolean(value.registered),
