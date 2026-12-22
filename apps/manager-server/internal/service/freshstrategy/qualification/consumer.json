@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "managementGeneration": "v8",
-  "implementationSha256": "47f43d30aa360a53898ea8d016d629a62cd86ccc5d63ceea01cf4638960c15d4",
+  "implementationSha256": "e75c08cc155b5edd529ee8c51929b5af3d1245bb31af430e41fe7b63bae33758",
   "platforms": {
     "linux/amd64": {
       "archiveSha256": "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77",
@@ -24,7 +24,7 @@
               ]
             }
           ],
-          "acceptanceSha256": "8a31806afcd993d5481a427433084c0b4d5b0385d90c986a1beb7fb76182862b",
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
           "limitations": [
             "management_generation_v8",
             "exact_cpa_v8_artifact_identity",
@@ -63,7 +63,7 @@
               ]
             }
           ],
-          "acceptanceSha256": "8a31806afcd993d5481a427433084c0b4d5b0385d90c986a1beb7fb76182862b",
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
           "limitations": [
             "management_generation_v8",
             "read_only_bounded_safe_read",
@@ -113,7 +113,7 @@
               ]
             }
           ],
-          "acceptanceSha256": "8a31806afcd993d5481a427433084c0b4d5b0385d90c986a1beb7fb76182862b",
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
           "limitations": [
             "management_generation_v8",
             "read_only_bounded_safe_read",
@@ -133,8 +133,8 @@
           "adoptionEvidence": {
             "profile": "CPA8-ADOPT-RESOURCE-r1",
             "manifestSha256": "3fc5d5e8612596c44e9047bd4e6cf3a44f27169bed57b16976520053d17b2be5",
-            "reportSha256": "f8e241de311625d5ee62d59382a14b6de1d0b29eda58d0802c7f2b32027ba9a5",
-            "implementationHead": "8f53521e098be971bd9afae77171bdeb64793865",
+            "reportSha256": "cadb9d245c4192a9d0a7e0d2606c956d2b38b3417285b46c36da5aa00f6462a2",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
             "readCaseRef": "fresh-network-client-api-keys-read",
             "replayCaseRef": "fresh-network-client-api-keys-replay",
             "verifyCaseRef": "fresh-network-client-api-keys-verify"
@@ -173,7 +173,7 @@
               ]
             }
           ],
-          "acceptanceSha256": "8a31806afcd993d5481a427433084c0b4d5b0385d90c986a1beb7fb76182862b",
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
           "limitations": [
             "management_generation_v8",
             "read_only_bounded_safe_read",
@@ -195,8 +195,8 @@
           "adoptionEvidence": {
             "profile": "CPA8-ADOPT-RESOURCE-r1",
             "manifestSha256": "a0ebc55a4336fa91bf7528f09c647f9b9000a88c7fbd775824ba3e7a97a37829",
-            "reportSha256": "33b9f43d43c11a451f1e46949003310628a0bacf4ace08fbc0274814fe63e289",
-            "implementationHead": "8f53521e098be971bd9afae77171bdeb64793865",
+            "reportSha256": "70b06973d75b1b2c62f185dadecd6365dffb606848fa8c846d3ddb554ebe2951",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
             "readCaseRef": "fresh-legacy-client-api-keys-read",
             "replayCaseRef": "fresh-legacy-client-api-keys-replay",
             "verifyCaseRef": "fresh-legacy-client-api-keys-verify"
@@ -205,9 +205,9 @@
             "profile": "CPA8-STAGE-r1",
             "caseRef": "fresh-legacy-managed-stage-v8-r1",
             "manifestSha256": "b40f651cb3f7058446845a8cf4644e7b2bf5e8bf3391171e3033fce6e01d3532",
-            "reportSha256": "9f6ab7560edb04f85cf3d1b90eab553dd08f6ca85e78218a9069799f31dce8b9",
-            "implementationHead": "8f53521e098be971bd9afae77171bdeb64793865",
-            "evidenceSha256": "0b950fd29914f6506c68d0c01eb1abd627382aa58cfc3d1ef1f32a1d12182ad1",
+            "reportSha256": "ae5deafdd05e9eec165f31e9a0207f4899f33ef8941f0726a6bf1b8430623cd9",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
+            "evidenceSha256": "43349a13e6e83aed8d05fe32b4da207652edd236ea22fc243a80b07ec9383346",
             "legacyVersion": "v8.1.29",
             "legacyArchiveSha256": "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77",
             "legacyBinarySha256": "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c"
@@ -243,7 +243,7 @@
               ]
             }
           ],
-          "acceptanceSha256": "8a31806afcd993d5481a427433084c0b4d5b0385d90c986a1beb7fb76182862b",
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
           "limitations": [
             "management_generation_v8",
             "exact_cpa_v8_artifact_identity",
@@ -282,7 +282,7 @@
               ]
             }
           ],
-          "acceptanceSha256": "8a31806afcd993d5481a427433084c0b4d5b0385d90c986a1beb7fb76182862b",
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
           "limitations": [
             "management_generation_v8",
             "read_only_bounded_safe_read",
@@ -332,7 +332,7 @@
               ]
             }
           ],
-          "acceptanceSha256": "8a31806afcd993d5481a427433084c0b4d5b0385d90c986a1beb7fb76182862b",
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
           "limitations": [
             "management_generation_v8",
             "read_only_bounded_safe_read",
@@ -352,8 +352,8 @@
           "adoptionEvidence": {
             "profile": "CPA8-ADOPT-RESOURCE-r1",
             "manifestSha256": "0316c8b53795747cb3064754581e0dd54c5e2774fef56e299fdd5a9b909880a0",
-            "reportSha256": "36de7b36d6d94f52c61cf0c0f25080972821e735791f6233d9d5048fdae9bafe",
-            "implementationHead": "8f53521e098be971bd9afae77171bdeb64793865",
+            "reportSha256": "47e6b12a7d76a87a2a65d73425416a9b46476bc414351a40a2c6f8795cdde50c",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
             "readCaseRef": "fresh-network-client-api-keys-read",
             "replayCaseRef": "fresh-network-client-api-keys-replay",
             "verifyCaseRef": "fresh-network-client-api-keys-verify"
@@ -392,7 +392,7 @@
               ]
             }
           ],
-          "acceptanceSha256": "8a31806afcd993d5481a427433084c0b4d5b0385d90c986a1beb7fb76182862b",
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
           "limitations": [
             "management_generation_v8",
             "read_only_bounded_safe_read",
@@ -414,8 +414,8 @@
           "adoptionEvidence": {
             "profile": "CPA8-ADOPT-RESOURCE-r1",
             "manifestSha256": "58e697b05913d60d001f1c733df941dab3004318f66216b834c557496f3284ab",
-            "reportSha256": "504555e1af395ff59e9d4678cf0fe924dc79b8f88d277a14766627ae5a7c3b8f",
-            "implementationHead": "8f53521e098be971bd9afae77171bdeb64793865",
+            "reportSha256": "80eb96074e9cc17bfaf055a542fc1e6acc5783f921301f540e5531e5ad9623f3",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
             "readCaseRef": "fresh-legacy-client-api-keys-read",
             "replayCaseRef": "fresh-legacy-client-api-keys-replay",
             "verifyCaseRef": "fresh-legacy-client-api-keys-verify"
@@ -424,9 +424,9 @@
             "profile": "CPA8-STAGE-r1",
             "caseRef": "fresh-legacy-managed-stage-v8-r1",
             "manifestSha256": "528dc18a5759796419a35d49498635798a818be8f44c6808bde385212b2e2ac1",
-            "reportSha256": "fb0d017b305b99dd460c065536ef79b99ad4db138a788d4d819b0e5dcf26fcac",
-            "implementationHead": "8f53521e098be971bd9afae77171bdeb64793865",
-            "evidenceSha256": "52542b8555fd6ef67702195ad6828106a28e532fba5058b7b23dd988c4d0d26b",
+            "reportSha256": "5d3860b2a16c54417a2900b41aea0dd94b722df1d211b2a0a5c9459286b1a69a",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
+            "evidenceSha256": "a2371650baeb866617ef4a047d89265c9dc74e23b6459bd913cd4efa57ffac4d",
             "legacyVersion": "v8.1.29",
             "legacyArchiveSha256": "2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9",
             "legacyBinarySha256": "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f"

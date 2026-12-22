@@ -10,7 +10,7 @@
     {
       "id": "fresh-legacy-managed-stage-v8-r1",
       "kind": "sanitized-trace",
-      "sha256": "52542b8555fd6ef67702195ad6828106a28e532fba5058b7b23dd988c4d0d26b"
+      "sha256": "a2371650baeb866617ef4a047d89265c9dc74e23b6459bd913cd4efa57ffac4d"
     }
   ],
   "manifestRevision": "fresh-legacy-managed-stage-v8-r1",
@@ -27,9 +27,9 @@
     }
   ],
   "run": {
-    "id": "cpamp-fresh-legacy-transition-arm64-8f53521e098b",
-    "runnerCommit": "8f53521e098be971bd9afae77171bdeb64793865",
-    "testedTree": "0a8709c27b6a2babf771ce56d1a150bbd3f1016b"
+    "id": "cpamp-fresh-legacy-transition-arm64-426e5633d73f",
+    "runnerCommit": "426e5633d73f4c08a8539246a4e9abe2284a9714",
+    "testedTree": "b7ecae675c6d517458b9699847b928316ec85560"
   },
   "runtime": {
     "arch": "arm64",

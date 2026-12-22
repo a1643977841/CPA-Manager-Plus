@@ -8,9 +8,9 @@
     "arch": "arm64"
   },
   "run": {
-    "id": "cpamp-fresh-adoption-resource-legacy-arm64-8f53521e098b",
-    "runnerCommit": "8f53521e098be971bd9afae77171bdeb64793865",
-    "testedTree": "0a8709c27b6a2babf771ce56d1a150bbd3f1016b"
+    "id": "cpamp-fresh-adoption-resource-legacy-arm64-426e5633d73f",
+    "runnerCommit": "426e5633d73f4c08a8539246a4e9abe2284a9714",
+    "testedTree": "b7ecae675c6d517458b9699847b928316ec85560"
   },
   "artifactObservation": {
     "candidateRef": "CPA8-8.1.29-linux-arm64-plugin",
@@ -51,17 +51,17 @@
     {
       "id": "fresh-legacy-client-api-keys-read",
       "kind": "sanitized-trace",
-      "sha256": "63f0d438765971daf96e20707f03d50c99d0687fbea9d0a76fbc223a72b11e19"
+      "sha256": "9e0642e959c6cd7128adcf572449f74afd6b9698ad8726848025e2ff908c8495"
     },
     {
       "id": "fresh-legacy-client-api-keys-replay",
       "kind": "sanitized-trace",
-      "sha256": "e6891d69e4efff06e4440e488dbbf7bfd970830b4351a27d60f4d2fa3f19c1ca"
+      "sha256": "15acb0b68d981f24e27eb43c8b0642e4626548fbbd4fcd728e4f69352fbc59fb"
     },
     {
       "id": "fresh-legacy-client-api-keys-verify",
       "kind": "sanitized-trace",
-      "sha256": "5b2cbe0b16ae0f9969c230d4541aa91b26c6382920c8ed8c7be62e7e41be2fc9"
+      "sha256": "15dee02fa25843a18a077577c19ba485d60547b79579a138957e63b07a05af60"
     }
   ]
 }
