@@ -795,6 +795,9 @@ func normalizeCodexInspectionPatch(patch store.ManagerCodexInspectionPatch) (sto
 		if threshold <= 1 {
 			threshold *= 100
 		}
+		if threshold <= 1 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("usedPercentThreshold must be greater than 1 after normalization (values in (0, 0.01] are not supported)")
+		}
 		normalized.UsedPercentThreshold = &threshold
 	}
 	if patch.QuotaWindowMode != nil {

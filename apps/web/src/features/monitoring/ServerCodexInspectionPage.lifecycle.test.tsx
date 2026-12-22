@@ -1578,4 +1578,62 @@ describe('ServerCodexInspectionPage lifecycle controls', () => {
 
     act(() => renderer.unmount());
   });
+
+  it.each(['', '0', '0.01'])(
+    'shows an inline error and blocks patchManagerCodexInspection for usedPercentThreshold=%j',
+    async (invalidThreshold) => {
+      mocks.listRuns.mockResolvedValue({ items: [] });
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <ServerCodexInspectionPage />
+          </MemoryRouter>
+        );
+        await flush();
+      });
+
+      const editButton = renderer.root
+        .findAllByType('button')
+        .find((button) => textContent(button) === 'monitoring.codex_inspection_config_overview_edit');
+      expect(editButton).toBeDefined();
+      await act(async () => {
+        editButton!.props.onClick();
+        await flush();
+      });
+
+      const thresholdInput = renderer.root
+        .findAllByType('input')
+        .find((input) => input.props.id === 'usedPercentThreshold');
+      expect(thresholdInput).toBeDefined();
+      expect(thresholdInput!.props.min).toBe(0.1);
+      await act(async () => {
+        thresholdInput!.props.onChange({ target: { value: invalidThreshold } });
+        await flush();
+      });
+
+      const inlineError = renderer.root.findByProps({ id: 'usedPercentThreshold-error' });
+      expect(textContent(inlineError)).toBe('monitoring.codex_inspection_settings_invalid_threshold');
+      const updatedInput = renderer.root
+        .findAllByType('input')
+        .find((input) => input.props.id === 'usedPercentThreshold');
+      expect(updatedInput!.props['aria-invalid']).toBe(true);
+
+      const saveButton = renderer.root
+        .findAllByType('button')
+        .find((button) => textContent(button) === 'monitoring.server_codex_inspection_save_apply');
+      expect(saveButton).toBeDefined();
+      expect(saveButton!.props.disabled).toBe(true);
+      await act(async () => {
+        saveButton!.props.onClick();
+        await flush();
+      });
+
+      expect(mocks.patchManagerCodexInspection).not.toHaveBeenCalled();
+      expect(mocks.saveManagerConfig).not.toHaveBeenCalled();
+
+      act(() => renderer.unmount());
+    }
+  );
 });

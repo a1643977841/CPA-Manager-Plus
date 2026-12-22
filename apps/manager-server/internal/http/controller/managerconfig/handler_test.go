@@ -1117,6 +1117,65 @@ func TestHandlerPatchCodexInspectionValidationAndBehavior(t *testing.T) {
 		t.Fatalf("concurrent PATCH lost update: %#v", loaded.CodexInspection)
 	}
 
+	// 8. Fractional threshold 0.5 persists as 50 and resolves identically; values in [0, 0.01] return 400 without mutating SQLite.
+	fracRec := sendPatch(`{"codexInspection":{"usedPercentThreshold":0.5}}`, "Bearer "+testutil.AdminKey, "")
+	if fracRec.Code != http.StatusOK {
+		t.Fatalf("fractional threshold 0.5 PATCH = %d %s, want 200", fracRec.Code, fracRec.Body.String())
+	}
+	var fracResp managerconfigservice.Response
+	if err := json.Unmarshal(fracRec.Body.Bytes(), &fracResp); err != nil {
+		t.Fatalf("unmarshal fractional threshold response: %v", err)
+	}
+	if fracResp.Config.CodexInspection.UsedPercentThreshold != 50 {
+		t.Fatalf("fractional threshold response = %v, want 50", fracResp.Config.CodexInspection.UsedPercentThreshold)
+	}
+	var rawAfterFraction string
+	if err := st.SQLDB().QueryRowContext(t.Context(), `select value from settings where key = 'manager_config_v1'`).Scan(&rawAfterFraction); err != nil {
+		t.Fatalf("query raw manager_config_v1: %v", err)
+	}
+	var fracRawDoc struct {
+		CodexInspection map[string]any `json:"codexInspection"`
+	}
+	if err := json.Unmarshal([]byte(rawAfterFraction), &fracRawDoc); err != nil {
+		t.Fatalf("unmarshal raw manager_config_v1: %v", err)
+	}
+	if got := fracRawDoc.CodexInspection["usedPercentThreshold"]; got != float64(50) {
+		t.Fatalf("stored raw usedPercentThreshold = %#v, want 50", got)
+	}
+	if got := model.NormalizeCodexInspectionConfig(fracResp.Config.CodexInspection, model.DefaultCodexInspectionConfig()).UsedPercentThreshold; got != 50 {
+		t.Fatalf("NormalizeCodexInspectionConfig(response) usedPercentThreshold = %v, want 50", got)
+	}
+	storedAfterFraction, ok, err := st.LoadManagerConfig(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("LoadManagerConfig after 0.5 patch: ok=%v err=%v", ok, err)
+	}
+	if got := model.NormalizeCodexInspectionConfig(storedAfterFraction.CodexInspection, model.DefaultCodexInspectionConfig()).UsedPercentThreshold; got != 50 {
+		t.Fatalf("NormalizeCodexInspectionConfig(stored) usedPercentThreshold = %v, want 50", got)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "threshold_zero_no_mutate", body: `{"codexInspection":{"usedPercentThreshold":0}}`},
+		{name: "threshold_0_01_no_mutate", body: `{"codexInspection":{"usedPercentThreshold":0.01}}`},
+		{name: "threshold_0_005_no_mutate", body: `{"codexInspection":{"usedPercentThreshold":0.005}}`},
+		{name: "threshold_0_00005_no_mutate", body: `{"codexInspection":{"usedPercentThreshold":0.00005}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badRec := sendPatch(tc.body, "Bearer "+testutil.AdminKey, "")
+			if badRec.Code != http.StatusBadRequest {
+				t.Fatalf("%s status = %d %s, want 400", tc.name, badRec.Code, badRec.Body.String())
+			}
+			var rawAfterBad string
+			if err := st.SQLDB().QueryRowContext(t.Context(), `select value from settings where key = 'manager_config_v1'`).Scan(&rawAfterBad); err != nil {
+				t.Fatalf("query raw manager_config_v1 after %s: %v", tc.name, err)
+			}
+			if rawAfterBad != rawAfterFraction {
+				t.Fatalf("%s mutated manager_config_v1: got %s want %s", tc.name, rawAfterBad, rawAfterFraction)
+			}
+		})
+	}
+
 	// Auth and encoding guards.
 	if unauth := sendPatch(`{"codexInspection":{"enabled":false}}`, "", ""); unauth.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated PATCH = %d, want 401", unauth.Code)
@@ -1155,6 +1214,9 @@ func TestHandlerPatchCodexInspectionValidationAndBehavior(t *testing.T) {
 		{name: "threshold_over_100", body: `{"codexInspection":{"usedPercentThreshold":999}}`},
 		{name: "threshold_zero", body: `{"codexInspection":{"usedPercentThreshold":0}}`},
 		{name: "threshold_negative", body: `{"codexInspection":{"usedPercentThreshold":-1}}`},
+		{name: "threshold_0_01", body: `{"codexInspection":{"usedPercentThreshold":0.01}}`},
+		{name: "threshold_0_005", body: `{"codexInspection":{"usedPercentThreshold":0.005}}`},
+		{name: "threshold_0_00005", body: `{"codexInspection":{"usedPercentThreshold":0.00005}}`},
 		{name: "quota_window_mode_invalid", body: `{"codexInspection":{"quotaWindowMode":"bogus"}}`},
 		{name: "auto_action_mode_invalid", body: `{"codexInspection":{"autoActionMode":"bogus"}}`},
 		{name: "schedule_mode_invalid", body: `{"codexInspection":{"schedule":{"mode":"cron"}}}`},

@@ -661,7 +661,7 @@ func TestPatchCodexInspectionPreservesUntouchedFieldsAndDoesNotNotifyOrStartColl
 	if res.Config.CodexInspection.Schedule.TimeZone != "" {
 		t.Fatalf("timeZone = %q, want empty", res.Config.CodexInspection.Schedule.TimeZone)
 	}
-	// Fractional threshold in (0, 1] is normalized before persistence so SQLite matches response.
+	// Fractional threshold in (0, 1] with normalized value > 1 is scaled before persistence so SQLite, response, and read-time normalization match.
 	fractionThreshold := 0.5
 	res, err = svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
 		UsedPercentThreshold: &fractionThreshold,
@@ -685,11 +685,30 @@ func TestPatchCodexInspectionPreservesUntouchedFieldsAndDoesNotNotifyOrStartColl
 	if got := rawDoc.CodexInspection["usedPercentThreshold"]; got != float64(50) {
 		t.Fatalf("stored usedPercentThreshold = %#v, want 50", got)
 	}
-	zeroThreshold := 0.0
-	if _, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
-		UsedPercentThreshold: &zeroThreshold,
-	}); err == nil {
-		t.Fatal("expected usedPercentThreshold=0 to fail validation")
+	if got := model.NormalizeCodexInspectionConfig(res.Config.CodexInspection, model.DefaultCodexInspectionConfig()).UsedPercentThreshold; got != 50 {
+		t.Fatalf("NormalizeCodexInspectionConfig(response) usedPercentThreshold = %v, want 50", got)
+	}
+	storedAfterFraction, ok, err := st.LoadManagerConfig(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("LoadManagerConfig after fractional threshold patch: ok=%v err=%v", ok, err)
+	}
+	if got := model.NormalizeCodexInspectionConfig(storedAfterFraction.CodexInspection, model.DefaultCodexInspectionConfig()).UsedPercentThreshold; got != 50 {
+		t.Fatalf("NormalizeCodexInspectionConfig(stored) usedPercentThreshold = %v, want 50", got)
+	}
+	for _, invalidThreshold := range []float64{0, 0.01, 0.005, 0.00005} {
+		val := invalidThreshold
+		if _, err := svc.PatchCodexInspection(t.Context(), store.ManagerCodexInspectionPatch{
+			UsedPercentThreshold: &val,
+		}); err == nil {
+			t.Fatalf("expected usedPercentThreshold=%v to fail validation", invalidThreshold)
+		}
+		var rawAfterInvalid string
+		if err := st.SQLDB().QueryRowContext(t.Context(), `select value from settings where key = 'manager_config_v1'`).Scan(&rawAfterInvalid); err != nil {
+			t.Fatalf("query raw manager_config_v1 after invalid threshold %v: %v", invalidThreshold, err)
+		}
+		if rawAfterInvalid != rawAfterFraction {
+			t.Fatalf("invalid usedPercentThreshold=%v mutated manager_config_v1: got %s want %s", invalidThreshold, rawAfterInvalid, rawAfterFraction)
+		}
 	}
 
 	// Multi-target normalization deduplicates and aligns targetType to targetTypes[0].

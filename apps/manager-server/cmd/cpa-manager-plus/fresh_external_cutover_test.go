@@ -56,33 +56,83 @@ func TestExternalLegacyReplacedWritesAreRefusedLocally(t *testing.T) {
 		if sent := fake.requests.Load() - before; sent != 0 {
 			t.Fatalf("PATCH %s false forwarded %d requests to the user's CPA", resource, sent)
 		}
-		before = fake.requests.Load()
-		codexOff := gatewayRequest(t, app, http.MethodPatch, resource, `{"codexInspection":{"enabled":false,"schedule":{"mode":"interval","intervalMinutes":60,"timePoints":[],"timeZone":""}}}`, "application/json")
-		if codexOff.Code != http.StatusOK {
-			t.Fatalf("PATCH %s codexInspection = %d %s", resource, codexOff.Code, codexOff.Body.String())
-		}
-		if sent := fake.requests.Load() - before; sent != 0 {
-			t.Fatalf("PATCH %s codexInspection forwarded %d requests to the user's CPA", resource, sent)
-		}
-		var codexResp struct {
+		type codexPatchResponse struct {
 			Config struct {
 				CodexInspection struct {
-					Enabled *bool `json:"enabled"`
+					Enabled  *bool `json:"enabled"`
+					Schedule struct {
+						Mode       string   `json:"mode"`
+						TimePoints []string `json:"timePoints"`
+					} `json:"schedule"`
 				} `json:"codexInspection"`
 			} `json:"config"`
 		}
-		if err := json.Unmarshal(codexOff.Body.Bytes(), &codexResp); err != nil {
-			t.Fatalf("unmarshal PATCH %s codexInspection response: %v", resource, err)
+		var startsBefore uint64
+		if app.legacyCollector != nil {
+			startsBefore = app.legacyCollector.StartCount()
 		}
-		if codexResp.Config.CodexInspection.Enabled == nil || *codexResp.Config.CodexInspection.Enabled {
-			t.Fatalf("PATCH %s codexInspection enabled = %v, want false", resource, codexResp.Config.CodexInspection.Enabled)
+		before = fake.requests.Load()
+		codexOn := gatewayRequest(t, app, http.MethodPatch, resource, `{"codexInspection":{"enabled":true,"schedule":{"mode":"time_points","timePoints":["09:30"]}}}`, "application/json")
+		if codexOn.Code != http.StatusOK {
+			t.Fatalf("PATCH %s codexInspection enable = %d %s", resource, codexOn.Code, codexOn.Body.String())
 		}
-		savedCfg, ok, err := app.runtimeSettings.LoadManagerConfig(t.Context())
+		if sent := fake.requests.Load() - before; sent != 0 {
+			t.Fatalf("PATCH %s codexInspection enable forwarded %d requests to the user's CPA", resource, sent)
+		}
+		if app.legacyCollector != nil && app.legacyCollector.StartCount() != startsBefore {
+			t.Fatalf("PATCH %s codexInspection enable restarted collector: got %d want %d", resource, app.legacyCollector.StartCount(), startsBefore)
+		}
+		var codexOnResp codexPatchResponse
+		if err := json.Unmarshal(codexOn.Body.Bytes(), &codexOnResp); err != nil {
+			t.Fatalf("unmarshal PATCH %s codexInspection enable response: %v", resource, err)
+		}
+		if codexOnResp.Config.CodexInspection.Enabled == nil || !*codexOnResp.Config.CodexInspection.Enabled ||
+			codexOnResp.Config.CodexInspection.Schedule.Mode != "time_points" ||
+			len(codexOnResp.Config.CodexInspection.Schedule.TimePoints) != 1 ||
+			codexOnResp.Config.CodexInspection.Schedule.TimePoints[0] != "09:30" {
+			t.Fatalf("PATCH %s codexInspection enable response = %+v, want enabled=true time_points=[09:30]", resource, codexOnResp.Config.CodexInspection)
+		}
+		savedOn, ok, err := app.runtimeSettings.LoadManagerConfig(t.Context())
 		if err != nil || !ok {
-			t.Fatalf("LoadManagerConfig after PATCH %s codexInspection: ok=%v err=%v", resource, ok, err)
+			t.Fatalf("LoadManagerConfig after PATCH %s codexInspection enable: ok=%v err=%v", resource, ok, err)
 		}
-		if savedCfg.CodexInspection.Enabled == nil || *savedCfg.CodexInspection.Enabled {
-			t.Fatalf("persisted codexInspection.enabled after PATCH %s = %v, want false", resource, savedCfg.CodexInspection.Enabled)
+		if savedOn.CodexInspection.Enabled == nil || !*savedOn.CodexInspection.Enabled ||
+			savedOn.CodexInspection.Schedule.Mode != "time_points" ||
+			len(savedOn.CodexInspection.Schedule.TimePoints) != 1 ||
+			savedOn.CodexInspection.Schedule.TimePoints[0] != "09:30" {
+			t.Fatalf("persisted codexInspection after PATCH %s enable = %+v, want enabled=true time_points=[09:30]", resource, savedOn.CodexInspection)
+		}
+
+		before = fake.requests.Load()
+		codexOff := gatewayRequest(t, app, http.MethodPatch, resource, `{"codexInspection":{"enabled":false}}`, "application/json")
+		if codexOff.Code != http.StatusOK {
+			t.Fatalf("PATCH %s codexInspection disable = %d %s", resource, codexOff.Code, codexOff.Body.String())
+		}
+		if sent := fake.requests.Load() - before; sent != 0 {
+			t.Fatalf("PATCH %s codexInspection disable forwarded %d requests to the user's CPA", resource, sent)
+		}
+		if app.legacyCollector != nil && app.legacyCollector.StartCount() != startsBefore {
+			t.Fatalf("PATCH %s codexInspection disable restarted collector: got %d want %d", resource, app.legacyCollector.StartCount(), startsBefore)
+		}
+		var codexOffResp codexPatchResponse
+		if err := json.Unmarshal(codexOff.Body.Bytes(), &codexOffResp); err != nil {
+			t.Fatalf("unmarshal PATCH %s codexInspection disable response: %v", resource, err)
+		}
+		if codexOffResp.Config.CodexInspection.Enabled == nil || *codexOffResp.Config.CodexInspection.Enabled ||
+			codexOffResp.Config.CodexInspection.Schedule.Mode != "time_points" ||
+			len(codexOffResp.Config.CodexInspection.Schedule.TimePoints) != 1 ||
+			codexOffResp.Config.CodexInspection.Schedule.TimePoints[0] != "09:30" {
+			t.Fatalf("PATCH %s codexInspection disable response = %+v, want enabled=false time_points=[09:30]", resource, codexOffResp.Config.CodexInspection)
+		}
+		savedOff, ok, err := app.runtimeSettings.LoadManagerConfig(t.Context())
+		if err != nil || !ok {
+			t.Fatalf("LoadManagerConfig after PATCH %s codexInspection disable: ok=%v err=%v", resource, ok, err)
+		}
+		if savedOff.CodexInspection.Enabled == nil || *savedOff.CodexInspection.Enabled ||
+			savedOff.CodexInspection.Schedule.Mode != "time_points" ||
+			len(savedOff.CodexInspection.Schedule.TimePoints) != 1 ||
+			savedOff.CodexInspection.Schedule.TimePoints[0] != "09:30" {
+			t.Fatalf("persisted codexInspection after PATCH %s disable = %+v, want enabled=false time_points=[09:30]", resource, savedOff.CodexInspection)
 		}
 	}
 }

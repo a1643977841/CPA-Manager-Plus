@@ -1868,36 +1868,86 @@ func TestUpgradeCompletedUsageServiceConfigCollectorFencingAndOversizedPatch(t *
 	}
 
 	// 4. PUT /cpamp/usage-service/config stays refused on External, while
-	// codexInspection PATCH succeeds locally, disables the schedule, hits CPA 0
-	// times, and leaves the collector stopped.
+	// codexInspection PATCH succeeds locally across true -> false transitions,
+	// preserves schedule fields, hits CPA 0 times, and leaves the collector stopped.
 	code, raw = callExt(http.MethodPut, "/ext-console/api/v2/cpamp/usage-service/config", `{"config":{}}`)
 	if code != http.StatusConflict || !strings.Contains(string(raw), externalLegacyWriteReplaced) {
 		t.Fatalf("PUT /cpamp/usage-service/config = %d %s, want 409 %s", code, raw, externalLegacyWriteReplaced)
 	}
 	startsBeforeCodexPatch := collectorSvc.StartCount()
 	hitsBeforeCodexPatch := cpaHits.Load()
-	code, raw = callExt(http.MethodPatch, "/ext-console/api/v2/cpamp/usage-service/config", `{"codexInspection":{"enabled":false,"schedule":{"mode":"interval","intervalMinutes":60,"timePoints":[],"timeZone":""}}}`)
-	if code != http.StatusOK {
-		t.Fatalf("codexInspection PATCH under latched refusal = %d %s, want 200", code, raw)
-	}
-	if got := cpaHits.Load() - hitsBeforeCodexPatch; got != 0 {
-		t.Fatalf("CPA hits during codexInspection PATCH under latched refusal = %d, want 0", got)
-	}
-	if got := collectorSvc.StartCount(); got != startsBeforeCodexPatch {
-		t.Fatalf("collector StartCount after codexInspection PATCH = %d, want %d", got, startsBeforeCodexPatch)
-	}
-	var codexPatchResp struct {
+	type codexPatchResponse struct {
 		Config struct {
 			CodexInspection struct {
-				Enabled *bool `json:"enabled"`
+				Enabled  *bool `json:"enabled"`
+				Schedule struct {
+					Mode       string   `json:"mode"`
+					TimePoints []string `json:"timePoints"`
+				} `json:"schedule"`
 			} `json:"codexInspection"`
 		} `json:"config"`
 	}
-	if err := json.Unmarshal(raw, &codexPatchResp); err != nil {
-		t.Fatalf("unmarshal codexInspection PATCH response: %v", err)
+
+	code, raw = callExt(http.MethodPatch, "/ext-console/api/v2/cpamp/usage-service/config", `{"codexInspection":{"enabled":true,"schedule":{"mode":"time_points","timePoints":["09:30"]}}}`)
+	if code != http.StatusOK {
+		t.Fatalf("codexInspection enable PATCH under latched refusal = %d %s, want 200", code, raw)
 	}
-	if codexPatchResp.Config.CodexInspection.Enabled == nil || *codexPatchResp.Config.CodexInspection.Enabled {
-		t.Fatalf("codexInspection PATCH enabled = %v, want false", codexPatchResp.Config.CodexInspection.Enabled)
+	if got := cpaHits.Load() - hitsBeforeCodexPatch; got != 0 {
+		t.Fatalf("CPA hits during codexInspection enable PATCH under latched refusal = %d, want 0", got)
+	}
+	if got := collectorSvc.StartCount(); got != startsBeforeCodexPatch {
+		t.Fatalf("collector StartCount after codexInspection enable PATCH = %d, want %d", got, startsBeforeCodexPatch)
+	}
+	var codexEnableResp codexPatchResponse
+	if err := json.Unmarshal(raw, &codexEnableResp); err != nil {
+		t.Fatalf("unmarshal codexInspection enable PATCH response: %v", err)
+	}
+	if codexEnableResp.Config.CodexInspection.Enabled == nil || !*codexEnableResp.Config.CodexInspection.Enabled ||
+		codexEnableResp.Config.CodexInspection.Schedule.Mode != "time_points" ||
+		len(codexEnableResp.Config.CodexInspection.Schedule.TimePoints) != 1 ||
+		codexEnableResp.Config.CodexInspection.Schedule.TimePoints[0] != "09:30" {
+		t.Fatalf("unexpected codexInspection enable PATCH response: %+v", codexEnableResp.Config.CodexInspection)
+	}
+	savedEnabled, ok, err := st.LoadManagerConfig(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("LoadManagerConfig after codexInspection enable PATCH: ok=%v err=%v", ok, err)
+	}
+	if savedEnabled.CodexInspection.Enabled == nil || !*savedEnabled.CodexInspection.Enabled ||
+		savedEnabled.CodexInspection.Schedule.Mode != "time_points" ||
+		len(savedEnabled.CodexInspection.Schedule.TimePoints) != 1 ||
+		savedEnabled.CodexInspection.Schedule.TimePoints[0] != "09:30" {
+		t.Fatalf("persisted codexInspection after enable PATCH = %+v, want enabled=true time_points=[09:30]", savedEnabled.CodexInspection)
+	}
+
+	code, raw = callExt(http.MethodPatch, "/ext-console/api/v2/cpamp/usage-service/config", `{"codexInspection":{"enabled":false}}`)
+	if code != http.StatusOK {
+		t.Fatalf("codexInspection disable PATCH under latched refusal = %d %s, want 200", code, raw)
+	}
+	if got := cpaHits.Load() - hitsBeforeCodexPatch; got != 0 {
+		t.Fatalf("CPA hits during codexInspection disable PATCH under latched refusal = %d, want 0", got)
+	}
+	if got := collectorSvc.StartCount(); got != startsBeforeCodexPatch {
+		t.Fatalf("collector StartCount after codexInspection disable PATCH = %d, want %d", got, startsBeforeCodexPatch)
+	}
+	var codexDisableResp codexPatchResponse
+	if err := json.Unmarshal(raw, &codexDisableResp); err != nil {
+		t.Fatalf("unmarshal codexInspection disable PATCH response: %v", err)
+	}
+	if codexDisableResp.Config.CodexInspection.Enabled == nil || *codexDisableResp.Config.CodexInspection.Enabled ||
+		codexDisableResp.Config.CodexInspection.Schedule.Mode != "time_points" ||
+		len(codexDisableResp.Config.CodexInspection.Schedule.TimePoints) != 1 ||
+		codexDisableResp.Config.CodexInspection.Schedule.TimePoints[0] != "09:30" {
+		t.Fatalf("unexpected codexInspection disable PATCH response: %+v", codexDisableResp.Config.CodexInspection)
+	}
+	savedDisabled, ok, err := st.LoadManagerConfig(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("LoadManagerConfig after codexInspection disable PATCH: ok=%v err=%v", ok, err)
+	}
+	if savedDisabled.CodexInspection.Enabled == nil || *savedDisabled.CodexInspection.Enabled ||
+		savedDisabled.CodexInspection.Schedule.Mode != "time_points" ||
+		len(savedDisabled.CodexInspection.Schedule.TimePoints) != 1 ||
+		savedDisabled.CodexInspection.Schedule.TimePoints[0] != "09:30" {
+		t.Fatalf("persisted codexInspection after disable PATCH = %+v, want enabled=false time_points=[09:30]", savedDisabled.CodexInspection)
 	}
 }
 
