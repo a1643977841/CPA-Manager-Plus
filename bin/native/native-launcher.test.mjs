@@ -9234,5 +9234,143 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
         chmodSync(envPath, 0o600);
       }
     }
+
+    // 4. Unit CPAMP_HOME mismatch discards default unit env unless --service-name/--unit-dir is explicit.
+    const otherHomeDir = path.join(baseDir, 'other-home');
+    const otherBinDir = path.join(otherHomeDir, 'bin');
+    mkdirSync(otherBinDir, { recursive: true });
+    copyFileSync(stubCpamp, path.join(otherBinDir, 'cpamp'));
+    chmodSync(path.join(otherBinDir, 'cpamp'), 0o755);
+    const isoUnitDir = path.join(baseDir, 'systemd-iso');
+    mkdirSync(isoUnitDir, { recursive: true });
+    writeFileSync(
+      path.join(isoUnitDir, 'cpamp.service'),
+      [
+        '[Service]',
+        `Environment="CPAMP_HOME=${homeDir}"`,
+        `Environment="USAGE_DB_PATH=${path.join(baseDir, 'other-unit.sqlite')}"`,
+        'Environment="CPAMP_INGRESS_CONTROL_ADDR=127.0.0.1:18391"',
+        '',
+      ].join('\n')
+    );
+    const mismatchRes = spawnSync('bash', [ctl, 'access', 'show', `--home=${otherHomeDir}`], {
+      env: { ...cleanEnv, CPAMP_SYSTEMD_DIR: isoUnitDir },
+      encoding: 'utf8',
+    });
+    assert.equal(mismatchRes.status, 0, `mismatch stderr: ${mismatchRes.stderr}`);
+    const mismatchDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(mismatchDump.USAGE_DB_PATH, path.join(otherHomeDir, 'data/usage.sqlite'));
+    assert.equal(mismatchDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18320');
+    assert.equal(mismatchDump.CPAMP_INGRESS_CONTROL_ADDR, '');
+
+    // Matching CPAMP_HOME on default unit retains unit settings (with =joined --home=...).
+    const matchHomeEnv = path.join(homeDir, 'cpamp.env');
+    rmSync(matchHomeEnv, { force: true });
+    const matchRes = spawnSync('bash', [ctl, 'access', 'show', `--home=${homeDir}/`], {
+      env: { ...cleanEnv, CPAMP_SYSTEMD_DIR: isoUnitDir },
+      encoding: 'utf8',
+    });
+    assert.equal(matchRes.status, 0, `match stderr: ${matchRes.stderr}`);
+    const matchDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(matchDump.USAGE_DB_PATH, path.join(baseDir, 'other-unit.sqlite'));
+    assert.equal(matchDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18391');
+
+    // Explicit --service-name= / --unit-dir= keeps unit settings even when CPAMP_HOME differs.
+    const explicitSvcRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', `--home=${otherHomeDir}`, '--service-name=cpamp.service'],
+      { env: { ...cleanEnv, CPAMP_SYSTEMD_DIR: isoUnitDir }, encoding: 'utf8' }
+    );
+    assert.equal(explicitSvcRes.status, 0, `explicit svc stderr: ${explicitSvcRes.stderr}`);
+    const explicitSvcDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(explicitSvcDump.USAGE_DB_PATH, path.join(baseDir, 'other-unit.sqlite'));
+    assert.equal(explicitSvcDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18391');
+
+    const explicitUnitDirRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', `--home=${otherHomeDir}`, `--unit-dir=${isoUnitDir}`],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.equal(explicitUnitDirRes.status, 0, `explicit unit-dir stderr: ${explicitUnitDirRes.stderr}`);
+    const explicitUnitDirDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(explicitUnitDirDump.USAGE_DB_PATH, path.join(baseDir, 'other-unit.sqlite'));
+    assert.equal(explicitUnitDirDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18391');
+
+    // Empty values after = fail closed.
+    for (const emptyFlag of ['--home=', '--service-name=', '--unit-dir=']) {
+      const emptyRes = spawnSync('bash', [ctl, 'access', 'show', emptyFlag], {
+        env: cleanEnv,
+        encoding: 'utf8',
+      });
+      assert.notEqual(emptyRes.status, 0, `expected failure for ${emptyFlag}`);
+      assert.match(emptyRes.stderr, /Missing value/);
+    }
+
+    // 5. Caller USAGE_DATA_DIR / CPAMP_DATA_DIR derives <dir>/usage.sqlite instead of falling back to unit USAGE_DB_PATH.
+    const overrideDataDir = path.join(baseDir, 'override-data');
+    const dataDirRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', `--home=${otherHomeDir}`, `--unit-dir=${isoUnitDir}`],
+      { env: { ...cleanEnv, USAGE_DATA_DIR: `${overrideDataDir}/` }, encoding: 'utf8' }
+    );
+    assert.equal(dataDirRes.status, 0, `data dir stderr: ${dataDirRes.stderr}`);
+    const dataDirDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(dataDirDump.USAGE_DATA_DIR, `${overrideDataDir}/`);
+    assert.equal(dataDirDump.USAGE_DB_PATH, path.join(overrideDataDir, 'usage.sqlite'));
+
+    // 6. Whitespace-only control addr falls back cleanly and ambient caller token is not forwarded to default loopback.
+    const wsRes = spawnSync('bash', [ctl, 'access', 'show', `--home=${otherHomeDir}`], {
+      env: {
+        ...cleanEnv,
+        CPAMP_SYSTEMD_DIR: isoUnitDir,
+        CPAMP_INGRESS_CONTROL_ADDR: '   ',
+        CPAMP_INGRESS_CONTROL_TOKEN: 'ambient-secret-token',
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(wsRes.status, 0, `ws stderr: ${wsRes.stderr}`);
+    const wsDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(wsDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18320');
+    assert.equal(wsDump.CPAMP_INGRESS_CONTROL_ADDR, '');
+    assert.equal(wsDump.CPAMP_INGRESS_CONTROL_TOKEN, '');
+
+    // cpamp.env token IS forwarded even when control target uses default loopback.
+    writeFileSync(
+      path.join(otherHomeDir, 'cpamp.env'),
+      'CPAMP_INGRESS_CONTROL_TOKEN=instance-env-token\n',
+      { mode: 0o600 }
+    );
+    const envTokRes = spawnSync('bash', [ctl, 'access', 'show', `--home=${otherHomeDir}`], {
+      env: {
+        ...cleanEnv,
+        CPAMP_SYSTEMD_DIR: isoUnitDir,
+        CPAMP_INGRESS_CONTROL_ADDR: '   ',
+        CPAMP_INGRESS_CONTROL_TOKEN: 'ambient-secret-token',
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(envTokRes.status, 0, `envTok stderr: ${envTokRes.stderr}`);
+    const envTokDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(envTokDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18320');
+    assert.equal(envTokDump.CPAMP_INGRESS_CONTROL_TOKEN, 'instance-env-token');
+
+    // Whitespace-only caller addr falls through to configured unit addr and allows caller token.
+    const wsFallthroughRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', `--home=${otherHomeDir}`, `--unit-dir=${isoUnitDir}`],
+      {
+        env: {
+          ...cleanEnv,
+          CPAMP_INGRESS_CONTROL_ADDR: '   ',
+          CPAMP_INGRESS_CONTROL_TOKEN: 'caller-configured-token',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(wsFallthroughRes.status, 0, `wsFallthrough stderr: ${wsFallthroughRes.stderr}`);
+    const wsFallthroughDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18391');
+    assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_ADDR, '127.0.0.1:18391');
+    assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_TOKEN, 'caller-configured-token');
   });
 });

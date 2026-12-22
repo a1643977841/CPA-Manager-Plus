@@ -2181,6 +2181,125 @@ exit 0
     assert.match(envConfirmRes.stdout, /server_name proxy\.example\.com;/);
     assert.match(envConfirmRes.stdout, /proxy_pass http:\/\/127\.0\.0\.1:19444;/);
 
+    // 4b. Existing cpamp.env HTTP_ADDR wins in summary/Nginx even when caller env sets HTTP_ADDR or CPAMP_INGRESS_ADDR.
+    const envOverrideDryRes = spawnSync(
+      'bash',
+      [
+        path.join(envHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        envHome,
+        '--state-dir',
+        path.join(baseDir, 'state-env-http-override'),
+        '--unit-dir',
+        envUnitDir,
+      ],
+      {
+        env: {
+          ...envClean,
+          CPAMP_SYSTEMCTL_BIN: envCtl.binPath,
+          HTTP_ADDR: '0.0.0.0:19999',
+          CPAMP_INGRESS_ADDR: '0.0.0.0:19998',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(envOverrideDryRes.status, 0, `env override dry stderr: ${envOverrideDryRes.stderr}`);
+    assert.match(envOverrideDryRes.stdout, /Listen addr:\s+127\.0\.0\.1:19444/);
+
+    const envOverrideHome = path.join(baseDir, 'v2-env-http-override');
+    createV2TargetOrBundle(envOverrideHome, { cpampLog: path.join(baseDir, 'cpamp-env-http-ov.log') });
+    writeFileSync(
+      path.join(envOverrideHome, 'cpamp.env'),
+      'CPAMP_PUBLIC_ORIGIN=HTTPS://proxy.example.com:8443/\nHTTP_ADDR=127.0.0.1:19444\n',
+      { mode: 0o600 }
+    );
+    const envOverrideUnitDir = path.join(baseDir, 'systemd-env-http-ov');
+    mkdirSync(envOverrideUnitDir, { recursive: true });
+    const envOverrideCtl = createMockSystemctl(path.join(baseDir, 'ctl-env-http-ov'), {});
+    const envOverrideConfirmRes = spawnSync(
+      'bash',
+      [
+        path.join(envOverrideHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        envOverrideHome,
+        '--state-dir',
+        path.join(baseDir, 'state-env-http-ov'),
+        '--unit-dir',
+        envOverrideUnitDir,
+        '--confirm',
+      ],
+      {
+        env: {
+          ...envClean,
+          CPAMP_SYSTEMCTL_BIN: envOverrideCtl.binPath,
+          HTTP_ADDR: '0.0.0.0:19999',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(envOverrideConfirmRes.status, 0, `env override confirm stderr: ${envOverrideConfirmRes.stderr}`);
+    assert.match(envOverrideConfirmRes.stdout, /Listen address: 127\.0\.0\.1:19444/);
+    assert.match(envOverrideConfirmRes.stdout, /proxy_pass http:\/\/127\.0\.0\.1:19444;/);
+
+    // 4c. Symlinked target cpamp.env fails closed before stopping 1.x Manager.
+    const symEnvHome = path.join(baseDir, 'v2-sym-env');
+    createV2TargetOrBundle(symEnvHome, { cpampLog: path.join(baseDir, 'cpamp-sym-env.log') });
+    const symTargetFile = path.join(baseDir, 'sym-env-target');
+    writeFileSync(symTargetFile, 'HTTP_ADDR=127.0.0.1:19555\n', { mode: 0o600 });
+    symlinkSync(symTargetFile, path.join(symEnvHome, 'cpamp.env'));
+    const symCtl = createMockSystemctl(path.join(baseDir, 'ctl-sym-env'), {
+      'cpa-manager-plus.service': { loaded: true, active: true, substate: 'running', enabled: true },
+    });
+    const symUnitDir = path.join(baseDir, 'systemd-sym-env');
+    mkdirSync(symUnitDir, { recursive: true });
+    const symDryRes = spawnSync(
+      'bash',
+      [
+        path.join(symEnvHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        symEnvHome,
+        '--state-dir',
+        path.join(baseDir, 'state-sym-env'),
+        '--unit-dir',
+        symUnitDir,
+      ],
+      { env: { ...envClean, CPAMP_SYSTEMCTL_BIN: symCtl.binPath }, encoding: 'utf8' }
+    );
+    assert.notEqual(symDryRes.status, 0);
+    assert.match(symDryRes.stderr, /Refusing symlinked cpamp\.env/);
+    const symConfirmRes = spawnSync(
+      'bash',
+      [
+        path.join(symEnvHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        symEnvHome,
+        '--state-dir',
+        path.join(baseDir, 'state-sym-env'),
+        '--unit-dir',
+        symUnitDir,
+        '--http-addr',
+        '127.0.0.1:19555',
+        '--confirm',
+      ],
+      { env: { ...envClean, CPAMP_SYSTEMCTL_BIN: symCtl.binPath }, encoding: 'utf8' }
+    );
+    assert.notEqual(symConfirmRes.status, 0);
+    assert.match(symConfirmRes.stderr, /Refusing symlinked cpamp\.env/);
+    assert.equal(symCtl.readState()['cpa-manager-plus.service'].active, true);
+    assert.equal(symCtl.readLog().filter((line) => line.startsWith('stop ')).length, 0);
+
     // 5. IPv6 literal origin emits server_name _; and listen [::] note in Nginx snippet.
     const ipv6Home = path.join(baseDir, 'v2-ipv6');
     createV2TargetOrBundle(ipv6Home, { cpampLog: path.join(baseDir, 'cpamp-ipv6.log') });
@@ -2643,5 +2762,198 @@ exit 0
     );
     assert.notEqual(badVerRbRes.status, 0);
     assert.match(badVerRbRes.stderr, /Unsupported 1\.x CPA release|Invalid 1\.x CPA release/);
+  });
+
+  it('handles non-boolean --from-cpa-service enablement, masked units, and partial rollback failures', () => {
+    const baseDir = makeTempDir('cpamp-mig-cpa-states-');
+    const { fromHome } = createV1Home(baseDir, { withCpa: true });
+    const baseEnv = {
+      ...process.env,
+      CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+    };
+
+    const createCustomCtl = (label, stateMode) => {
+      const mock = createMockSystemctl(path.join(baseDir, `ctl-${label}`), {
+        'cpa-manager-plus.service': { loaded: true, active: true, substate: 'running', enabled: true },
+        'cli-proxy-api.service': { loaded: true, active: true, substate: 'running', enabled: false },
+      });
+      const wrapper = path.join(baseDir, `ctl-wrap-${label}`);
+      writeFileSync(
+        wrapper,
+        [
+          '#!/usr/bin/env bash',
+          'cmd="${1:-}"',
+          'unit="${2:-}"',
+          `if [ "${stateMode}" = "masked" ] && [ "\${cmd}" = "show" ] && [ "\${@: -1}" = "cli-proxy-api.service" ]; then`,
+          '  if printf "%s\\n" "$@" | grep -qx -- "--value"; then',
+          '    printf "masked\\ninactive\\ndead\\n"',
+          '  else',
+          '    printf "LoadState=masked\\nActiveState=inactive\\nSubState=dead\\n"',
+          '  fi',
+          '  exit 0',
+          'fi',
+          `if { [ "${stateMode}" = "static" ] || [ "${stateMode}" = "generated" ]; } && [ "\${cmd}" = "is-enabled" ] && [ "\${unit}" = "cli-proxy-api.service" ]; then`,
+          `  printf "%s\\n" "${stateMode}"`,
+          '  exit 0',
+          'fi',
+          `if [ "${stateMode}" = "cpa-start-fail" ] && [ "\${cmd}" = "start" ] && [ "\${unit}" = "cli-proxy-api.service" ]; then`,
+          '  echo "simulated cpa start failure" >&2',
+          '  exit 1',
+          'fi',
+          `exec ${JSON.stringify(mock.binPath)} "$@"`,
+          '',
+        ].join('\n'),
+        { mode: 0o755 }
+      );
+      chmodSync(wrapper, 0o755);
+      return { mock, binPath: wrapper };
+    };
+
+    // 1. LoadState=masked rejects before stopping 1.x Manager.
+    const maskedV2 = path.join(baseDir, 'v2-masked');
+    createV2TargetOrBundle(maskedV2, { cpampLog: path.join(baseDir, 'cpamp-masked.log') });
+    const maskedUnitDir = path.join(baseDir, 'systemd-masked');
+    mkdirSync(maskedUnitDir, { recursive: true });
+    const maskedCtl = createCustomCtl('masked', 'masked');
+    const maskedRes = spawnSync(
+      'bash',
+      [
+        path.join(maskedV2, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--from-cpa-service',
+        'cli-proxy-api.service',
+        '--home',
+        maskedV2,
+        '--state-dir',
+        path.join(baseDir, 'state-masked'),
+        '--unit-dir',
+        maskedUnitDir,
+        '--confirm',
+      ],
+      { env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: maskedCtl.binPath }, encoding: 'utf8' }
+    );
+    assert.notEqual(maskedRes.status, 0);
+    assert.match(maskedRes.stderr, /masked.*LoadState=masked/);
+    assert.equal(maskedCtl.mock.readState()['cpa-manager-plus.service'].active, true);
+    assert.equal(maskedCtl.mock.readLog().filter((line) => line.startsWith('stop ')).length, 0);
+
+    // 2. static / generated enablement records enabled=false and skips systemctl enable on rollback.
+    for (const mode of ['static', 'generated']) {
+      const v2Home = path.join(baseDir, `v2-${mode}`);
+      createV2TargetOrBundle(v2Home, { cpampLog: path.join(baseDir, `cpamp-${mode}.log`) });
+      const unitDir = path.join(baseDir, `systemd-${mode}`);
+      const stateDir = path.join(baseDir, `state-${mode}`);
+      mkdirSync(unitDir, { recursive: true });
+      const ctl = createCustomCtl(mode, mode);
+
+      const dryRes = spawnSync(
+        'bash',
+        [
+          path.join(v2Home, 'cpampctl'),
+          'migrate-from-v1',
+          '--from-home',
+          fromHome,
+          '--from-cpa-service',
+          'cli-proxy-api.service',
+          '--home',
+          v2Home,
+          '--state-dir',
+          stateDir,
+          '--unit-dir',
+          unitDir,
+        ],
+        { env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: ctl.binPath }, encoding: 'utf8' }
+      );
+      assert.equal(dryRes.status, 0, `${mode} dry stderr: ${dryRes.stderr}`);
+      assert.match(
+        dryRes.stdout,
+        /1\.x CPA service:\s+cli-proxy-api\.service \(active=true, enabled=false\)/
+      );
+
+      const confirmRes = spawnSync(
+        'bash',
+        [
+          path.join(v2Home, 'cpampctl'),
+          'migrate-from-v1',
+          '--from-home',
+          fromHome,
+          '--from-cpa-service',
+          'cli-proxy-api.service',
+          '--home',
+          v2Home,
+          '--state-dir',
+          stateDir,
+          '--unit-dir',
+          unitDir,
+          '--confirm',
+        ],
+        { env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: ctl.binPath }, encoding: 'utf8' }
+      );
+      assert.equal(confirmRes.status, 0, `${mode} confirm stderr: ${confirmRes.stderr}`);
+      assert.match(
+        readFileSync(path.join(stateDir, 'manifest'), 'utf8'),
+        /^from_cpa_service_was_enabled\tfalse$/m
+      );
+
+      const rbStart = ctl.mock.readLog().length;
+      const rbRes = spawnSync(
+        'bash',
+        [path.join(v2Home, 'cpampctl'), 'migrate-from-v1', '--state-dir', stateDir, '--rollback'],
+        { env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: ctl.binPath }, encoding: 'utf8' }
+      );
+      assert.equal(rbRes.status, 0, `${mode} rb stderr: ${rbRes.stderr}`);
+      const rbOps = ctl.mock
+        .readLog()
+        .slice(rbStart)
+        .filter((line) => line.startsWith('enable ') || line.startsWith('start '));
+      assert.deepEqual(rbOps, [
+        'start cli-proxy-api.service',
+        'enable cpa-manager-plus.service',
+        'start cpa-manager-plus.service',
+      ]);
+    }
+
+    // 3. Failure restoring --from-cpa-service still restores --from-service before exiting non-zero.
+    const rbFailV2 = path.join(baseDir, 'v2-rb-fail');
+    createV2TargetOrBundle(rbFailV2, { cpampLog: path.join(baseDir, 'cpamp-rb-fail.log') });
+    const rbFailUnitDir = path.join(baseDir, 'systemd-rb-fail');
+    const rbFailStateDir = path.join(baseDir, 'state-rb-fail');
+    mkdirSync(rbFailUnitDir, { recursive: true });
+    const rbFailCtl = createCustomCtl('cpa-start-fail', 'cpa-start-fail');
+    const fullRes = spawnSync(
+      'bash',
+      [
+        path.join(rbFailV2, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--from-cpa-service',
+        'cli-proxy-api.service',
+        '--home',
+        rbFailV2,
+        '--state-dir',
+        rbFailStateDir,
+        '--unit-dir',
+        rbFailUnitDir,
+        '--confirm',
+      ],
+      { env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: rbFailCtl.binPath }, encoding: 'utf8' }
+    );
+    assert.equal(fullRes.status, 0, `rb-fail setup stderr: ${fullRes.stderr}`);
+
+    const rbFailRes = spawnSync(
+      'bash',
+      [path.join(rbFailV2, 'cpampctl'), 'migrate-from-v1', '--state-dir', rbFailStateDir, '--rollback'],
+      { env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: rbFailCtl.binPath }, encoding: 'utf8' }
+    );
+    assert.notEqual(rbFailRes.status, 0);
+    assert.match(rbFailRes.stderr, /failed to start cli-proxy-api\.service/);
+    assert.match(rbFailRes.stderr, /Rollback incomplete/);
+    assert.equal(rbFailCtl.mock.readState()['cpa-manager-plus.service'].active, true);
+    assert.equal(rbFailCtl.mock.readState()['cpa-manager-plus.service'].enabled, true);
+    assert.equal(rbFailCtl.mock.readState()['cpamp.service'].active, false);
+    assert.match(readFileSync(path.join(rbFailStateDir, 'manifest'), 'utf8'), /^phase\tdeployed$/m);
   });
 });

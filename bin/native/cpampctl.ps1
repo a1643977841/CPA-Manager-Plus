@@ -1321,6 +1321,9 @@ function Invoke-MigrateFromV1 {
   $fromCpaDir = $null
   $externalCpaUrl = $null
   $scratchDir = $null
+  $hasFromCpaVersion = $false
+  $hasFromCpaService = $false
+  $hasHttpAddr = $false
   $dryRun = $false
   $confirm = $false
 
@@ -1333,6 +1336,26 @@ function Invoke-MigrateFromV1 {
       '--from-cpa-dir' {
         if ($i + 1 -ge $Options.Count) { throw 'Missing value for --from-cpa-dir' }
         $fromCpaDir = $Options[++$i]
+      }
+      '--from-cpa-version' {
+        if ($i + 1 -ge $Options.Count) { throw 'Missing value for --from-cpa-version' }
+        $null = $Options[++$i]
+        $hasFromCpaVersion = $true
+      }
+      '--cpa-version' {
+        if ($i + 1 -ge $Options.Count) { throw 'Missing value for --cpa-version' }
+        $null = $Options[++$i]
+        $hasFromCpaVersion = $true
+      }
+      '--from-cpa-service' {
+        if ($i + 1 -ge $Options.Count) { throw 'Missing value for --from-cpa-service' }
+        $null = $Options[++$i]
+        $hasFromCpaService = $true
+      }
+      '--http-addr' {
+        if ($i + 1 -ge $Options.Count) { throw 'Missing value for --http-addr' }
+        $null = $Options[++$i]
+        $hasHttpAddr = $true
       }
       '--external-cpa-url' {
         if ($i + 1 -ge $Options.Count) { throw 'Missing value for --external-cpa-url' }
@@ -1357,8 +1380,17 @@ function Invoke-MigrateFromV1 {
   if ($fromCpaDir) {
     throw '--from-cpa-dir is not supported by Windows migrate-from-v1: Windows migrate-from-v1 currently migrates 1.x Manager data only.'
   }
+  if ($hasFromCpaVersion) {
+    throw '--from-cpa-version / --cpa-version is not supported by Windows migrate-from-v1: Windows migrate-from-v1 currently migrates 1.x Manager data only.'
+  }
+  if ($hasFromCpaService) {
+    throw '--from-cpa-service is not supported by Windows migrate-from-v1: Windows migrate-from-v1 currently migrates 1.x Manager data only.'
+  }
   if ($externalCpaUrl) {
     throw '--external-cpa-url is not supported by Windows migrate-from-v1: Windows migrate-from-v1 currently migrates 1.x Manager data only.'
+  }
+  if ($hasHttpAddr) {
+    throw '--http-addr is not supported by Windows migrate-from-v1: configure HTTP_ADDR in cpamp.env instead.'
   }
   if ($dryRun -and $confirm) {
     throw '--dry-run and --confirm cannot be combined.'

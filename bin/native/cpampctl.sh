@@ -1720,6 +1720,7 @@ _read_unit_env_kv() {
 }
 
 _acc_unit_USAGE_DB_PATH=""
+_acc_unit_CPAMP_HOME=""
 _acc_unit_USAGE_DATA_DIR=""
 _acc_unit_CPAMP_DATA_DIR=""
 _acc_unit_CPAMP_INGRESS_CONTROL_ADDR=""
@@ -1734,6 +1735,7 @@ _acc_file_CPAMP_INGRESS_CONTROL_TOKEN=""
 
 _access_capture_unit_env() {
   case "$1" in
+    CPAMP_HOME) _acc_unit_CPAMP_HOME="$2" ;;
     USAGE_DB_PATH) _acc_unit_USAGE_DB_PATH="$2" ;;
     USAGE_DATA_DIR) _acc_unit_USAGE_DATA_DIR="$2" ;;
     CPAMP_DATA_DIR) _acc_unit_CPAMP_DATA_DIR="$2" ;;
@@ -1794,6 +1796,9 @@ access_app() {
   local target_home="${home_dir}"
   local service_name="${CPAMP_SERVICE_NAME:-cpamp.service}"
   local unit_dir="${CPAMP_SYSTEMD_DIR:-/etc/systemd/system}"
+  local service_name_explicit=0
+  local unit_dir_explicit=0
+  local opt_val=""
   local passthrough_args=()
 
   while [ "$#" -gt 0 ]; do
@@ -1804,18 +1809,43 @@ access_app() {
         ;;
       --home)
         [ "$#" -ge 2 ] || { echo "Missing value for --home" >&2; exit 1; }
+        [ -n "$2" ] || { echo "Missing value for --home" >&2; exit 1; }
         target_home="$(resolve_path "$2")"
         shift 2
         ;;
+      --home=*)
+        opt_val="${1#--home=}"
+        [ -n "${opt_val}" ] || { echo "Missing value for --home" >&2; exit 1; }
+        target_home="$(resolve_path "${opt_val}")"
+        shift
+        ;;
       --service-name)
         [ "$#" -ge 2 ] || { echo "Missing value for --service-name" >&2; exit 1; }
+        [ -n "$2" ] || { echo "Missing value for --service-name" >&2; exit 1; }
         service_name="$2"
+        service_name_explicit=1
         shift 2
+        ;;
+      --service-name=*)
+        opt_val="${1#--service-name=}"
+        [ -n "${opt_val}" ] || { echo "Missing value for --service-name" >&2; exit 1; }
+        service_name="${opt_val}"
+        service_name_explicit=1
+        shift
         ;;
       --unit-dir)
         [ "$#" -ge 2 ] || { echo "Missing value for --unit-dir" >&2; exit 1; }
+        [ -n "$2" ] || { echo "Missing value for --unit-dir" >&2; exit 1; }
         unit_dir="$2"
+        unit_dir_explicit=1
         shift 2
+        ;;
+      --unit-dir=*)
+        opt_val="${1#--unit-dir=}"
+        [ -n "${opt_val}" ] || { echo "Missing value for --unit-dir" >&2; exit 1; }
+        unit_dir="${opt_val}"
+        unit_dir_explicit=1
+        shift
         ;;
       --)
         shift
@@ -1848,6 +1878,7 @@ access_app() {
   fi
 
   _acc_unit_USAGE_DB_PATH=""
+  _acc_unit_CPAMP_HOME=""
   _acc_unit_USAGE_DATA_DIR=""
   _acc_unit_CPAMP_DATA_DIR=""
   _acc_unit_CPAMP_INGRESS_CONTROL_ADDR=""
@@ -1863,6 +1894,28 @@ access_app() {
   local unit_path="${unit_dir}/${service_name}"
   if [ ! -L "${unit_path}" ] && [ -f "${unit_path}" ] && [ -r "${unit_path}" ]; then
     _read_unit_env_kv "${unit_path}" "_access_capture_unit_env"
+  fi
+  local unit_home_trimmed="" canon_unit_home="" canon_target_home=""
+  if [ "${service_name_explicit}" -eq 0 ] && [ "${unit_dir_explicit}" -eq 0 ] && [ -n "${_acc_unit_CPAMP_HOME}" ]; then
+    unit_home_trimmed="$(_trim_ws "${_acc_unit_CPAMP_HOME}")"
+    if [ -n "${unit_home_trimmed}" ]; then
+      canon_unit_home="$(resolve_path "${unit_home_trimmed}")"
+      while [ "${canon_unit_home}" != "/" ] && [ "${canon_unit_home%/}" != "${canon_unit_home}" ]; do
+        canon_unit_home="${canon_unit_home%/}"
+      done
+      canon_target_home="$(resolve_path "${target_home}")"
+      while [ "${canon_target_home}" != "/" ] && [ "${canon_target_home%/}" != "${canon_target_home}" ]; do
+        canon_target_home="${canon_target_home%/}"
+      done
+      if [ "${canon_unit_home}" != "${canon_target_home}" ]; then
+        _acc_unit_CPAMP_HOME=""
+        _acc_unit_USAGE_DB_PATH=""
+        _acc_unit_USAGE_DATA_DIR=""
+        _acc_unit_CPAMP_DATA_DIR=""
+        _acc_unit_CPAMP_INGRESS_CONTROL_ADDR=""
+        _acc_unit_CPAMP_INGRESS_CONTROL_URL=""
+      fi
+    fi
   fi
 
   local env_file="${target_home}/cpamp.env"
@@ -1882,53 +1935,92 @@ access_app() {
     _parse_env_file_kv "${env_file}" "_access_capture_file_env"
   fi
 
-  local resolved_data_dir=""
+  local caller_data_dir="" env_data_dir="" unit_data_dir=""
   if [ -n "${USAGE_DATA_DIR:-}" ]; then
-    resolved_data_dir="${USAGE_DATA_DIR}"
+    caller_data_dir="${USAGE_DATA_DIR}"
   elif [ -n "${CPAMP_DATA_DIR:-}" ]; then
-    resolved_data_dir="${CPAMP_DATA_DIR}"
-  elif [ -n "${_acc_file_USAGE_DATA_DIR}" ]; then
-    resolved_data_dir="${_acc_file_USAGE_DATA_DIR}"
+    caller_data_dir="${CPAMP_DATA_DIR}"
+  fi
+  if [ -n "${_acc_file_USAGE_DATA_DIR}" ]; then
+    env_data_dir="${_acc_file_USAGE_DATA_DIR}"
   elif [ -n "${_acc_file_CPAMP_DATA_DIR}" ]; then
-    resolved_data_dir="${_acc_file_CPAMP_DATA_DIR}"
-  elif [ -n "${_acc_unit_USAGE_DATA_DIR}" ]; then
-    resolved_data_dir="${_acc_unit_USAGE_DATA_DIR}"
+    env_data_dir="${_acc_file_CPAMP_DATA_DIR}"
+  fi
+  if [ -n "${_acc_unit_USAGE_DATA_DIR}" ]; then
+    unit_data_dir="${_acc_unit_USAGE_DATA_DIR}"
   elif [ -n "${_acc_unit_CPAMP_DATA_DIR}" ]; then
-    resolved_data_dir="${_acc_unit_CPAMP_DATA_DIR}"
+    unit_data_dir="${_acc_unit_CPAMP_DATA_DIR}"
+  fi
+
+  local resolved_data_dir=""
+  if [ -n "${caller_data_dir}" ]; then
+    resolved_data_dir="${caller_data_dir}"
+  elif [ -n "${env_data_dir}" ]; then
+    resolved_data_dir="${env_data_dir}"
+  elif [ -n "${unit_data_dir}" ]; then
+    resolved_data_dir="${unit_data_dir}"
   else
-    resolved_data_dir="${target_home}/data"
+    resolved_data_dir="${target_home%/}/data"
   fi
 
   local resolved_db_path=""
   if [ -n "${USAGE_DB_PATH:-}" ]; then
     resolved_db_path="${USAGE_DB_PATH}"
+  elif [ -n "${caller_data_dir}" ]; then
+    resolved_db_path="${caller_data_dir%/}/usage.sqlite"
   elif [ -n "${_acc_file_USAGE_DB_PATH}" ]; then
     resolved_db_path="${_acc_file_USAGE_DB_PATH}"
+  elif [ -n "${env_data_dir}" ]; then
+    resolved_db_path="${env_data_dir%/}/usage.sqlite"
   elif [ -n "${_acc_unit_USAGE_DB_PATH}" ]; then
     resolved_db_path="${_acc_unit_USAGE_DB_PATH}"
+  elif [ -n "${unit_data_dir}" ]; then
+    resolved_db_path="${unit_data_dir%/}/usage.sqlite"
   else
-    resolved_db_path="${resolved_data_dir}/usage.sqlite"
+    resolved_db_path="${target_home%/}/data/usage.sqlite"
   fi
 
+  local caller_control_url="" caller_control_addr=""
+  local env_control_url="" env_control_addr=""
+  local unit_control_url="" unit_control_addr=""
+  caller_control_url="$(_trim_ws "${CPAMP_INGRESS_CONTROL_URL:-}")"
+  caller_control_addr="$(_trim_ws "${CPAMP_INGRESS_CONTROL_ADDR:-}")"
+  env_control_url="$(_trim_ws "${_acc_file_CPAMP_INGRESS_CONTROL_URL}")"
+  env_control_addr="$(_trim_ws "${_acc_file_CPAMP_INGRESS_CONTROL_ADDR}")"
+  unit_control_url="$(_trim_ws "${_acc_unit_CPAMP_INGRESS_CONTROL_URL}")"
+  unit_control_addr="$(_trim_ws "${_acc_unit_CPAMP_INGRESS_CONTROL_ADDR}")"
+
   local resolved_public_origin="${CPAMP_PUBLIC_ORIGIN:-"${_acc_file_CPAMP_PUBLIC_ORIGIN}"}"
-  local resolved_control_addr="${CPAMP_INGRESS_CONTROL_ADDR:-"${_acc_file_CPAMP_INGRESS_CONTROL_ADDR:-"${_acc_unit_CPAMP_INGRESS_CONTROL_ADDR}"}"}"
+  local resolved_control_addr="${caller_control_addr:-"${env_control_addr:-"${unit_control_addr}"}"}"
+  local control_target_configured=0
   local resolved_control_url=""
-  if [ -n "${CPAMP_INGRESS_CONTROL_URL:-}" ]; then
-    resolved_control_url="${CPAMP_INGRESS_CONTROL_URL}"
-  elif [ -n "${CPAMP_INGRESS_CONTROL_ADDR:-}" ]; then
-    resolved_control_url="$(_normalize_ingress_control_url "${CPAMP_INGRESS_CONTROL_ADDR}")"
-  elif [ -n "${_acc_file_CPAMP_INGRESS_CONTROL_URL}" ]; then
-    resolved_control_url="${_acc_file_CPAMP_INGRESS_CONTROL_URL}"
-  elif [ -n "${_acc_file_CPAMP_INGRESS_CONTROL_ADDR}" ]; then
-    resolved_control_url="$(_normalize_ingress_control_url "${_acc_file_CPAMP_INGRESS_CONTROL_ADDR}")"
-  elif [ -n "${_acc_unit_CPAMP_INGRESS_CONTROL_URL}" ]; then
-    resolved_control_url="${_acc_unit_CPAMP_INGRESS_CONTROL_URL}"
-  elif [ -n "${_acc_unit_CPAMP_INGRESS_CONTROL_ADDR}" ]; then
-    resolved_control_url="$(_normalize_ingress_control_url "${_acc_unit_CPAMP_INGRESS_CONTROL_ADDR}")"
+  if [ -n "${caller_control_url}" ]; then
+    resolved_control_url="${caller_control_url}"
+    control_target_configured=1
+  elif [ -n "${caller_control_addr}" ]; then
+    resolved_control_url="$(_normalize_ingress_control_url "${caller_control_addr}")"
+    control_target_configured=1
+  elif [ -n "${env_control_url}" ]; then
+    resolved_control_url="${env_control_url}"
+    control_target_configured=1
+  elif [ -n "${env_control_addr}" ]; then
+    resolved_control_url="$(_normalize_ingress_control_url "${env_control_addr}")"
+    control_target_configured=1
+  elif [ -n "${unit_control_url}" ]; then
+    resolved_control_url="${unit_control_url}"
+    control_target_configured=1
+  elif [ -n "${unit_control_addr}" ]; then
+    resolved_control_url="$(_normalize_ingress_control_url "${unit_control_addr}")"
+    control_target_configured=1
   else
     resolved_control_url="http://127.0.0.1:18320"
   fi
-  local resolved_control_token="${CPAMP_INGRESS_CONTROL_TOKEN:-"${_acc_file_CPAMP_INGRESS_CONTROL_TOKEN}"}"
+  local resolved_control_token=""
+  if [ "${control_target_configured}" -eq 1 ]; then
+    resolved_control_token="${CPAMP_INGRESS_CONTROL_TOKEN:-"${_acc_file_CPAMP_INGRESS_CONTROL_TOKEN}"}"
+  elif [ -n "${_acc_file_CPAMP_INGRESS_CONTROL_TOKEN}" ]; then
+    resolved_control_token="${_acc_file_CPAMP_INGRESS_CONTROL_TOKEN}"
+  fi
 
   export CPAMP_HOME="${target_home}"
   export USAGE_DATA_DIR="${resolved_data_dir}"
@@ -1936,12 +2028,16 @@ access_app() {
   export CPAMP_INGRESS_CONTROL_URL="${resolved_control_url}"
   if [ -n "${resolved_control_addr}" ]; then
     export CPAMP_INGRESS_CONTROL_ADDR="${resolved_control_addr}"
+  else
+    unset CPAMP_INGRESS_CONTROL_ADDR
   fi
   if [ -n "${resolved_public_origin}" ]; then
     export CPAMP_PUBLIC_ORIGIN="${resolved_public_origin}"
   fi
   if [ -n "${resolved_control_token}" ]; then
     export CPAMP_INGRESS_CONTROL_TOKEN="${resolved_control_token}"
+  else
+    unset CPAMP_INGRESS_CONTROL_TOKEN
   fi
 
   exec "${cpamp_bin}" access show ${passthrough_args[@]+"${passthrough_args[@]}"}
@@ -9626,29 +9722,45 @@ migrate_from_v1() {
       CPAMP_HOME="${_mig_target_home}" "${v2_ctl}" stop >/dev/null 2>&1 || true
     fi
 
+    local cpa_restore_err=0
+    local from_restore_err=0
     if [ -n "${systemctl_bin}" ]; then
       if [ -n "${_mig_from_cpa_service}" ]; then
         if [ "${_mig_from_cpa_enabled}" = "true" ]; then
-          "${systemctl_bin}" enable "${_mig_from_cpa_service}"
+          if ! "${systemctl_bin}" enable "${_mig_from_cpa_service}"; then
+            echo "Rollback warning: failed to enable ${_mig_from_cpa_service}" >&2
+            cpa_restore_err=1
+          fi
         fi
         if [ "${_mig_from_cpa_active}" = "true" ]; then
-          "${systemctl_bin}" start "${_mig_from_cpa_service}"
-          if ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${_mig_from_cpa_service}"; then
+          if ! "${systemctl_bin}" start "${_mig_from_cpa_service}"; then
+            echo "Rollback warning: failed to start ${_mig_from_cpa_service}" >&2
+            cpa_restore_err=1
+          elif ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${_mig_from_cpa_service}"; then
             echo "Rollback warning: ${_mig_from_cpa_service} was started but did not report healthy active state" >&2
-            exit 1
+            cpa_restore_err=1
           fi
         fi
       fi
       if [ "${_mig_from_enabled}" = "true" ]; then
-        "${systemctl_bin}" enable "${_mig_from_service}"
-      fi
-      if [ "${_mig_from_active}" = "true" ]; then
-        "${systemctl_bin}" start "${_mig_from_service}"
-        if ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${_mig_from_service}"; then
-          echo "Rollback warning: ${_mig_from_service} was started but did not report healthy active state" >&2
-          exit 1
+        if ! "${systemctl_bin}" enable "${_mig_from_service}"; then
+          echo "Rollback warning: failed to enable ${_mig_from_service}" >&2
+          from_restore_err=1
         fi
       fi
+      if [ "${_mig_from_active}" = "true" ]; then
+        if ! "${systemctl_bin}" start "${_mig_from_service}"; then
+          echo "Rollback warning: failed to start ${_mig_from_service}" >&2
+          from_restore_err=1
+        elif ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${_mig_from_service}"; then
+          echo "Rollback warning: ${_mig_from_service} was started but did not report healthy active state" >&2
+          from_restore_err=1
+        fi
+      fi
+    fi
+    if [ "${cpa_restore_err}" -ne 0 ] || [ "${from_restore_err}" -ne 0 ]; then
+      echo "Rollback incomplete: failed to restore original 1.x service state (cpa_error=${cpa_restore_err}, manager_error=${from_restore_err}); manifest preserved at ${manifest_path}" >&2
+      exit 1
     fi
 
     _mig_phase="rolled-back"
@@ -9745,9 +9857,21 @@ migrate_from_v1() {
   fi
   canon_target_home="$(_canonicalize_migrate_path "target v2 home (--home)" "${raw_target_home}")"
   require_install_home "${canon_target_home}"
-  if [ "${opt_http_addr_set}" -eq 0 ] && [ -z "${HTTP_ADDR:-}" ] && [ -z "${CPAMP_INGRESS_ADDR:-}" ]; then
-    local target_env_file="${canon_target_home}/cpamp.env"
-    if [ ! -L "${target_env_file}" ] && [ -f "${target_env_file}" ] && [ -r "${target_env_file}" ]; then
+  local target_env_file="${canon_target_home}/cpamp.env"
+  if [ -e "${target_env_file}" ] || [ -L "${target_env_file}" ]; then
+    if [ -L "${target_env_file}" ]; then
+      echo "Refusing symlinked cpamp.env file: ${target_env_file}" >&2
+      exit 1
+    fi
+    if [ ! -f "${target_env_file}" ]; then
+      echo "Refusing non-regular cpamp.env path: ${target_env_file}" >&2
+      exit 1
+    fi
+    if [ ! -r "${target_env_file}" ]; then
+      echo "Permission denied reading ${target_env_file}; re-run with sudo or adjust permissions." >&2
+      exit 1
+    fi
+    if [ "${opt_http_addr_set}" -eq 0 ]; then
       local existing_env_http_addr=""
       existing_env_http_addr="$(_read_env_file_key "${target_env_file}" "HTTP_ADDR")" || exit 1
       if [ -n "${existing_env_http_addr}" ]; then
@@ -9948,10 +10072,15 @@ migrate_from_v1() {
       echo "Refusing migrate-from-v1: 1.x CPA service ${from_cpa_service} was not found (LoadState=not-found)" >&2
       exit 1
     fi
+    if [ "${_systemd_load_state}" = "masked" ]; then
+      echo "Refusing migrate-from-v1: 1.x CPA service ${from_cpa_service} is masked (LoadState=masked)" >&2
+      exit 1
+    fi
     if [ "${_systemd_unit_state}" = "busy" ]; then
       from_cpa_service_was_active="true"
     fi
-    if "${systemctl_bin}" is-enabled "${from_cpa_service}" >/dev/null 2>&1; then
+    _query_systemd_enablement_state "${systemctl_bin}" "${from_cpa_service}"
+    if [ "${_systemd_enablement_query_failed}" -eq 0 ] && [ "${_systemd_enablement_state}" = "enabled" ]; then
       from_cpa_service_was_enabled="true"
     fi
   fi
