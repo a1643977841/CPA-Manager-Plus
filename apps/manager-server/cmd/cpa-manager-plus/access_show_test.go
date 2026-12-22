@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1107,6 +1108,467 @@ func TestRunAccessRetriesAndRejectsOnSnapshotCloseDrift(t *testing.T) {
 		}
 		if got := attempts.Load(); got != int32(upgradeservice.SnapshotAttempts) {
 			t.Fatalf("snapshot attempts = %d, want %d", got, upgradeservice.SnapshotAttempts)
+		}
+	})
+}
+
+const accessIngressQueryFailureHint = "Ingress control endpoint could not be queried; check that the service is running or pass --ingress-control-url (or CPAMP_INGRESS_CONTROL_URL)."
+
+func unusedLoopbackIngressURL(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatalf("close loopback listener: %v", err)
+	}
+	return "http://" + addr
+}
+
+func setDefaultAccessIngressControlURLs(t *testing.T, urls ...string) {
+	t.Helper()
+	orig := defaultAccessIngressControlURLs
+	defaultAccessIngressControlURLs = urls
+	t.Cleanup(func() { defaultAccessIngressControlURLs = orig })
+}
+
+func committedAccessStateForTest(t *testing.T, db *sql.DB) freshrouting.State {
+	t.Helper()
+	saved, err := readSavedAccessRoutes(t.Context(), db)
+	if err != nil || saved.committed == nil {
+		t.Fatalf("readSavedAccessRoutes: saved=%+v err=%v", saved, err)
+	}
+	return *saved.committed
+}
+
+func TestAccessShowIngressControlCandidateAndExplicitResolution(t *testing.T) {
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_ADDR", "")
+
+	dbPath, db, _ := seedSyntheticUpgradeStore(
+		t,
+		model.UpgradeStageComplete,
+		model.UpgradeTargetManaged,
+		"/candidate-console",
+		"/candidate-inference",
+		true,
+		true,
+		"",
+	)
+	committedState := committedAccessStateForTest(t, db)
+	unreachable := unusedLoopbackIngressURL(t)
+
+	var ingressState atomic.Value
+	ingressState.Store(committedState)
+	ingress := newSyntheticIngressControlServer(t, &ingressState)
+
+	assertActive := func(t *testing.T, out, errOut string, err error) {
+		t.Helper()
+		if err != nil || errOut != "" {
+			t.Fatalf("access show failed: err=%v stderr=%q", err, errOut)
+		}
+		if !strings.Contains(out, "Management routing: active in Ingress\n") ||
+			!strings.Contains(out, "Inference routing: active in Ingress\n") {
+			t.Fatalf("expected active in Ingress:\n%s", out)
+		}
+		if strings.Contains(out, accessIngressQueryFailureHint) {
+			t.Fatalf("active routing must not print the unreachable hint:\n%s", out)
+		}
+	}
+	assertSavedNotConfirmed := func(t *testing.T, out, errOut string, err error) {
+		t.Helper()
+		if err != nil || errOut != "" {
+			t.Fatalf("access show failed: err=%v stderr=%q", err, errOut)
+		}
+		if strings.Contains(out, "active in Ingress") ||
+			!strings.Contains(out, "Management routing: saved; not confirmed active\n") ||
+			!strings.Contains(out, "Inference routing: saved; not confirmed active\n") {
+			t.Fatalf("expected saved; not confirmed active:\n%s", out)
+		}
+		if !strings.Contains(out, accessIngressQueryFailureHint+"\n") {
+			t.Fatalf("expected unreachable hint:\n%s", out)
+		}
+	}
+
+	t.Run("default candidates fall back to native listener", func(t *testing.T) {
+		setDefaultAccessIngressControlURLs(t, unreachable, ingress.URL)
+		out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		assertActive(t, out, errOut, err)
+	})
+
+	t.Run("explicit CPAMP_INGRESS_CONTROL_URL does not fall back", func(t *testing.T) {
+		t.Setenv("CPAMP_INGRESS_CONTROL_URL", unreachable)
+		setDefaultAccessIngressControlURLs(t, ingress.URL)
+		out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		assertSavedNotConfirmed(t, out, errOut, err)
+	})
+
+	t.Run("explicit --ingress-control-url does not fall back", func(t *testing.T) {
+		setDefaultAccessIngressControlURLs(t, ingress.URL)
+		out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath, "--ingress-control-url", unreachable)
+		assertSavedNotConfirmed(t, out, errOut, err)
+	})
+
+	t.Run("CPAMP_INGRESS_CONTROL_ADDR normalizes bare loopback address", func(t *testing.T) {
+		setDefaultAccessIngressControlURLs(t, unreachable)
+		t.Setenv("CPAMP_INGRESS_CONTROL_ADDR", strings.TrimPrefix(ingress.URL, "http://"))
+		out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		assertActive(t, out, errOut, err)
+	})
+
+	t.Run("CPAMP_INGRESS_CONTROL_ADDR normalizes uppercase HTTP scheme", func(t *testing.T) {
+		setDefaultAccessIngressControlURLs(t, unreachable)
+		t.Setenv("CPAMP_INGRESS_CONTROL_ADDR", "HTTP://"+strings.TrimPrefix(ingress.URL, "http://"))
+		out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		assertActive(t, out, errOut, err)
+	})
+
+	t.Run("CPAMP_INGRESS_CONTROL_ADDR normalizes bracketed IPv6 address", func(t *testing.T) {
+		listener, listenErr := net.Listen("tcp6", "[::1]:0")
+		if listenErr != nil {
+			t.Logf("IPv6 loopback unavailable (%v); verifying normalization only", listenErr)
+			for _, addr := range []string{"HTTP://[::1]:18320", "[::1]:18320"} {
+				t.Setenv("CPAMP_INGRESS_CONTROL_ADDR", addr)
+				got, err := resolveAccessIngressControlURL("", false)
+				if err != nil || got != "http://[::1]:18320" {
+					t.Fatalf("resolveAccessIngressControlURL(%q) = %q, %v; want http://[::1]:18320", addr, got, err)
+				}
+			}
+			return
+		}
+		ipv6Server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != freshrouting.InternalPath {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(committedState)
+		}))
+		ipv6Server.Listener = listener
+		ipv6Server.Start()
+		t.Cleanup(ipv6Server.Close)
+		setDefaultAccessIngressControlURLs(t, unreachable)
+		t.Setenv("CPAMP_INGRESS_CONTROL_ADDR", strings.TrimPrefix(ipv6Server.URL, "http://"))
+		out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		assertActive(t, out, errOut, err)
+	})
+
+	t.Run("invalid CPAMP_INGRESS_CONTROL_URL keeps silent no-probe behavior", func(t *testing.T) {
+		setDefaultAccessIngressControlURLs(t, ingress.URL)
+		t.Setenv("CPAMP_INGRESS_CONTROL_URL", "127.0.0.1:9082")
+		out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		if err != nil || errOut != "" {
+			t.Fatalf("access show failed: err=%v stderr=%q", err, errOut)
+		}
+		if strings.Contains(out, "active in Ingress") ||
+			!strings.Contains(out, "Management routing: saved; not confirmed active\n") ||
+			!strings.Contains(out, "Inference routing: saved; not confirmed active\n") {
+			t.Fatalf("expected saved; not confirmed active for invalid env override:\n%s", out)
+		}
+		if strings.Contains(out, accessIngressQueryFailureHint) {
+			t.Fatalf("invalid env override must keep silent no-probe behavior:\n%s", out)
+		}
+	})
+
+	t.Run("default candidates do not send CPAMP_INGRESS_CONTROL_TOKEN", func(t *testing.T) {
+		var mu sync.Mutex
+		var authorization string
+		tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			authorization = r.Header.Get("Authorization")
+			mu.Unlock()
+			if r.Method != http.MethodGet || r.URL.Path != freshrouting.InternalPath {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(committedState)
+		}))
+		t.Cleanup(tokenServer.Close)
+		t.Setenv(freshrouting.IngressControlTokenEnv, "default-candidate-token")
+		setDefaultAccessIngressControlURLs(t, tokenServer.URL)
+		out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		assertActive(t, out, errOut, err)
+		mu.Lock()
+		got := authorization
+		mu.Unlock()
+		if got != "" {
+			t.Fatalf("default candidate probe sent Authorization %q, want empty", got)
+		}
+	})
+
+	t.Run("explicit target sends CPAMP_INGRESS_CONTROL_TOKEN", func(t *testing.T) {
+		var mu sync.Mutex
+		var authorization string
+		tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			authorization = r.Header.Get("Authorization")
+			mu.Unlock()
+			if r.Method != http.MethodGet || r.URL.Path != freshrouting.InternalPath {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(committedState)
+		}))
+		t.Cleanup(tokenServer.Close)
+		t.Setenv(freshrouting.IngressControlTokenEnv, "explicit-target-token")
+		t.Setenv("CPAMP_INGRESS_CONTROL_URL", tokenServer.URL)
+		out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		assertActive(t, out, errOut, err)
+		mu.Lock()
+		got := authorization
+		mu.Unlock()
+		if got != "Bearer explicit-target-token" {
+			t.Fatalf("explicit target probe sent Authorization %q, want %q", got, "Bearer explicit-target-token")
+		}
+	})
+}
+
+func TestAccessShowInvalidIngressControlURLFailsClosedWithoutLeaking(t *testing.T) {
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_ADDR", "")
+
+	dbPath, _, _ := seedSyntheticUpgradeStore(
+		t,
+		model.UpgradeStageComplete,
+		model.UpgradeTargetManaged,
+		"/invalid-control-console",
+		"/invalid-control-inference",
+		true,
+		true,
+		"",
+	)
+	const secretMarker = "sensitive-ingress-control-credential-value"
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{name: "credentials", value: "http://operator:" + secretMarker + "@127.0.0.1:9082"},
+		{name: "userinfo", value: "http://" + secretMarker + "@127.0.0.1:9082"},
+		{name: "query", value: "http://127.0.0.1:9082?token=" + secretMarker},
+		{name: "fragment", value: "http://127.0.0.1:9082#" + secretMarker},
+		{name: "path", value: "http://127.0.0.1:9082/" + secretMarker},
+		{name: "non-http-scheme", value: "ftp://127.0.0.1:9082/" + secretMarker},
+		{name: "https-scheme", value: "https://" + secretMarker + ".example.com"},
+		{name: "missing-scheme", value: "127.0.0.1:9082"},
+		{name: "whitespace-only", value: "   "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath, "--ingress-control-url", tc.value)
+			if err == nil {
+				t.Fatalf("invalid --ingress-control-url unexpectedly succeeded; stdout:\n%s", out)
+			}
+			if err.Error() != errInvalidAccessIngressControlURLMessage {
+				t.Fatalf("unexpected error = %q, want %q", err.Error(), errInvalidAccessIngressControlURLMessage)
+			}
+			combined := out + "\n" + errOut + "\n" + err.Error()
+			if strings.Contains(combined, secretMarker) || strings.Contains(combined, "127.0.0.1") || strings.Contains(combined, "example.com") {
+				t.Fatalf("invalid ingress control URL leaked untrusted value: %q", combined)
+			}
+		})
+	}
+
+	t.Run("whitespace-only flag fails closed without falling through", func(t *testing.T) {
+		t.Setenv("CPAMP_INGRESS_CONTROL_URL", "http://127.0.0.1:1")
+		setDefaultAccessIngressControlURLs(t, "http://127.0.0.1:1")
+		out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath, "--ingress-control-url", "   ")
+		if err == nil {
+			t.Fatalf("whitespace-only --ingress-control-url unexpectedly succeeded; stdout:\n%s", out)
+		}
+		if err.Error() != errInvalidAccessIngressControlURLMessage {
+			t.Fatalf("unexpected error = %q, want %q", err.Error(), errInvalidAccessIngressControlURLMessage)
+		}
+		if out != "" || errOut != "" {
+			t.Fatalf("expected silent failure, stdout=%q stderr=%q", out, errOut)
+		}
+	})
+}
+
+func TestAccessShowMismatchedLiveIngressStateDoesNotReportUnreachable(t *testing.T) {
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_ADDR", "")
+
+	dbPath, db, _ := seedSyntheticUpgradeStore(
+		t,
+		model.UpgradeStageComplete,
+		model.UpgradeTargetManaged,
+		"/mismatch-console",
+		"/mismatch-inference",
+		true,
+		true,
+		"",
+	)
+	mismatched := committedAccessStateForTest(t, db)
+	mismatched.Target = "/other-console"
+
+	var ingressState atomic.Value
+	ingressState.Store(mismatched)
+	ingress := newSyntheticIngressControlServer(t, &ingressState)
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", ingress.URL)
+
+	out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+	if err != nil || errOut != "" {
+		t.Fatalf("access show failed: err=%v stderr=%q", err, errOut)
+	}
+	if strings.Contains(out, "active in Ingress") ||
+		!strings.Contains(out, "Management routing: saved; not confirmed active\n") ||
+		!strings.Contains(out, "Inference routing: saved; not confirmed active\n") {
+		t.Fatalf("expected saved; not confirmed active on state mismatch:\n%s", out)
+	}
+	if strings.Contains(out, accessIngressQueryFailureHint) {
+		t.Fatalf("responded but mismatched Ingress must not print the unreachable hint:\n%s", out)
+	}
+}
+
+func TestAccessShowDraftRoutesDoNotReportUnreachableIngress(t *testing.T) {
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_ADDR", "")
+	setDefaultAccessIngressControlURLs(t, unusedLoopbackIngressURL(t))
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "manager.sqlite")
+	paths := legacypreflight.DefaultPaths(dbPath)
+	paths.Config = filepath.Join(dir, "config.json")
+	opened, err := fresh.Open(t.Context(), paths, fresh.OpenOptions{Initialize: true, AdminKey: strategyTestAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	if _, err := freshstore.New(opened.DB).Update(t.Context(), opened.Record.Operation.Identity, opened.Record.Operation.Revision, func(r *freshstore.Record) error {
+		r.Operation.Routing.DraftControlBasePath = "/draft-unreachable-admin"
+		r.Operation.Routing.DraftInferenceBasePath = "/draft-unreachable-api"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+	if err != nil || errOut != "" {
+		t.Fatalf("draft access show failed: err=%v stderr=%q", err, errOut)
+	}
+	if !strings.Contains(out, "Management routing: saved; not confirmed active\n") ||
+		!strings.Contains(out, "Inference routing: saved; not confirmed active\n") {
+		t.Fatalf("expected saved; not confirmed active for draft routes:\n%s", out)
+	}
+	if strings.Contains(out, accessIngressQueryFailureHint) {
+		t.Fatalf("draft-only routes must not print the unreachable hint:\n%s", out)
+	}
+}
+
+func TestAccessShowIngressControlHTTPFailureReportsCouldNotQuery(t *testing.T) {
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_ADDR", "")
+
+	dbPath, _, _ := seedSyntheticUpgradeStore(
+		t,
+		model.UpgradeStageComplete,
+		model.UpgradeTargetManaged,
+		"/http-failure-console",
+		"/http-failure-inference",
+		true,
+		true,
+		"",
+	)
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(control.Close)
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", control.URL)
+
+	out, errOut, err := runAccessForTest(t, "show", "--db-path", dbPath)
+	if err != nil || errOut != "" {
+		t.Fatalf("access show failed: err=%v stderr=%q", err, errOut)
+	}
+	if strings.Contains(out, "active in Ingress") ||
+		!strings.Contains(out, "Management routing: saved; not confirmed active\n") ||
+		!strings.Contains(out, "Inference routing: saved; not confirmed active\n") {
+		t.Fatalf("expected saved; not confirmed active on HTTP 503:\n%s", out)
+	}
+	if !strings.Contains(out, accessIngressQueryFailureHint+"\n") {
+		t.Fatalf("expected could-not-query hint on HTTP 503:\n%s", out)
+	}
+	if strings.Contains(strings.ToLower(out), "mismatch") {
+		t.Fatalf("HTTP 503 must not claim a state mismatch:\n%s", out)
+	}
+}
+
+func TestAccessShowCancelledContextReturnsCanceledWithoutHint(t *testing.T) {
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_INGRESS_CONTROL_ADDR", "")
+
+	dbPath, _, _ := seedSyntheticUpgradeStore(
+		t,
+		model.UpgradeStageComplete,
+		model.UpgradeTargetManaged,
+		"/cancelled-console",
+		"/cancelled-inference",
+		true,
+		true,
+		"",
+	)
+
+	t.Run("parent context already cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		var stdout, stderr bytes.Buffer
+		err := runAccess(ctx, []string{"show", "--db-path", dbPath}, &stdout, &stderr)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("runAccess error = %v, want context.Canceled", err)
+		}
+		if stdout.Len() != 0 || strings.Contains(stdout.String(), accessIngressQueryFailureHint) {
+			t.Fatalf("cancelled parent context must not print output or the query-failure hint:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("cancelled during ingress probe", func(t *testing.T) {
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var enteredOnce sync.Once
+		blockingIngress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			enteredOnce.Do(func() { close(probeEntered) })
+			select {
+			case <-r.Context().Done():
+			case <-releaseProbe:
+			}
+		}))
+		t.Cleanup(func() {
+			close(releaseProbe)
+			blockingIngress.Close()
+		})
+		t.Setenv("CPAMP_INGRESS_CONTROL_URL", blockingIngress.URL)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- runAccess(ctx, []string{"show", "--db-path", dbPath}, &stdout, &stderr)
+		}()
+
+		select {
+		case <-probeEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("access show did not probe the Ingress control endpoint")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("runAccess error = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("access show did not return after context cancellation")
+		}
+		if stdout.Len() != 0 || strings.Contains(stdout.String(), accessIngressQueryFailureHint) {
+			t.Fatalf("cancelled probe must not print output or the query-failure hint:\n%s", stdout.String())
 		}
 	})
 }

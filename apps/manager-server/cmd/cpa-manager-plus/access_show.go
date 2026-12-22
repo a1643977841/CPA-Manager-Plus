@@ -33,9 +33,13 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
-const accessShowUsage = "Usage: cpamp access show [--db-path PATH] [--origin URL]"
+const accessShowUsage = "Usage: cpamp access show [--db-path PATH] [--origin URL] [--ingress-control-url URL]"
 
 var accessShowOpenSnapshot = upgradeservice.OpenSnapshot
+
+// defaultAccessIngressControlURLs covers the Docker loopback control listener
+// first and the Native launcher listener second.
+var defaultAccessIngressControlURLs = []string{"http://127.0.0.1:9082", "http://127.0.0.1:18320"}
 
 type savedAccessRoutes struct {
 	control, inference, externalURL string
@@ -56,6 +60,7 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	flags.Usage = func() { fmt.Fprintln(stderr, accessShowUsage); flags.PrintDefaults() }
 	database := flags.String("db-path", "", "Manager SQLite path; defaults to the Manager configuration")
 	origin := flags.String("origin", "", "public HTTP(S) origin; defaults to CPAMP_PUBLIC_ORIGIN")
+	ingressControlURL := flags.String("ingress-control-url", "", "Ingress control base URL; defaults to CPAMP_INGRESS_CONTROL_URL / CPAMP_INGRESS_CONTROL_ADDR, then loopback defaults")
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -75,6 +80,16 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			return err
 		}
 		*origin = canonical
+	}
+	ingressControlURLSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "ingress-control-url" {
+			ingressControlURLSet = true
+		}
+	})
+	explicitControlURL, err := resolveAccessIngressControlURL(*ingressControlURL, ingressControlURLSet)
+	if err != nil {
+		return err
 	}
 	if *database == "" {
 		cfg, err := config.LoadForInspection()
@@ -101,7 +116,7 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		saved     savedAccessRoutes
 		errVerify = errors.New("cannot verify the saved routing record")
 	)
-	err := upgradeservice.WithSnapshotRetry(ctx, accessShowOpenSnapshot, *database, "", func(snapshot *upgradeservice.Snapshot) error {
+	err = upgradeservice.WithSnapshotRetry(ctx, accessShowOpenSnapshot, *database, "", func(snapshot *upgradeservice.Snapshot) error {
 		saved = savedAccessRoutes{}
 		candidate, readErr := readSavedAccessRoutes(ctx, snapshot.DB())
 		if readErr != nil {
@@ -111,6 +126,9 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return nil
 	})
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if errors.Is(err, errVerify) {
 			return errVerify
 		}
@@ -120,27 +138,84 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		_, err = fmt.Fprintln(stdout, "Routing: no saved management prefix; finish installation or upgrade first.")
 		return err
 	}
-	var active bool
+	var active, probeFailed bool
 	if saved.committed != nil {
-		// The single-image launcher sets this only in the Manager child environment;
-		// docker exec uses the same container's default loopback control listener.
-		controlURL := strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL"))
-		if controlURL == "" {
-			controlURL = "http://127.0.0.1:9082"
+		candidates := defaultAccessIngressControlURLs
+		controlToken := ""
+		if explicitControlURL != "" {
+			candidates = []string{explicitControlURL}
+			controlToken = freshrouting.IngressControlTokenFromEnv()
 		}
-		if driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{IngressControlURL: controlURL, ControlToken: freshrouting.IngressControlTokenFromEnv()}); err == nil {
+		probed := false
+		responded := false
+		for _, candidate := range candidates {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			driver, driverErr := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
+				IngressControlURL: candidate,
+				ControlToken:      controlToken,
+			})
+			if driverErr != nil {
+				continue
+			}
+			probed = true
 			// A DB override may name an offline copy; equality includes owner and revision,
 			// so a route from another installation cannot confirm this snapshot.
 			liveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			live, err := driver.Inspect(liveCtx)
+			live, inspectErr := driver.Inspect(liveCtx)
 			cancel()
-			active = err == nil && live == *saved.committed
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if inspectErr != nil {
+				continue
+			}
+			responded = true
+			if live == *saved.committed {
+				active = true
+				break
+			}
 		}
+		probeFailed = probed && !responded
 	}
-	return writeSavedAccessRoutes(stdout, saved, *origin, active)
+	return writeSavedAccessRoutes(stdout, saved, *origin, active, probeFailed)
 }
 
 const errInvalidAccessOriginMessage = "public origin must be an HTTP(S) origin without a path, query, fragment or credentials"
+
+const errInvalidAccessIngressControlURLMessage = "ingress control URL must be an HTTP base URL without a path, query, fragment or credentials"
+
+// resolveAccessIngressControlURL returns the explicit Ingress control target,
+// or an empty string to probe the loopback defaults. Only the flag fails closed:
+// an invalid environment override keeps the previous no-probe behavior.
+func resolveAccessIngressControlURL(flagValue string, flagSet bool) (string, error) {
+	if flagSet {
+		value := strings.TrimSpace(flagValue)
+		if value == "" {
+			return "", errors.New(errInvalidAccessIngressControlURLMessage)
+		}
+		if _, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{IngressControlURL: value}); err != nil {
+			return "", errors.New(errInvalidAccessIngressControlURLMessage)
+		}
+		return value, nil
+	}
+	if value := strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL")); value != "" {
+		return value, nil
+	}
+	addr := strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_ADDR"))
+	if addr == "" {
+		return "", nil
+	}
+	lower := strings.ToLower(addr)
+	if strings.HasPrefix(lower, "http://") {
+		return "http://" + addr[len("http://"):], nil
+	}
+	if strings.HasPrefix(lower, "https://") {
+		return "https://" + addr[len("https://"):], nil
+	}
+	return "http://" + addr, nil
+}
 
 func normalizeAccessOrigin(raw string) (string, error) {
 	canonical, err := cpa.NormalizeV8BaseURL(raw)
@@ -271,7 +346,7 @@ func fencedUpgradeExternalBaseURL(
 	return canonical
 }
 
-func writeSavedAccessRoutes(w io.Writer, saved savedAccessRoutes, origin string, active bool) error {
+func writeSavedAccessRoutes(w io.Writer, saved savedAccessRoutes, origin string, active, probeFailed bool) error {
 	if !bootstrap.ValidControlBasePath(saved.control) || routing.ReservedNamespaceCollision(saved.control) ||
 		(saved.inference != "" && (!bootstrap.ValidInferenceBasePath(saved.inference) || routing.ReservedNamespaceCollision(saved.inference))) {
 		return errors.New("saved access prefix is invalid")
@@ -298,6 +373,9 @@ func writeSavedAccessRoutes(w io.Writer, saved savedAccessRoutes, origin string,
 	}
 	if origin == "" {
 		fmt.Fprintln(&out, "These are paths. Prepend your public origin or pass --origin.")
+	}
+	if saved.committed != nil && !active && probeFailed {
+		fmt.Fprintln(&out, "Ingress control endpoint could not be queried; check that the service is running or pass --ingress-control-url (or CPAMP_INGRESS_CONTROL_URL).")
 	}
 	_, err := io.WriteString(w, out.String())
 	return err
