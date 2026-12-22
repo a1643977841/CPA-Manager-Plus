@@ -521,7 +521,7 @@ describe('GitHub Actions workflow integrity', () => {
     );
     const checkTokensIndex = steps.findIndex((step) => step.name === 'Check design tokens');
     const testIndex = steps.findIndex(
-      (step) => step.name === 'Test' && step.run === 'npm run test'
+      (step) => step.name === 'Test web and frontend contracts' && step.run.includes('npm run test:web')
     );
 
     expect(installIndex).toBeGreaterThanOrEqual(0);
@@ -652,58 +652,69 @@ describe('GitHub Actions workflow integrity', () => {
     );
   });
 
-  it('runs default CPA v8 Compose and Runtime lifecycle E2E checks in order', () => {
-    const dockerJob = jobBlock(readWorkflow('pr-check.yml'), 'docker-build');
+  it('runs default CPA v8 Compose and Runtime lifecycle E2E checks across docker-build and runtime-e2e', () => {
+    const prWorkflow = readWorkflow('pr-check.yml');
+    const dockerJob = jobBlock(prWorkflow, 'docker-build');
+    const runtimeE2EJob = jobBlock(prWorkflow, 'runtime-e2e');
     const lifecycleCondition = "if: needs.changes.outputs.runtime_lifecycle == 'true'";
-    const lifecycleSteps = dockerJob
+    const dockerLifecycleSteps = dockerJob
       .split(/^      - name: /m)
       .slice(1)
       .filter((step) => step.includes(lifecycleCondition));
 
-    expect(lifecycleSteps.map((step) => step.split('\n')[0])).toEqual([
-      'Build native smoke images',
+    expect(dockerLifecycleSteps.map((step) => step.split('\n')[0])).toEqual([
+      'Build CPAMP full image',
       'Run normal default CPA v8 Compose smoke',
       'Run slim runtime CPA acquisition smoke',
+      'Run single-public-port Runtime smoke',
+    ]);
+    expect(dockerLifecycleSteps[1]).toContain('python3 bin/ci/runtime-v8-default-smoke.py');
+    expect(dockerLifecycleSteps[2]).toContain('python3 bin/ci/runtime-slim-acquire-smoke.py');
+    expect(dockerLifecycleSteps[3]).toContain('run: bin/ci/runtime12-docker-smoke.sh');
+    const runtimeE2ESteps = runtimeE2EJob
+      .split(/^      - name: /m)
+      .slice(1)
+      .map((step) => step.split('\n')[0]);
+    expect(runtimeE2ESteps).toEqual([
+      'Checkout code',
+      'Set up Docker Buildx',
+      'Build CPAMP slim image',
+      'Build CPAMP full image',
       'Run signed-slot self-update and rollback smoke',
       'Reject unsupported CPA v8 architecture without fallback',
-      'Run single-public-port Runtime smoke',
       'Run Runtime failure-behavior E2E',
       'Run Runtime activation and rollback E2E',
       'Run Runtime secret and state segmentation E2E',
       'Run Runtime Phase1 exit E2E',
     ]);
-    expect(lifecycleSteps[0]).toContain('run: docker compose build');
-    expect(lifecycleSteps[1]).toContain('python3 bin/ci/runtime-v8-default-smoke.py');
-    expect(lifecycleSteps[2]).toContain('python3 bin/ci/runtime-slim-acquire-smoke.py');
-    expect(lifecycleSteps[3]).toContain('python3 bin/ci/runtime-slot-self-update-smoke.py');
-    expect(lifecycleSteps[4]).toContain('--platform linux/riscv64 --target cpa-v8-download');
+    const rejectStep = stepBlock(runtimeE2EJob, 'Reject unsupported CPA v8 architecture without fallback');
+    expect(rejectStep).toContain('--platform linux/riscv64 --target cpa-v8-download');
     // The refusal must still exercise the architecture check, so the build
     // carries valid identity instead of failing the early identity guard.
-    expect(lifecycleSteps[4]).toContain('--build-arg VERSION=ci');
-    expect(lifecycleSteps[4]).toContain('--build-arg SOURCE_COMMIT=${{ github.sha }}');
-    expect(lifecycleSteps[4]).toContain(
+    expect(rejectStep).toContain('--build-arg VERSION=ci');
+    expect(rejectStep).toContain('--build-arg SOURCE_COMMIT=${{ github.sha }}');
+    expect(rejectStep).toContain(
       'unsupported official CPA v8 target: linux/riscv64 (no v7 fallback)'
     );
-    const focusedSmoke = dockerJob.indexOf('run: bin/ci/runtime12-docker-smoke.sh');
-    const failureE2E = dockerJob.indexOf('run: bin/ci/runtime14-failure-e2e.sh');
-    const activationE2E = dockerJob.indexOf('run: bin/ci/runtime17-activation-e2e.sh');
-    const segmentationE2E = dockerJob.indexOf('run: bin/ci/runtime18-secret-state-e2e.sh');
-    const exitE2E = dockerJob.indexOf('run: bin/ci/runtime19-phase1-exit-e2e.sh');
+    const failureE2E = runtimeE2EJob.indexOf('run: bin/ci/runtime14-failure-e2e.sh');
+    const activationE2E = runtimeE2EJob.indexOf('run: bin/ci/runtime17-activation-e2e.sh');
+    const segmentationE2E = runtimeE2EJob.indexOf('run: bin/ci/runtime18-secret-state-e2e.sh');
+    const exitE2E = runtimeE2EJob.indexOf('run: bin/ci/runtime19-phase1-exit-e2e.sh');
 
-    expect(focusedSmoke).toBeGreaterThan(-1);
-    expect(failureE2E).toBeGreaterThan(focusedSmoke);
+    expect(failureE2E).toBeGreaterThan(-1);
     expect(activationE2E).toBeGreaterThan(failureE2E);
     expect(segmentationE2E).toBeGreaterThan(activationE2E);
     expect(exitE2E).toBeGreaterThan(segmentationE2E);
-    expect(dockerJob).toContain("CPAMP_RUNTIME14_PORT: '18317'");
-    expect(dockerJob).toContain("CPAMP_RUNTIME14_SKIP_BUILD: 'true'");
-    expect(dockerJob).toContain("CPAMP_RUNTIME17_PORT: '18317'");
-    expect(dockerJob).toContain("CPAMP_RUNTIME17_SKIP_BUILD: 'true'");
-    expect(dockerJob).toContain("CPAMP_RUNTIME18_PORT: '18317'");
-    expect(dockerJob).toContain("CPAMP_RUNTIME18_SKIP_BUILD: 'true'");
-    expect(dockerJob).toContain("CPAMP_RUNTIME19_PORT: '18317'");
-    expect(dockerJob).toContain("CPAMP_RUNTIME19_SKIP_BUILD: 'true'");
+    expect(runtimeE2EJob).toContain("CPAMP_RUNTIME14_PORT: '18317'");
+    expect(runtimeE2EJob).toContain("CPAMP_RUNTIME14_SKIP_BUILD: 'true'");
+    expect(runtimeE2EJob).toContain("CPAMP_RUNTIME17_PORT: '18317'");
+    expect(runtimeE2EJob).toContain("CPAMP_RUNTIME17_SKIP_BUILD: 'true'");
+    expect(runtimeE2EJob).toContain("CPAMP_RUNTIME18_PORT: '18317'");
+    expect(runtimeE2EJob).toContain("CPAMP_RUNTIME18_SKIP_BUILD: 'true'");
+    expect(runtimeE2EJob).toContain("CPAMP_RUNTIME19_PORT: '18317'");
+    expect(runtimeE2EJob).toContain("CPAMP_RUNTIME19_SKIP_BUILD: 'true'");
     expect(dockerJob).not.toContain('continue-on-error');
+    expect(runtimeE2EJob).not.toContain('continue-on-error');
     expect(
       existsSync(path.join(repoRoot, 'bin', 'ci', 'runtime19-phase1-exit-e2e.sh'))
     ).toBe(true);
@@ -723,6 +734,9 @@ describe('GitHub Actions workflow integrity', () => {
     const dockerBuilds = imageBuilds(pullRequest);
     expect(dockerBuilds.map((step) => [step.with.file, step.with.target])).toEqual([
       ['Dockerfile', 'slim'],
+      ['Dockerfile', 'full'],
+      ['Dockerfile', 'slim'],
+      ['Dockerfile', 'full'],
       ['Dockerfile', 'slim'],
       ['Dockerfile', 'full'],
     ]);
@@ -731,13 +745,14 @@ describe('GitHub Actions workflow integrity', () => {
       expect(step.with['build-args'], step.name).toContain(`SOURCE_COMMIT=${mergeCommit}`);
     }
 
+    // If any docker compose build step is added later, it must still pass
+    // fail-closed identity environment variables.
     const composeSteps = stepsOf(pullRequest).filter(
       (step) =>
         typeof step.run === 'string' &&
         step.run.includes('docker compose') &&
         /\bbuild\b/.test(step.run)
     );
-    expect(composeSteps.length).toBeGreaterThan(0);
     for (const step of composeSteps) {
       expect(step.env?.VERSION, step.name).toBe('ci');
       expect(step.env?.SOURCE_COMMIT, step.name).toBe(mergeCommit);
@@ -912,7 +927,9 @@ describe('GitHub Actions workflow integrity', () => {
       expect(job.steps.some((step) => step.if === 'always()'), jobName).toBe(true);
     }
 
-    expect(freshJob.if).toBe("needs.changes.outputs.manager_server == 'true'");
+    expect(freshJob.if.trim()).toBe(
+      "needs.changes.outputs.manager_server == 'true' && (needs.changes.outputs.manager_fresh_race == 'true' || github.event_name == 'push')"
+    );
     expect(bundleJob.if).toBe(
       "needs.changes.outputs.manager_server == 'true' && needs.changes.outputs.bundle_boundary == 'true'"
     );
@@ -1066,22 +1083,22 @@ describe('GitHub Actions workflow integrity', () => {
     );
   });
 
-  it('runs the Panel Lite harness suite in the Frontend job', () => {
-    const frontendJob = jobBlock(readWorkflow('pr-check.yml'), 'frontend');
-    const testStep = stepBlock(frontendJob, 'Test Panel Lite acceptance harness');
+  it('runs the Panel Lite harness suite in the Repo Contracts job', () => {
+    const repoJob = jobBlock(readWorkflow('pr-check.yml'), 'repo-contracts');
+    const testStep = stepBlock(repoJob, 'Test Panel Lite acceptance harness');
 
     expect(testStep).toContain('run: node --test bin/ci/panel-lite-cpa-v8.test.mjs');
     expect(testStep).not.toMatch(/^\s+if:/m);
     expect(testStep).not.toContain('continue-on-error');
-    expect(frontendJob.indexOf('- name: Test D harness lifecycle')).toBeLessThan(
-      frontendJob.indexOf('- name: Test Panel Lite acceptance harness')
+    expect(repoJob.indexOf('- name: Test D harness lifecycle')).toBeLessThan(
+      repoJob.indexOf('- name: Test Panel Lite acceptance harness')
     );
   });
 
-  it('runs the Docker upgrade orchestration and harness suites in the Frontend PR check job', () => {
-    const frontendJob = jobBlock(readWorkflow('pr-check.yml'), 'frontend');
-    const orchestrationStep = stepBlock(frontendJob, 'Test Docker upgrade orchestration');
-    const harnessStep = stepBlock(frontendJob, 'Test Upgrade Docker acceptance harness');
+  it('runs the Docker upgrade orchestration and harness suites in the Repo Contracts PR check job', () => {
+    const repoJob = jobBlock(readWorkflow('pr-check.yml'), 'repo-contracts');
+    const orchestrationStep = stepBlock(repoJob, 'Test Docker upgrade orchestration');
+    const harnessStep = stepBlock(repoJob, 'Test Upgrade Docker acceptance harness');
 
     expect(orchestrationStep).toContain('bash -n bin/upgrade-cpamp-v2.sh');
     expect(orchestrationStep).toContain('node --test bin/upgrade/upgrade-cpamp-v2.test.mjs');
@@ -1092,14 +1109,14 @@ describe('GitHub Actions workflow integrity', () => {
     expect(harnessStep).not.toMatch(/^\s+if:/m);
     expect(harnessStep).not.toContain('continue-on-error');
 
-    expect(frontendJob.indexOf('- name: Test Gate B/C readiness harness')).toBeLessThan(
-      frontendJob.indexOf('- name: Test Docker upgrade orchestration')
+    expect(repoJob.indexOf('- name: Test Gate B/C readiness harness')).toBeLessThan(
+      repoJob.indexOf('- name: Test Docker upgrade orchestration')
     );
-    expect(frontendJob.indexOf('- name: Test Docker upgrade orchestration')).toBeLessThan(
-      frontendJob.indexOf('- name: Test Upgrade Docker acceptance harness')
+    expect(repoJob.indexOf('- name: Test Docker upgrade orchestration')).toBeLessThan(
+      repoJob.indexOf('- name: Test Upgrade Docker acceptance harness')
     );
-    expect(frontendJob.indexOf('- name: Test Upgrade Docker acceptance harness')).toBeLessThan(
-      frontendJob.indexOf('- name: Build')
+    expect(repoJob.indexOf('- name: Test Upgrade Docker acceptance harness')).toBeLessThan(
+      repoJob.indexOf('- name: Build packaged web bundle')
     );
   });
 
@@ -4480,7 +4497,7 @@ exit 0
     expect(dependabotConfig).toContain('interval: weekly');
   });
 
-  it('runs qualification workflows for pull requests targeting main, dev, and v2', () => {
+  it('keeps Phase 4a qualification workflows archived as manual workflow_dispatch runs', () => {
     for (const name of [
       'qualification-aut03.yml',
       'qualification-bak01.yml',
@@ -4489,7 +4506,8 @@ exit 0
     ]) {
       const workflow = parseYaml(readWorkflow(name));
       expect(workflow, name).toBeTruthy();
-      expect(workflow.on.pull_request.branches, name).toEqual(['main', 'dev', 'v2']);
+      expect(workflow.on.pull_request, name).toBeUndefined();
+      expect(Object.keys(workflow.on), name).toEqual(['workflow_dispatch']);
     }
   });
 

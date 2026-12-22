@@ -34,10 +34,13 @@ jobs:
   changes:
     name: Scope
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     outputs:
       frontend: ${{ steps.classify.outputs.frontend }}
+      repo_contracts: ${{ steps.classify.outputs.repo_contracts }}
       manager_server: ${{ steps.classify.outputs.manager_server }}
+      manager_fresh_race: ${{ steps.classify.outputs.manager_fresh_race }}
       runtime_supervisor: ${{ steps.classify.outputs.runtime_supervisor }}
       ingress: ${{ steps.classify.outputs.ingress }}
       windows_sqlite: ${{ steps.classify.outputs.windows_sqlite }}
@@ -45,6 +48,7 @@ jobs:
       bundle_boundary: ${{ steps.classify.outputs.bundle_boundary }}
       manager_runtime: ${{ steps.classify.outputs.manager_runtime }}
       runtime_lifecycle: ${{ steps.classify.outputs.runtime_lifecycle }}
+      runtime_e2e: ${{ steps.classify.outputs.runtime_e2e }}
       native_control: ${{ steps.classify.outputs.native_control }}
       docker: ${{ steps.classify.outputs.docker }}
       docker_all_images: ${{ steps.classify.outputs.docker_all_images }}
@@ -95,6 +99,50 @@ jobs:
     needs: changes
     if: needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.22.1'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run type-check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Check design tokens
+        run: npm run check:design-tokens
+
+      - name: Test web and frontend contracts
+        run: |
+          npm run test:web
+          npx vitest run \
+            tests/frontendArchitectureBoundaries.test.mjs \
+            tests/frontendTransportIsolation.test.mjs \
+            tests/localePluralForms.test.mjs \
+            tests/databaseMaintenanceUiIntegrity.test.mjs
+
+      - name: Build
+        run: npm --workspace apps/web run build:bundle
+        env:
+          VERSION: ci
+
+  repo-contracts:
+    name: Repo Contracts
+    needs: changes
+    if: needs.changes.outputs.repo_contracts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout code
@@ -111,10 +159,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # `npm run test` runs `test:repo`, and tests/imageEvidence.test.mjs shells out
-      # to the license collector, which reads every module's go.mod with
-      # `go mod edit -json` under GOPROXY=off. The toolchain therefore has to be
-      # installed before the repo tests, not only before the packaged preflight.
+      # `npm run test:repo` runs tests/imageEvidence.test.mjs, which shells out
+      # to the license collector and reads every module's go.mod with
+      # `go mod edit -json` under GOPROXY=off. The Go toolchain therefore has to
+      # be installed before the repo tests, not only before packaged preflight.
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -124,51 +172,29 @@ jobs:
             apps/ingress/go.mod
             apps/runtime-supervisor/go.sum
 
-      - name: Type check
-        run: npm run type-check
+      - name: Test repository contracts
+        run: npm run test:repo
 
-      - name: Lint
-        run: npm run lint
-
-      - name: Check design tokens
-        run: npm run check:design-tokens
-
-      - name: Test
-        run: npm run test
-
-      # `npm run test` collects the vitest files; this D lifecycle suite is
-      # native node:test under bin/ci, so no step above runs it. The runner exits
-      # nonzero on any failing case and prints the pass/fail counts.
+      # Native `node:test` acceptance suites under bin/ci and bin/upgrade are not
+      # collected by vitest, so run them directly here.
       - name: Test D harness lifecycle
         run: node --test bin/ci/fresh-adopt-lifecycle.test.mjs
 
-      # Same reason as above: the Panel Lite acceptance harness under bin/ci is
-      # native node:test, so `npm run test` never collects it. These cases need
-      # neither Docker nor a CPA.
       - name: Test Panel Lite acceptance harness
         run: node --test bin/ci/panel-lite-cpa-v8.test.mjs
 
-      # Same reason again: the Gate B/C readiness harness under bin/ci is native
-      # node:test, so `npm run test` never collects it. Its cases need neither
-      # Docker nor a candidate image.
       - name: Test Gate B/C readiness harness
         run: node --test bin/ci/readiness-gate-bc.test.mjs
 
-      # The Docker upgrade host orchestration script and its synthetic suite are
-      # native bash + node:test under bin/upgrade, so `npm run test` never
-      # collects them. Neither requires a live Docker daemon.
       - name: Test Docker upgrade orchestration
         run: |
           bash -n bin/upgrade-cpamp-v2.sh
           node --test bin/upgrade/upgrade-cpamp-v2.test.mjs
 
-      # The Upgrade Docker acceptance harness unit suite is native node:test
-      # under bin/ci (`upgrade-docker.yml` is manual/scheduled only, so PRs must
-      # exercise its Docker-free contract suite here).
       - name: Test Upgrade Docker acceptance harness
         run: node --test bin/ci/upgrade-docker.test.mjs
 
-      - name: Build
+      - name: Build packaged web bundle
         run: npm --workspace apps/web run build:bundle
         env:
           VERSION: ci
@@ -177,12 +203,12 @@ jobs:
         env:
           CPAMP_FULLWEB_PACKAGED_TEST: '1'
         run: go -C apps/manager-server test -count=1 -run '^TestReadOnlyStartupWizardPackagedTransport$' ./cmd/cpa-manager-plus
-
   manager-server:
     name: Manager Server
     needs: changes
     if: needs.changes.outputs.manager_server == 'true' || needs.changes.outputs.manager_runtime == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout code
@@ -475,8 +501,11 @@ jobs:
   manager-fresh-race:
     name: Manager Server Fresh race (${{ matrix.shard }}/4)
     needs: changes
-    if: needs.changes.outputs.manager_server == 'true'
+    if: >-
+      needs.changes.outputs.manager_server == 'true' &&
+      (needs.changes.outputs.manager_fresh_race == 'true' || github.event_name == 'push')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -556,6 +585,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.manager_server == 'true' && needs.changes.outputs.bundle_boundary == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -650,6 +680,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.runtime_supervisor == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       GOWORK: 'off'
       GOFLAGS: -mod=readonly
@@ -704,6 +735,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.runtime_supervisor == 'true'
     runs-on: windows-latest
+    timeout-minutes: 20
     env:
       GOWORK: 'off'
       GOFLAGS: -mod=readonly
@@ -738,6 +770,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ingress == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       GOWORK: 'off'
       GOFLAGS: -mod=readonly
@@ -883,6 +916,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.native_control == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -933,6 +967,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.arm64_linux == 'true'
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
     env:
       GOWORK: 'off'
       GOFLAGS: -mod=readonly
@@ -986,6 +1021,7 @@ jobs:
   docker-build:
     name: Docker Build
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs:
       - changes
     if: needs.changes.outputs.docker == 'true'
@@ -995,6 +1031,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up QEMU
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.docker_all_images == 'true'
         uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
 
       - name: Set up Docker Buildx
@@ -1013,15 +1050,35 @@ jobs:
           context: .
           file: Dockerfile
           target: slim
+          platforms: linux/amd64
           tags: seakee/cpamp:ci-slim
           push: false
           load: true
+          cache-from: type=gha,scope=docker-amd64
+          cache-to: type=gha,scope=docker-amd64,mode=min
+          build-args: |
+            VERSION=ci
+            SOURCE_COMMIT=${{ github.sha }}
+
+      - name: Build CPAMP full image
+        if: needs.changes.outputs.runtime_lifecycle == 'true' || needs.changes.outputs.docker_all_images == 'true'
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: Dockerfile
+          target: full
+          platforms: linux/amd64
+          tags: seakee/cpamp:latest
+          push: false
+          load: true
+          cache-from: type=gha,scope=docker-amd64
+          cache-to: type=gha,scope=docker-amd64,mode=min
           build-args: |
             VERSION=ci
             SOURCE_COMMIT=${{ github.sha }}
 
       - name: Build CPAMP slim images
-        if: needs.changes.outputs.docker_all_images == 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.docker_all_images == 'true'
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
@@ -1034,7 +1091,7 @@ jobs:
             SOURCE_COMMIT=${{ github.sha }}
 
       - name: Build CPAMP full images with pinned CPA
-        if: needs.changes.outputs.docker_all_images == 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.docker_all_images == 'true'
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
@@ -1045,13 +1102,6 @@ jobs:
           build-args: |
             VERSION=ci
             SOURCE_COMMIT=${{ github.sha }}
-
-      - name: Build native smoke images
-        if: needs.changes.outputs.runtime_lifecycle == 'true'
-        env:
-          VERSION: ci
-          SOURCE_COMMIT: ${{ github.sha }}
-        run: docker compose build
 
       - name: Run normal default CPA v8 Compose smoke
         if: needs.changes.outputs.runtime_lifecycle == 'true'
@@ -1069,15 +1119,65 @@ jobs:
             seakee/cpamp:latest \
             bin/tmp/runtime-slim-acquire-ci
 
+      - name: Run single-public-port Runtime smoke
+        if: needs.changes.outputs.runtime_lifecycle == 'true'
+        env:
+          CPAMP_SMOKE_PORT: '18317'
+          CPAMP_SMOKE_SKIP_BUILD: 'true'
+        run: bin/ci/runtime12-docker-smoke.sh
+
+  runtime-e2e:
+    name: Runtime E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs:
+      - changes
+    if: needs.changes.outputs.runtime_e2e == 'true' || (github.event_name == 'push' && needs.changes.outputs.runtime_lifecycle == 'true')
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: Build CPAMP slim image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: Dockerfile
+          target: slim
+          platforms: linux/amd64
+          tags: seakee/cpamp:ci-slim
+          push: false
+          load: true
+          cache-from: type=gha,scope=docker-amd64
+          build-args: |
+            VERSION=ci
+            SOURCE_COMMIT=${{ github.sha }}
+
+      - name: Build CPAMP full image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: Dockerfile
+          target: full
+          platforms: linux/amd64
+          tags: seakee/cpamp:latest
+          push: false
+          load: true
+          cache-from: type=gha,scope=docker-amd64
+          build-args: |
+            VERSION=ci
+            SOURCE_COMMIT=${{ github.sha }}
 
       - name: Run signed-slot self-update and rollback smoke
-        if: needs.changes.outputs.runtime_lifecycle == 'true'
         run: |
           python3 bin/ci/runtime-slot-self-update-smoke.py \
             seakee/cpamp:ci-slim \
             bin/tmp/runtime-slot-self-update-ci
+
       - name: Reject unsupported CPA v8 architecture without fallback
-        if: needs.changes.outputs.runtime_lifecycle == 'true'
         run: |
           if docker buildx build --platform linux/riscv64 --target cpa-v8-download \
               --build-arg VERSION=ci --build-arg SOURCE_COMMIT=${{ github.sha }} \
@@ -1087,46 +1187,35 @@ jobs:
           fi
           grep -F 'unsupported official CPA v8 target: linux/riscv64 (no v7 fallback)' /tmp/cpamp-unsupported-cpa-v8.log
 
-      - name: Run single-public-port Runtime smoke
-        if: needs.changes.outputs.runtime_lifecycle == 'true'
-        env:
-          CPAMP_SMOKE_PORT: '18317'
-          CPAMP_SMOKE_SKIP_BUILD: 'true'
-        run: bin/ci/runtime12-docker-smoke.sh
-
       - name: Run Runtime failure-behavior E2E
-        if: needs.changes.outputs.runtime_lifecycle == 'true'
         env:
           CPAMP_RUNTIME14_PORT: '18317'
           CPAMP_RUNTIME14_SKIP_BUILD: 'true'
         run: bin/ci/runtime14-failure-e2e.sh
 
       - name: Run Runtime activation and rollback E2E
-        if: needs.changes.outputs.runtime_lifecycle == 'true'
         env:
           CPAMP_RUNTIME17_PORT: '18317'
           CPAMP_RUNTIME17_SKIP_BUILD: 'true'
         run: bin/ci/runtime17-activation-e2e.sh
 
       - name: Run Runtime secret and state segmentation E2E
-        if: needs.changes.outputs.runtime_lifecycle == 'true'
         env:
           CPAMP_RUNTIME18_PORT: '18317'
           CPAMP_RUNTIME18_SKIP_BUILD: 'true'
         run: bin/ci/runtime18-secret-state-e2e.sh
 
       - name: Run Runtime Phase1 exit E2E
-        if: needs.changes.outputs.runtime_lifecycle == 'true'
         env:
           CPAMP_RUNTIME19_PORT: '18317'
           CPAMP_RUNTIME19_SKIP_BUILD: 'true'
         run: bin/ci/runtime19-phase1-exit-e2e.sh
-
   release-content:
     name: Release Content
     needs: changes
     if: needs.changes.outputs.release_content == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout code
@@ -1168,6 +1257,7 @@ jobs:
       - security
       - changes
       - frontend
+      - repo-contracts
       - manager-server
       - manager-fresh-race
       - manager-bundle-race
@@ -1178,9 +1268,11 @@ jobs:
       - native-control
       - arm64-linux
       - docker-build
+      - runtime-e2e
       - release-content
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Verify applicable checks
@@ -1188,6 +1280,7 @@ jobs:
           SECURITY_RESULT: ${{ needs.security.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FRONTEND_RESULT: ${{ needs.frontend.result }}
+          REPO_CONTRACTS_RESULT: ${{ needs['repo-contracts'].result }}
           MANAGER_SERVER_RESULT: ${{ needs['manager-server'].result }}
           MANAGER_FRESH_RACE_RESULT: ${{ needs['manager-fresh-race'].result }}
           MANAGER_BUNDLE_RACE_RESULT: ${{ needs['manager-bundle-race'].result }}
@@ -1198,6 +1291,7 @@ jobs:
           NATIVE_CONTROL_RESULT: ${{ needs['native-control'].result }}
           ARM64_LINUX_RESULT: ${{ needs['arm64-linux'].result }}
           DOCKER_BUILD_RESULT: ${{ needs['docker-build'].result }}
+          RUNTIME_E2E_RESULT: ${{ needs['runtime-e2e'].result }}
           RELEASE_CONTENT_RESULT: ${{ needs['release-content'].result }}
         shell: bash
         run: |
@@ -1212,6 +1306,7 @@ jobs:
           results=(
             "Scope:${CHANGES_RESULT}"
             "Frontend:${FRONTEND_RESULT}"
+            "Repo Contracts:${REPO_CONTRACTS_RESULT}"
             "Manager Server:${MANAGER_SERVER_RESULT}"
             "Manager Server Fresh race:${MANAGER_FRESH_RACE_RESULT}"
             "Manager Server bundle race:${MANAGER_BUNDLE_RACE_RESULT}"
@@ -1222,6 +1317,7 @@ jobs:
             "ARM64 Linux:${ARM64_LINUX_RESULT}"
             "Native Control:${NATIVE_CONTROL_RESULT}"
             "Docker Build:${DOCKER_BUILD_RESULT}"
+            "Runtime E2E:${RUNTIME_E2E_RESULT}"
             "Release Content:${RELEASE_CONTENT_RESULT}"
           )
 

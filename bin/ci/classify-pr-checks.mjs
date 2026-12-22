@@ -4,7 +4,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const CHECK_NAMES = [
   'frontend',
+  'repo_contracts',
   'manager_server',
+  'manager_fresh_race',
   'runtime_supervisor',
   'ingress',
   'windows_sqlite',
@@ -12,6 +14,7 @@ const CHECK_NAMES = [
   'bundle_boundary',
   'manager_runtime',
   'runtime_lifecycle',
+  'runtime_e2e',
   'native_control',
   'docker',
   'docker_all_images',
@@ -48,19 +51,27 @@ const triggersAllChecks = (filePath) =>
   filePath === 'tests/prCheckClassifier.test.mjs';
 
 const triggersFrontend = (filePath) =>
-  startsWithPath(filePath, '.github/workflows') ||
   startsWithPath(filePath, 'apps/web') ||
+  filePath === 'package.json' ||
+  filePath === 'package-lock.json' ||
+  filePath === '.nvmrc' ||
+  filePath === 'eslint.config.js' ||
+  // The design-token checker, its committed baseline and its runtime property
+  // registry run directly in the Frontend job.
+  filePath === 'bin/ci/check-design-tokens.mjs' ||
+  filePath === 'bin/ci/design-token-baseline.json' ||
+  filePath === 'bin/ci/design-token-runtime-properties.json';
+
+const triggersRepoContracts = (filePath) =>
+  startsWithPath(filePath, '.github/workflows') ||
   startsWithPath(filePath, 'tests') ||
-  filePath === 'README.md' ||
-  filePath === 'README_CN.md' ||
-  filePath === 'README_JA.md' ||
   filePath === 'package.json' ||
   filePath === 'package-lock.json' ||
   // The legacy Pages redirect site is covered by tests/pagesRedirect.test.mjs,
-  // which the Frontend job runs: a redirect edit must schedule it.
+  // which the Repo Contracts job runs: a redirect edit must schedule it.
   startsWithPath(filePath, 'bin/pages-redirect') ||
   // The toolchain baseline assertions live in tests/ciWorkflowIntegrity.test.mjs,
-  // which the Frontend job runs: the Node baseline, every image base and every
+  // which runs in Repo Contracts: the Node baseline, every image base and every
   // Go module manifest that carries the Go directive.
   filePath === '.nvmrc' ||
   filePath === 'Dockerfile' ||
@@ -68,8 +79,10 @@ const triggersFrontend = (filePath) =>
   filePath === 'apps/ingress/go.mod' ||
   filePath === 'apps/runtime-supervisor/go.mod' ||
   filePath === '.github/dependabot.yml' ||
-  filePath === 'eslint.config.js' ||
   filePath === 'bin/install-cpamp.sh' ||
+  startsWithPath(filePath, 'bin/build') ||
+  startsWithPath(filePath, 'apps/web/fullweb') ||
+  filePath === 'apps/manager-server/cmd/cpa-manager-plus/startup_readonly_wizard_test.go' ||
   filePath === 'bin/ci/validate-cpa-v8-evidence.mjs' ||
   filePath === 'bin/ci/run-cpa-v8-qualification.mjs' ||
   filePath === 'bin/ci/prepare-cpa-v8-artifact.py' ||
@@ -77,30 +90,21 @@ const triggersFrontend = (filePath) =>
   filePath === 'bin/ci/cpa-v8-usage-fixtures.mjs' ||
   filePath === 'bin/ci/cpa-v8-stage-fixtures.mjs' ||
   filePath === 'bin/ci/cpa-v8-extension-fixtures.mjs' ||
-  // The D acceptance and its native `node:test` lifecycle suite run in the
-  // Frontend job, which is the job that runs the repository's Node tests.
+  // Native `node:test` acceptance suites under bin/ci and bin/upgrade run in
+  // the Repo Contracts job.
   filePath === 'bin/ci/fresh-adopt-network.mjs' ||
   filePath === 'bin/ci/fresh-adopt-lifecycle.test.mjs' ||
   filePath === 'bin/ci/fresh-adopt-redaction.mjs' ||
-  // The Panel Lite acceptance and its native `node:test` suite run in the
-  // Frontend job as well.
   filePath === 'bin/ci/panel-lite-cpa-v8.mjs' ||
   filePath === 'bin/ci/panel-lite-cpa-v8.test.mjs' ||
-  // The Gate B/C readiness evidence harness and its native `node:test` suite run
-  // in the Frontend job; the report that quotes its observations is part of the
-  // same change and must keep that job scheduled.
   filePath === 'bin/ci/readiness-gate-bc.mjs' ||
   filePath === 'bin/ci/readiness-gate-bc.test.mjs' ||
-  // The Docker upgrade host script, its synthetic `node:test` suite, and the
-  // Upgrade Docker harness `node:test` suite run in the Frontend job.
   filePath === 'bin/upgrade-cpamp-v2.sh' ||
   filePath === 'bin/cpamp-docker-storage.sh' ||
   filePath === 'docker-compose.bind.yml' ||
   startsWithPath(filePath, 'bin/upgrade') ||
   filePath === 'bin/ci/upgrade-docker.mjs' ||
   filePath === 'bin/ci/upgrade-docker.test.mjs' ||
-  // The design-token checker, its committed baseline and its runtime property
-  // registry run in the Frontend job alongside tests/designTokenCheck.test.mjs.
   filePath === 'bin/ci/check-design-tokens.mjs' ||
   filePath === 'bin/ci/design-token-baseline.json' ||
   filePath === 'bin/ci/design-token-runtime-properties.json' ||
@@ -124,6 +128,27 @@ const managerServerModuleFile = (filePath, relativePath) =>
 
 const managerServerDependencyFile = (filePath) =>
   filePath === 'apps/manager-server/go.mod' || filePath === 'apps/manager-server/go.sum';
+
+const triggersManagerFreshRace = (filePath) =>
+  managerServerModuleFile(filePath, 'cmd/cpa-manager-plus') ||
+  managerServerModuleFile(filePath, 'internal/processlock') ||
+  managerServerModuleFile(filePath, 'internal/repository/freshstore') ||
+  managerServerModuleFile(filePath, 'internal/repository/freshkeys') ||
+  managerServerModuleFile(filePath, 'internal/service/fresh') ||
+  managerServerModuleFile(filePath, 'internal/service/freshrouting') ||
+  managerServerModuleFile(filePath, 'internal/service/freshstrategy') ||
+  managerServerModuleFile(filePath, 'internal/service/cpa') ||
+  managerServerModuleFile(filePath, 'internal/service/freshkeyapply') ||
+  managerServerModuleFile(filePath, 'internal/service/freshconfig') ||
+  managerServerModuleFile(filePath, 'internal/http/controller/freshbootstrap') ||
+  managerServerModuleFile(filePath, 'internal/domain/bootstrap') ||
+  managerServerModuleFile(filePath, 'internal/service/bootstrap') ||
+  managerServerModuleFile(filePath, 'internal/repository/setting') ||
+  managerServerModuleFile(filePath, 'internal/store') ||
+  managerServerModuleFile(filePath, 'internal/config') ||
+  managerServerModuleFile(filePath, 'internal/app') ||
+  managerServerModuleFile(filePath, 'internal/http/router') ||
+  managerServerDependencyFile(filePath);
 
 const triggersWindowsSQLite = (filePath) =>
   managerServerModuleFile(filePath, 'internal/repository/sqlite') ||
@@ -198,6 +223,24 @@ const triggersRuntimeLifecycle = (filePath) =>
   filePath === 'docker-compose.yml' ||
   filePath === 'docker-compose.bind.yml' ||
   filePath === 'docker-compose.manager.yml';
+
+const triggersRuntimeE2E = (filePath) =>
+  startsWithPath(filePath, 'apps/runtime-supervisor') ||
+  startsWithPath(filePath, 'apps/ingress') ||
+  startsWithPath(filePath, 'docker/runtime') ||
+  managerServerModuleFile(filePath, 'internal/service/runtime') ||
+  managerServerModuleFile(filePath, 'internal/service/cpaupdate') ||
+  managerServerModuleFile(filePath, 'internal/command/runtimeconfig') ||
+  filePath === 'bin/release/cpa-v8-pins.json' ||
+  filePath === 'bin/ci/runtime-slot-self-update-smoke.py' ||
+  filePath.startsWith('bin/ci/runtime14-') ||
+  filePath.startsWith('bin/ci/runtime17-') ||
+  filePath.startsWith('bin/ci/runtime18-') ||
+  filePath.startsWith('bin/ci/runtime19-') ||
+  filePath === 'Dockerfile' ||
+  filePath === 'docker-compose.yml' ||
+  filePath === 'docker-compose.bind.yml' ||
+  filePath === 'docker-compose.manager.yml';
 const triggersNativeControl = (filePath) =>
   startsWithPath(filePath, 'bin/native') ||
   filePath === 'bin/release/package-native.sh' ||
@@ -251,7 +294,9 @@ const triggersReleaseContent = (filePath) =>
   filePath === 'bin/release/cpa-v8-pins.json';
 
 const triggersArm64Linux = (filePath) =>
-  startsWithPath(filePath, 'apps/manager-server') ||
+  managerServerModuleFile(filePath, 'internal/service/updatecheck') ||
+  managerServerModuleFile(filePath, 'internal/service/upgradeworker') ||
+  managerServerDependencyFile(filePath) ||
   startsWithPath(filePath, 'apps/runtime-supervisor') ||
   startsWithPath(filePath, 'bin/native') ||
   filePath === 'bin/release/package-native.sh' ||
@@ -267,7 +312,9 @@ export const classifyChangedFiles = (changedFiles) => {
 
   return {
     frontend,
+    repo_contracts: files.some(triggersRepoContracts),
     manager_server: managerServer,
+    manager_fresh_race: files.some(triggersManagerFreshRace),
     runtime_supervisor: files.some(triggersRuntimeSupervisor),
     ingress: files.some(triggersIngress),
     windows_sqlite: files.some(triggersWindowsSQLite),
@@ -275,6 +322,7 @@ export const classifyChangedFiles = (changedFiles) => {
     bundle_boundary: files.some(triggersBundleBoundary),
     manager_runtime: files.some(triggersManagerRuntime),
     runtime_lifecycle: files.some(triggersRuntimeLifecycle),
+    runtime_e2e: files.some(triggersRuntimeE2E),
     native_control: files.some(triggersNativeControl),
     docker: files.some(triggersDocker),
     docker_all_images: files.some(triggersDockerAllImages),
