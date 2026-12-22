@@ -2542,6 +2542,20 @@ func catchUpUsageAggregate(t *testing.T, st *store.Store) {
 	if !pricingComplete {
 		t.Fatal("usage pricing catch-up did not complete")
 	}
+	cubeComplete := false
+	for iteration := range 100 {
+		result, err := st.CatchUpUsageAnalyticsCube(ctx, 2, nowMS+150+int64(iteration))
+		if err != nil {
+			t.Fatalf("catch up usage analytics cube: %v", err)
+		}
+		if !result.Pending {
+			cubeComplete = true
+			break
+		}
+	}
+	if !cubeComplete {
+		t.Fatal("usage analytics cube catch-up did not complete")
+	}
 
 	for _, catchUp := range []struct {
 		name string

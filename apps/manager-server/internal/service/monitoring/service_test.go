@@ -5643,6 +5643,15 @@ func catchUpMonitoringArchiveDeleteReadiness(t *testing.T, ctx context.Context, 
 			}
 		}
 	}
+	for {
+		result, err := db.CatchUpUsageAnalyticsCube(ctx, 100, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("catch up analytics cube: %v", err)
+		}
+		if !result.Pending {
+			break
+		}
+	}
 }
 
 func catchUpMonitoringHourlyRollup(t *testing.T, ctx context.Context, db *store.Store) {

@@ -886,6 +886,7 @@ func TestFreshDerivedRollupAndArchiveWorkersEnableArchiveDeletionAndRetention(t 
 	app.usageDerivedRollupWorker.Wake()
 	app.usageHourlyAggregateWorker.Wake()
 	app.usageProjection.Wake()
+	app.usageAnalyticsCubeWorker.Wake()
 
 	cutoffMS := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
 	created, err := app.legacyApp.UsageService.CreateArchive(t.Context(), cutoffMS)
@@ -909,6 +910,7 @@ func TestFreshDerivedRollupAndArchiveWorkersEnableArchiveDeletionAndRetention(t 
 		app.usageDerivedRollupWorker.Wake()
 		app.usageHourlyAggregateWorker.Wake()
 		app.usageProjection.Wake()
+		app.usageAnalyticsCubeWorker.Wake()
 		time.Sleep(25 * time.Millisecond)
 	}
 	if verifyErr != nil {
@@ -922,6 +924,7 @@ func TestFreshDerivedRollupAndArchiveWorkersEnableArchiveDeletionAndRetention(t 
 			break
 		}
 		app.usageProjection.Wake()
+		app.usageAnalyticsCubeWorker.Wake()
 		time.Sleep(25 * time.Millisecond)
 	}
 	if deleteErr != nil {

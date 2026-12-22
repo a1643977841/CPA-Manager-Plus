@@ -13,6 +13,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/coverageincomplete"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagecube"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagepricing"
@@ -590,15 +591,29 @@ func (r *Repository) RawCoverage(ctx context.Context, fromTimestampMS, toTimesta
 	if fromTimestampMS <= 0 || toTimestampMS <= fromTimestampMS {
 		return RawCoverage{}, fmt.Errorf("invalid usage coverage range")
 	}
-	coverage := RawCoverage{
-		FromTimestampMS: fromTimestampMS,
-		ToTimestampMS:   toTimestampMS,
-	}
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return RawCoverage{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	coverage, err := r.RawCoverageTx(ctx, tx, fromTimestampMS, toTimestampMS)
+	if err != nil {
+		return RawCoverage{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RawCoverage{}, err
+	}
+	return coverage, nil
+}
+
+func (r *Repository) RawCoverageTx(ctx context.Context, tx *sql.Tx, fromTimestampMS, toTimestampMS int64) (RawCoverage, error) {
+	if fromTimestampMS <= 0 || toTimestampMS <= fromTimestampMS {
+		return RawCoverage{}, fmt.Errorf("invalid usage coverage range")
+	}
+	coverage := RawCoverage{
+		FromTimestampMS: fromTimestampMS,
+		ToTimestampMS:   toTimestampMS,
+	}
 	fullFromDay := (fromTimestampMS + utcDayMS - 1) / utcDayMS
 	fullToDay := toTimestampMS / utcDayMS
 	leftEnd, rightStart := toTimestampMS, toTimestampMS
@@ -647,20 +662,28 @@ func (r *Repository) RawCoverage(ctx context.Context, fromTimestampMS, toTimesta
 			coverage.IncompleteDays = append(coverage.IncompleteDays, CoverageIncompleteDay{Day: mark.Day, Reason: mark.Reason})
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return RawCoverage{}, err
-	}
 	return coverage, nil
 }
 
 // HasDeletedRaw is used only for partial-hour routing after the enclosing
 // request has already established that deleted raw exists somewhere in range.
 func (r *Repository) HasDeletedRaw(ctx context.Context, fromTimestampMS, toTimestampMS int64) (bool, error) {
+	return hasDeletedRawOn(ctx, r.db, fromTimestampMS, toTimestampMS)
+}
+
+// HasDeletedRawTx runs HasDeletedRaw inside an existing read-only snapshot transaction.
+func (r *Repository) HasDeletedRawTx(ctx context.Context, tx *sql.Tx, fromTimestampMS, toTimestampMS int64) (bool, error) {
+	return hasDeletedRawOn(ctx, tx, fromTimestampMS, toTimestampMS)
+}
+
+func hasDeletedRawOn(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, fromTimestampMS, toTimestampMS int64) (bool, error) {
 	if fromTimestampMS >= toTimestampMS {
 		return false, nil
 	}
 	var exists bool
-	err := r.db.QueryRowContext(ctx, `select exists (
+	err := q.QueryRowContext(ctx, `select exists (
 		select 1 from usage_archive_event_refs
 		where timestamp_ms >= ? and timestamp_ms < ? and raw_deleted_at_ms is not null
 	)`, fromTimestampMS, toTimestampMS).Scan(&exists)
@@ -668,11 +691,21 @@ func (r *Repository) HasDeletedRaw(ctx context.Context, fromTimestampMS, toTimes
 }
 
 func (r *Repository) RawEventCount(ctx context.Context, fromTimestampMS, toTimestampMS int64) (int64, error) {
+	return rawEventCountOn(ctx, r.db, fromTimestampMS, toTimestampMS)
+}
+
+func (r *Repository) RawEventCountTx(ctx context.Context, tx *sql.Tx, fromTimestampMS, toTimestampMS int64) (int64, error) {
+	return rawEventCountOn(ctx, tx, fromTimestampMS, toTimestampMS)
+}
+
+func rawEventCountOn(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, fromTimestampMS, toTimestampMS int64) (int64, error) {
 	if fromTimestampMS <= 0 || toTimestampMS <= fromTimestampMS {
 		return 0, fmt.Errorf("invalid usage raw event count range")
 	}
 	var count int64
-	if err := r.db.QueryRowContext(ctx, `select count(*) from usage_events
+	if err := q.QueryRowContext(ctx, `select count(*) from usage_events
 		where timestamp_ms >= ? and timestamp_ms < ?`, fromTimestampMS, toTimestampMS).Scan(&count); err != nil {
 		return 0, err
 	}
@@ -2101,6 +2134,33 @@ func validateCurrentDeleteReadiness(
 		return hourlyAggregateCoverageState{}, err
 	}
 
+	var cubeVersion int
+	var cubeStateRevision, cubeStatus string
+	var cubeCoverage int64
+	err = tx.QueryRowContext(ctx, `select
+		schema_version, structure_revision, status, coverage_event_id
+		from usage_analytics_cube_state where rollup_name = ?`,
+		usagecube.RollupName,
+	).Scan(&cubeVersion, &cubeStateRevision, &cubeStatus, &cubeCoverage)
+	if errors.Is(err, sql.ErrNoRows) {
+		return hourlyAggregateCoverageState{}, fmt.Errorf("%w: analytics cube state is missing", ErrCoverageIncomplete)
+	}
+	if err != nil {
+		return hourlyAggregateCoverageState{}, err
+	}
+	if err := validateDerivedCoverage(
+		"analytics cube",
+		cubeVersion,
+		usagecube.SchemaVersion,
+		cubeStateRevision,
+		usagecube.StructureRevisionFromPricing(pricingRevision),
+		cubeStatus,
+		cubeCoverage,
+		run.TargetEventID,
+	); err != nil {
+		return hourlyAggregateCoverageState{}, err
+	}
+
 	for _, stateRequirement := range []struct {
 		name             string
 		expectedVersion  int
@@ -2367,6 +2427,8 @@ const archiveRecordExpression = `json_patch(
 		'failed', e.failed,
 		'fail_status_code', coalesce(e.fail_status_code, 0),
 		'fail_summary', coalesce(e.fail_summary, ''),
+		'fail_code', coalesce(e.fail_code, ''),
+		'client_category', coalesce(e.client_category, ''),
 			'response_metadata', case
 				when json_valid(e.response_metadata_json) then json(e.response_metadata_json)
 				else null

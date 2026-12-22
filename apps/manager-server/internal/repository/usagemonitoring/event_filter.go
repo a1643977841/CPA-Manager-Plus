@@ -169,6 +169,14 @@ func eventFilterConditions(filter AnalyticsFilter, prefix string, projected bool
 	addInCondition(column("header_error_code"), filter.HeaderErrorCodes)
 	addInCondition(column("header_quota_plan_type"), filter.HeaderQuotaPlans)
 	addInCondition(column("header_trace_id"), filter.HeaderTraceIDs)
+	if normalized := normalizeLowerFilterValues(filter.ClientCategories); len(normalized) > 0 {
+		conditions = append(conditions, "coalesce(nullif(lower(trim("+column("client_category")+")), ''), 'unknown') in (select value from json_each(?))")
+		args = append(args, encodeJSONFilterValues(normalized))
+	}
+	if normalized := normalizeLowerFilterValues(filter.FailCodes); len(normalized) > 0 {
+		conditions = append(conditions, "lower(trim(coalesce("+column("fail_code")+", ''))) in (select value from json_each(?))")
+		args = append(args, encodeJSONFilterValues(normalized))
+	}
 	if !filter.IncludeFailed {
 		conditions = append(conditions, column("failed")+" = 0")
 	}

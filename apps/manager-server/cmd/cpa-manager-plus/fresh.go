@@ -315,6 +315,7 @@ type freshApplication struct {
 	accountHistoryRollupWorker     *worker.AccountHistoryRollupWorker
 	usageDerivedRollupWorker       *worker.UsagePricingRollupWorker
 	usageHourlyAggregateWorker     *worker.UsageHourlyAggregateWorker
+	usageAnalyticsCubeWorker       *worker.UsageAnalyticsCubeWorker
 	usageCacheMigrationWorker      *worker.UsageCacheAccountingMigrationWorker
 	retentionWorker                *worker.UsageArchiveRetentionWorker
 	afterCloseMarked               func()
@@ -440,8 +441,13 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	a.accountHistoryRollupWorker.SetInitialDelay(0)
 	a.usageDerivedRollupWorker = worker.NewUsagePricingRollupWorker(legacyStore)
 	a.usageDerivedRollupWorker.SetInitialDelay(3 * time.Second)
+	a.usageAnalyticsCubeWorker = worker.NewUsageAnalyticsCubeWorker(legacyStore)
+	a.usageAnalyticsCubeWorker.SetInitialDelay(10 * time.Second)
 	if legacyContext.ModelPriceService != nil {
-		legacyContext.ModelPriceService.SetPricesChangedNotifier(a.usageDerivedRollupWorker.Wake)
+		legacyContext.ModelPriceService.SetPricesChangedNotifier(func() {
+			a.usageDerivedRollupWorker.Wake()
+			a.usageAnalyticsCubeWorker.Wake()
+		})
 	}
 	if cfg.DashboardHourlyRollupEnabled {
 		a.usageHourlyAggregateWorker = worker.NewUsageHourlyAggregateWorker(legacyStore)
@@ -483,6 +489,9 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 			if a.usageHourlyAggregateWorker != nil {
 				a.usageHourlyAggregateWorker.Wake()
 			}
+			if a.usageAnalyticsCubeWorker != nil {
+				a.usageAnalyticsCubeWorker.Wake()
+			}
 			if a.usageProjection != nil {
 				a.usageProjection.Wake()
 			}
@@ -519,6 +528,9 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		if a.usageHourlyAggregateWorker != nil {
 			a.usageHourlyAggregateWorker.Wake()
 		}
+		if a.usageAnalyticsCubeWorker != nil {
+			a.usageAnalyticsCubeWorker.Wake()
+		}
 		if a.usageProjection != nil {
 			a.usageProjection.Wake()
 		}
@@ -527,6 +539,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		a.accountHistoryRollupWorker,
 		a.usageDerivedRollupWorker,
 		a.usageHourlyAggregateWorker,
+		a.usageAnalyticsCubeWorker,
 		collector.UsageEventHandlerFunc(func(ctx context.Context, _ collector.RuntimeConfig, events []usage.Event) {
 			if a.usageProjection != nil {
 				a.usageProjection.HandleUsageEvents(ctx, events)
@@ -956,6 +969,9 @@ func (a *freshApplication) startDatabaseMaintenance(ctx context.Context) {
 		if a.usageHourlyAggregateWorker != nil {
 			a.usageHourlyAggregateWorker.Start(ctx)
 		}
+		if a.usageAnalyticsCubeWorker != nil {
+			a.usageAnalyticsCubeWorker.Start(ctx)
+		}
 		a.usageProjection.Start(ctx)
 		if a.legacyStore != nil {
 			a.legacyStore.StartDerivedMaintenance(ctx)
@@ -1063,6 +1079,9 @@ func (a *freshApplication) Close() {
 		}
 		if a.usageHourlyAggregateWorker != nil {
 			a.usageHourlyAggregateWorker.Wait()
+		}
+		if a.usageAnalyticsCubeWorker != nil {
+			a.usageAnalyticsCubeWorker.Wait()
 		}
 		if a.usageProjection != nil {
 			a.usageProjection.Wait()

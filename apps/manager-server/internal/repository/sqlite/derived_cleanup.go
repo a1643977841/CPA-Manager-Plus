@@ -44,6 +44,7 @@ var derivedLegacyTables = []string{
 	usageAccountModelSourceLegacy,
 	usagePricingAccountSourceLegacy,
 	usageCodexLegacyIdentityEvidenceLegacy,
+	usageAnalyticsCubeSourceLegacy,
 }
 
 type OfflineCleanupResult struct {
@@ -134,6 +135,8 @@ var derivedIndexStatements = []struct {
 		`create index if not exists idx_gateway_credential_binding_history_auth_id on gateway_credential_source_bindings(source_auth_id)`},
 	{"idx_usage_events_timestamp", "usage_events", `create index if not exists idx_usage_events_timestamp on usage_events(timestamp_ms)`},
 	{"idx_usage_events_ts_latency_ttft_cover", "usage_events", `create index if not exists idx_usage_events_ts_latency_ttft_cover on usage_events(timestamp_ms, latency_ms, ttft_ms)`},
+	{"idx_usage_events_failed_ts", "usage_events", `create index if not exists idx_usage_events_failed_ts on usage_events(timestamp_ms, fail_status_code, fail_code) where failed = 1`},
+	{"idx_usage_events_ts_client_cat", "usage_events", `create index if not exists idx_usage_events_ts_client_cat on usage_events(timestamp_ms, client_category)`},
 	{"idx_usage_events_request_id", "usage_events", `create index if not exists idx_usage_events_request_id on usage_events(request_id)`},
 	{"idx_usage_events_model", "usage_events", `create index if not exists idx_usage_events_model on usage_events(model)`},
 	{"idx_usage_events_auth_index", "usage_events", `create index if not exists idx_usage_events_auth_index on usage_events(auth_index)`},
@@ -213,6 +216,7 @@ var derivedIndexStatements = []struct {
 	{"idx_usage_account_model_rollups_last_seen", usageAccountModelRollupsTable, `create index if not exists idx_usage_account_model_rollups_last_seen on usage_account_model_rollups(last_seen_ms)`},
 	{"idx_usage_account_model_rollups_auth_index", usageAccountModelRollupsTable, `create index if not exists idx_usage_account_model_rollups_auth_index on usage_account_model_rollups(auth_index)`},
 	{"idx_usage_pricing_hourly_bucket", "usage_pricing_hourly_rollups_v1", `create index if not exists idx_usage_pricing_hourly_bucket on usage_pricing_hourly_rollups_v1(structure_revision, bucket_ms)`},
+	{"idx_usage_analytics_cube_rev_bucket", usageAnalyticsCubeTable, `create index if not exists idx_usage_analytics_cube_rev_bucket on usage_analytics_hourly_cube_v1(structure_revision, bucket_ms)`},
 	{"idx_usage_pricing_account_key", usagePricingAccountRollupsTable, `create index if not exists idx_usage_pricing_account_key on usage_pricing_account_rollups_v1(structure_revision, account_key)`},
 	{"idx_usage_monitoring_account_daily_bucket", usageMonitoringAccountDailyTable, `create index if not exists idx_usage_monitoring_account_daily_bucket on usage_monitoring_account_daily_rollups_v1(structure_revision, bucket_ms)`},
 	{"idx_usage_monitoring_account_daily_credential_window", usageMonitoringAccountDailyTable, `create index if not exists idx_usage_monitoring_account_daily_credential_window on usage_monitoring_account_daily_rollups_v1(structure_revision, trim(auth_file_snapshot), trim(auth_index), bucket_ms)`},
@@ -952,6 +956,7 @@ func staleDerivedCleanupTargets(ctx context.Context, db *sql.DB) ([]derivedClean
 		revisionColumn string
 	}{
 		{[]string{"usage_pricing_hourly_rollups_v1", usagePricingAccountRollupsTable}, "usage_pricing_rollup_state", "pricing_v1", "structure_revision"},
+		{[]string{usageAnalyticsCubeTable}, usageAnalyticsCubeState, "cube_v1", "structure_revision"},
 		{[]string{usageMonitoringAccountDailyTable, usageMonitoringAPIKeyDailyTable}, usageMonitoringRollupStateTable, usageMonitoringStatsRollupName, "structure_revision"},
 	} {
 		var activeRevision string

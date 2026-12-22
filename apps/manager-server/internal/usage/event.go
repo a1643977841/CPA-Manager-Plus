@@ -42,6 +42,7 @@ type Event struct {
 	XForwardedFor         string `json:"-"`
 	UserAgent             string `json:"-"`
 	AuthType              string `json:"auth_type,omitempty"`
+	ClientCategory        string `json:"client_category,omitempty"`
 	AuthIndex             string `json:"auth_index,omitempty"`
 	Source                string `json:"source,omitempty"`
 	SourceHash            string `json:"source_hash,omitempty"`
@@ -82,6 +83,7 @@ type Event struct {
 	TTFTMS                       *int64 `json:"ttft_ms,omitempty"`
 	Failed                       bool   `json:"failed"`
 	FailStatusCode               int    `json:"fail_status_code,omitempty"`
+	FailCode                     string `json:"fail_code,omitempty"`
 	FailSummary                  string `json:"fail_summary,omitempty"`
 	// FailBody is retained only in the local DB as a sensitive internal field.
 	// Public APIs, compatible payloads, and exports must use FailSummary instead.
@@ -191,6 +193,7 @@ type Payload struct {
 }
 
 const (
+	maxFailCodeBytes                           = 64
 	maxFailSummaryBytes                        = 4096
 	maxClientIPBytes                           = 64
 	maxXForwardedForBytes                      = 2048
@@ -696,6 +699,41 @@ func ReasoningTokensSeparateFromOutput(context CacheInputContext) bool {
 	return false
 }
 
+// SQLReasoningTokensSeparateFromOutputExpression returns a SQLite boolean
+// integer expression (1 or 0) mirroring ReasoningTokensSeparateFromOutput.
+func SQLReasoningTokensSeparateFromOutputExpression(
+	resolvedCol, requestedCol, displayCol, executorCol, providerCol, providerSnapshotCol, authTypeCol string,
+) string {
+	norm := func(col string) string {
+		return "lower(trim(coalesce(" + col + ", '')))"
+	}
+	isGeminiModel := func(col string) string {
+		return "instr(" + norm(col) + ", 'gemini') > 0"
+	}
+	isInclusiveModel := func(col string) string {
+		m := norm(col)
+		return "(instr(" + m + ", 'claude') > 0 or instr(" + m + ", 'anthropic') > 0 or " +
+			"instr(" + m + ", 'gpt-') > 0 or instr(" + m + ", 'openai') > 0 or " +
+			"instr(" + m + ", 'o1') > 0 or instr(" + m + ", 'o3') > 0 or " +
+			"instr(" + m + ", 'o4') > 0 or instr(" + m + ", 'codex') > 0)"
+	}
+	isGeminiProvider := func(col string) string {
+		v := norm(col)
+		return "(instr(" + v + ", 'gemini') > 0 or instr(" + v + ", 'aistudio') > 0 or " +
+			"instr(" + v + ", 'ai_studio') > 0 or instr(" + v + ", 'ai-studio') > 0)"
+	}
+	return "(case " +
+		"when " + isGeminiModel(resolvedCol) + " then 1 " +
+		"when " + isInclusiveModel(resolvedCol) + " then 0 " +
+		"when " + isGeminiModel(requestedCol) + " then 1 " +
+		"when " + isInclusiveModel(requestedCol) + " then 0 " +
+		"when " + isGeminiModel(displayCol) + " then 1 " +
+		"when " + isInclusiveModel(displayCol) + " then 0 " +
+		"when " + isGeminiProvider(executorCol) + " or " + isGeminiProvider(providerCol) + " or " +
+		isGeminiProvider(providerSnapshotCol) + " or " + isGeminiProvider(authTypeCol) + " then 1 " +
+		"else 0 end)"
+}
+
 func RawCacheAccountingHintsFromJSON(raw string) RawCacheAccountingHints {
 	return rawCacheAccountingHintsFromJSON(raw, 0)
 }
@@ -908,7 +946,7 @@ func NormalizeRaw(raw []byte) (Event, error) {
 	latencyMS := readOptionalInt(record, "latency_ms", "latencyMs", "duration_ms", "durationMs", "elapsed_ms", "elapsedMs")
 	ttftMS := readOptionalInt(record, "ttft_ms", "ttftMs", "time_to_first_token_ms", "timeToFirstTokenMs")
 	failed := readFailed(record)
-	failStatusCode, failBody := readFailFields(record)
+	failStatusCode, failCode, failBody := readFailFields(record)
 	failSummary := FailSummaryFromBody(failBody)
 	redacted := redactValue(payload)
 	redactedJSON, _ := json.Marshal(redacted)
@@ -1027,6 +1065,7 @@ func NormalizeRaw(raw []byte) (Event, error) {
 		NormalizedUncachedInputTokens: cacheAccounting.UncachedInputTokens,
 		NormalizedTotalInputTokens:    cacheAccounting.TotalInputTokens,
 		NormalizedCacheReadTokens:     cacheAccounting.CacheReadTokens,
+		FailCode:                      failCode,
 		NormalizedCacheCreationTokens: cacheAccounting.CacheCreationTokens,
 		TotalTokens:                   totalTokens,
 		LatencyMS:                     latencyMS,
@@ -1215,7 +1254,7 @@ func readFailed(record map[string]any) bool {
 	return first(record, "error", "error_message", "errorMessage") != nil
 }
 
-func readFailFields(record map[string]any) (int64, string) {
+func readFailFields(record map[string]any) (int64, string, string) {
 	fail := map[string]any{}
 	if nested, ok := first(record, "fail").(map[string]any); ok {
 		fail = nested
@@ -1224,11 +1263,229 @@ func readFailFields(record map[string]any) (int64, string) {
 	if statusCode == 0 {
 		statusCode = readInt(record, "fail_status_code", "failStatusCode")
 	}
+	failCode := readString(fail, "code")
+	if failCode == "" {
+		failCode = readString(record, "fail_code", "failCode")
+	}
 	body := readString(fail, "body")
 	if body == "" {
 		body = readString(record, "fail_body", "failBody")
 	}
-	return statusCode, body
+	return statusCode, SanitizeFailCode(failCode), body
+}
+
+// SanitizeFailCode normalizes a failure code to a lowercase, bounded ASCII slug
+// (maximum 64 bytes) and drops values resembling credentials or email addresses.
+var sensitiveFailCodePrefixPattern = regexp.MustCompile(`^(?:sk-|aiza|gh[pousr]_|github_pat_|xox[a-z0-9_-]*|hf_|glpat-|ya29\.|cpamp_|sess-|pk_(?:live|test)_|rk_(?:live|test)_|akia[0-9a-z]{12,})`)
+
+func SanitizeFailCode(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" ||
+		ContainsCredential(trimmed) ||
+		SanitizeCredentialText(trimmed) != trimmed ||
+		emailRegex.MatchString(trimmed) ||
+		containsSensitiveFailCodeSegment(trimmed) {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	var b strings.Builder
+	b.Grow(min(len(lower), maxFailCodeBytes))
+	prevUnderscore := false
+	for i := range len(lower) {
+		c := lower[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == ':':
+			b.WriteByte(c)
+			prevUnderscore = false
+		case c == '_' || c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			if b.Len() > 0 && !prevUnderscore {
+				b.WriteByte('_')
+				prevUnderscore = true
+			}
+		}
+		if b.Len() >= maxFailCodeBytes {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "_.-:")
+}
+
+func containsSensitiveFailCodeSegment(value string) bool {
+	segments := strings.FieldsFunc(value, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', '/', '\\', '=', '?', '&', ',', ';', '|', '\'', '"', '(', ')', '[', ']', '{', '}', '<', '>':
+			return true
+		default:
+			return false
+		}
+	})
+	for _, seg := range segments {
+		if seg == "" {
+			continue
+		}
+		lowerSeg := strings.ToLower(seg)
+		if lowerSeg == "bearer" && len(segments) > 1 {
+			return true
+		}
+		parts := strings.Split(seg, ":")
+		for _, part := range parts {
+			if part == "" {
+				continue
+			}
+			lowerPart := strings.ToLower(part)
+			if lowerPart == "bearer" && (len(segments) > 1 || len(parts) > 1) {
+				return true
+			}
+			if strings.HasPrefix(part, "eyJ") || (strings.HasPrefix(lowerPart, "eyj") && len(part) >= 12) {
+				return true
+			}
+			if sensitiveFailCodePrefixPattern.MatchString(lowerPart) {
+				return true
+			}
+			if looksLikeJWTSegment(part) || looksLikeHighEntropyFailCodeToken(part) {
+				return true
+			}
+			atoms := strings.FieldsFunc(part, func(r rune) bool {
+				return r == '_' || r == '-' || r == '.'
+			})
+			for _, atom := range atoms {
+				if looksLikeOpaqueFailCodeAtom(atom) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func looksLikeJWTSegment(part string) bool {
+	if len(part) < 30 || strings.Count(part, ".") != 2 {
+		return false
+	}
+	chunks := strings.Split(part, ".")
+	for _, chunk := range chunks {
+		if len(chunk) < 8 {
+			return false
+		}
+		for i := range len(chunk) {
+			c := chunk[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func looksLikeOpaqueFailCodeAtom(atom string) bool {
+	if len(atom) >= 32 {
+		return true
+	}
+	if len(atom) < 16 {
+		return false
+	}
+	hasLower := false
+	hasUpper := false
+	hasDigit := false
+	allHex := true
+	for i := range len(atom) {
+		c := atom[i]
+		switch {
+		case c == '+' || c == '=':
+			return true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+			if c > 'f' {
+				allHex = false
+			}
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+			if c > 'F' {
+				allHex = false
+			}
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		default:
+			allHex = false
+		}
+	}
+	if allHex && len(atom) >= 20 && hasDigit && (hasLower || hasUpper) {
+		return true
+	}
+	if hasLower && hasUpper && hasDigit {
+		return true
+	}
+	if len(atom) >= 24 && hasDigit && (hasLower || hasUpper) {
+		return true
+	}
+	return false
+}
+
+func looksLikeHighEntropyFailCodeToken(part string) bool {
+	if len(part) < 24 {
+		return false
+	}
+	var lowerCount, upperCount, digitCount, hexCount, alnumCount int
+	var counts [256]int
+	for i := range len(part) {
+		c := part[i]
+		counts[c]++
+		switch {
+		case c >= 'a' && c <= 'z':
+			lowerCount++
+			alnumCount++
+			if c <= 'f' {
+				hexCount++
+			}
+		case c >= 'A' && c <= 'Z':
+			upperCount++
+			alnumCount++
+			if c <= 'F' {
+				hexCount++
+			}
+		case c >= '0' && c <= '9':
+			digitCount++
+			alnumCount++
+			hexCount++
+		}
+	}
+	if alnumCount >= 32 && hexCount == alnumCount && digitCount >= 4 && (lowerCount+upperCount) >= 4 {
+		return true
+	}
+	if lowerCount >= 3 && upperCount >= 3 && digitCount >= 3 {
+		entropy := 0.0
+		total := float64(len(part))
+		for _, count := range counts {
+			if count == 0 {
+				continue
+			}
+			p := float64(count) / total
+			entropy -= p * math.Log2(p)
+		}
+		if entropy >= 4.0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractFailCodeFromRawJSON extracts and sanitizes fail.code (or top-level
+// fail_code / failCode) from a persisted raw JSON payload.
+func ExtractFailCodeFromRawJSON(rawJSON string) string {
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return ""
+	}
+	var payload any
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return ""
+	}
+	record, ok := payload.(map[string]any)
+	if !ok {
+		return ""
+	}
+	_, failCode, _ := readFailFields(record)
+	return failCode
 }
 
 func readOptionalBool(record map[string]any, keys ...string) *bool {
@@ -1370,6 +1627,12 @@ func NormalizeRequestMetadata(event *Event) {
 	event.ClientIP = sanitizeRequestMetadata(event.ClientIP, maxClientIPBytes)
 	event.XForwardedFor = sanitizeRequestMetadata(event.XForwardedFor, maxXForwardedForBytes)
 	event.UserAgent = sanitizeRequestMetadata(event.UserAgent, maxUserAgentBytes)
+	event.FailCode = SanitizeFailCode(event.FailCode)
+	if normalized := NormalizeClientCategory(event.ClientCategory); normalized != "" {
+		event.ClientCategory = normalized
+	} else {
+		event.ClientCategory = ClassifyUserAgent(event.UserAgent)
+	}
 }
 
 func sanitizeRequestMetadata(value string, maxBytes int) string {

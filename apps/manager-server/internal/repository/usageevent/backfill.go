@@ -2,6 +2,8 @@ package usageevent
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"time"
 
@@ -9,7 +11,18 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
 
-const defaultResponseMetadataBackfillBatch = 1000
+const (
+	defaultResponseMetadataBackfillBatch = 1000
+	defaultClassificationBackfillBatch   = 1000
+	ClassificationBackfillCheckpointName = "event_classification_v1"
+)
+
+type ClassificationBackfillResult struct {
+	Scanned     int
+	Updated     int
+	LastEventID int64
+	Pending     bool
+}
 
 type responseMetadataBackfillRow struct {
 	ID                   int64
@@ -261,4 +274,233 @@ func responseMetadataJSONEqual(existingJSON string, candidateJSON string) bool {
 func mergeResponseMetadata(existingJSON string, parsed *usage.ResponseHeaderMetadata) *usage.ResponseHeaderMetadata {
 	existing := usage.ResponseHeaderMetadataFromJSON(existingJSON)
 	return usage.MergeResponseHeaderMetadata(existing, parsed)
+}
+
+// BackfillClassification incrementally populates client_category (and fail_code
+// from raw_json for failed events) on existing rows where empty, persisting its
+// cursor in usage_rollup_checkpoints so historical rows without fail.code are
+// not rescanned on subsequent runs.
+func (r *repository) BackfillClassification(ctx context.Context, batchLimit int) (ClassificationBackfillResult, error) {
+	if batchLimit <= 0 {
+		batchLimit = defaultClassificationBackfillBatch
+	}
+	type candidate struct {
+		id                    int64
+		userAgent             string
+		failed                bool
+		failCode              string
+		clientCategory        string
+		rawJSON               string
+		responseModel         string
+		projNeedsResponseSync bool
+	}
+
+	readTx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ClassificationBackfillResult{}, err
+	}
+	defer func() { _ = readTx.Rollback() }()
+
+	var lastID int64
+	err = readTx.QueryRowContext(
+		ctx,
+		`select last_event_id from usage_rollup_checkpoints where name = ?`,
+		ClassificationBackfillCheckpointName,
+	).Scan(&lastID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ClassificationBackfillResult{}, err
+	}
+
+	var maxID int64
+	if err := readTx.QueryRowContext(ctx, `select coalesce(max(id), 0) from usage_events`).Scan(&maxID); err != nil {
+		return ClassificationBackfillResult{}, err
+	}
+	if maxID <= lastID {
+		return ClassificationBackfillResult{LastEventID: lastID}, nil
+	}
+
+	windowSpan := int64(batchLimit) * 4
+	windowEnd := maxID
+	if maxID-lastID > windowSpan {
+		windowEnd = lastID + windowSpan
+	}
+
+	rows, err := readTx.QueryContext(ctx, `select
+		e.id,
+		coalesce(e.user_agent, ''),
+		e.failed,
+		coalesce(e.fail_code, ''),
+		coalesce(e.client_category, ''),
+		coalesce(e.raw_json, ''),
+		coalesce(e.response_model, ''),
+		case when coalesce(e.response_model, '') <> '' and exists (
+			select 1 from usage_monitoring_event_projection_v1 p
+			where p.event_id = e.id and coalesce(p.response_model, '') = ''
+		) then 1 else 0 end
+	from usage_events e
+	where e.id > ? and e.id <= ?
+		and (
+			coalesce(e.client_category, '') = ''
+			or (
+				e.failed = 1
+				and coalesce(e.fail_code, '') = ''
+				and e.raw_json is not null
+				and (e.raw_json like '%"code"%' or e.raw_json like '%fail_code%' or e.raw_json like '%failCode%')
+			)
+			or (
+				coalesce(e.response_model, '') <> ''
+				and exists (
+					select 1 from usage_monitoring_event_projection_v1 p
+					where p.event_id = e.id and coalesce(p.response_model, '') = ''
+				)
+			)
+		)
+	order by e.id
+	limit ?`, lastID, windowEnd, batchLimit)
+	if err != nil {
+		return ClassificationBackfillResult{}, err
+	}
+	candidates := make([]candidate, 0, min(batchLimit, 256))
+	for rows.Next() {
+		var item candidate
+		var failed int
+		var projNeedsSync int
+		if err := rows.Scan(
+			&item.id,
+			&item.userAgent,
+			&failed,
+			&item.failCode,
+			&item.clientCategory,
+			&item.rawJSON,
+			&item.responseModel,
+			&projNeedsSync,
+		); err != nil {
+			_ = rows.Close()
+			return ClassificationBackfillResult{}, err
+		}
+		item.failed = failed != 0
+		item.projNeedsResponseSync = projNeedsSync != 0
+		candidates = append(candidates, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return ClassificationBackfillResult{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return ClassificationBackfillResult{}, err
+	}
+	_ = readTx.Rollback()
+
+	nowMS := time.Now().UnixMilli()
+	if len(candidates) == 0 {
+		if windowEnd > lastID {
+			if _, err := r.db.ExecContext(ctx, `insert into usage_rollup_checkpoints (
+				name, last_event_id, updated_at_ms, last_run_finished_at_ms
+			) values (?, ?, ?, ?)
+			on conflict(name) do update set
+				last_event_id = max(usage_rollup_checkpoints.last_event_id, excluded.last_event_id),
+				updated_at_ms = excluded.updated_at_ms,
+				last_run_finished_at_ms = excluded.last_run_finished_at_ms,
+				last_error = null`,
+				ClassificationBackfillCheckpointName, windowEnd, nowMS, nowMS); err != nil {
+				return ClassificationBackfillResult{}, err
+			}
+			lastID = windowEnd
+		}
+		return ClassificationBackfillResult{LastEventID: lastID, Pending: windowEnd < maxID}, nil
+	}
+
+	type updateItem struct {
+		id             int64
+		failCode       string
+		clientCategory string
+		responseModel  string
+		updateEvent    bool
+	}
+	updates := make([]updateItem, 0, len(candidates))
+	nextCursor := windowEnd
+	pending := windowEnd < maxID
+	if len(candidates) == batchLimit {
+		nextCursor = candidates[len(candidates)-1].id
+		pending = nextCursor < maxID
+	}
+	for _, item := range candidates {
+		nextCategory := item.clientCategory
+		if strings.TrimSpace(nextCategory) == "" {
+			nextCategory = usage.ClassifyUserAgent(item.userAgent)
+		}
+		nextFailCode := item.failCode
+		if item.failed && strings.TrimSpace(nextFailCode) == "" && item.rawJSON != "" {
+			nextFailCode = usage.ExtractFailCodeFromRawJSON(item.rawJSON)
+		}
+		eventChanged := nextCategory != item.clientCategory || nextFailCode != item.failCode
+		if eventChanged || item.projNeedsResponseSync {
+			updates = append(updates, updateItem{
+				id:             item.id,
+				failCode:       nextFailCode,
+				clientCategory: nextCategory,
+				responseModel:  item.responseModel,
+				updateEvent:    eventChanged,
+			})
+		}
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ClassificationBackfillResult{}, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	if len(updates) > 0 {
+		updateEventStmt, err := tx.PrepareContext(ctx, `update usage_events set
+			client_category = ?,
+			fail_code = nullif(?, '')
+			where id = ?`)
+		if err != nil {
+			return ClassificationBackfillResult{}, err
+		}
+		defer updateEventStmt.Close()
+		updateProjStmt, err := tx.PrepareContext(ctx, `update usage_monitoring_event_projection_v1 set
+			client_category = coalesce(nullif(?, ''), client_category),
+			fail_code = coalesce(nullif(?, ''), fail_code),
+			response_model = coalesce(nullif(response_model, ''), ?),
+			updated_at_ms = ?
+			where event_id = ?`)
+		if err != nil {
+			return ClassificationBackfillResult{}, err
+		}
+		defer updateProjStmt.Close()
+		for _, u := range updates {
+			if u.updateEvent {
+				if _, err := updateEventStmt.ExecContext(ctx, u.clientCategory, u.failCode, u.id); err != nil {
+					return ClassificationBackfillResult{}, err
+				}
+			}
+			if _, err := updateProjStmt.ExecContext(ctx, u.clientCategory, u.failCode, u.responseModel, nowMS, u.id); err != nil {
+				return ClassificationBackfillResult{}, err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `insert into usage_rollup_checkpoints (
+		name, last_event_id, updated_at_ms, last_run_started_at_ms, last_run_finished_at_ms
+	) values (?, ?, ?, ?, ?)
+	on conflict(name) do update set
+		last_event_id = max(usage_rollup_checkpoints.last_event_id, excluded.last_event_id),
+		updated_at_ms = excluded.updated_at_ms,
+		last_run_started_at_ms = excluded.last_run_started_at_ms,
+		last_run_finished_at_ms = excluded.last_run_finished_at_ms,
+		last_error = null`,
+		ClassificationBackfillCheckpointName, nextCursor, nowMS, nowMS, nowMS); err != nil {
+		return ClassificationBackfillResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ClassificationBackfillResult{}, err
+	}
+	return ClassificationBackfillResult{
+		Scanned:     len(candidates),
+		Updated:     len(updates),
+		LastEventID: nextCursor,
+		Pending:     pending,
+	}, nil
 }
