@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,9 +25,9 @@ import (
 
 func currentProductionCPAArtifactID(t *testing.T) string {
 	t.Helper()
-	_, _, binarySHA256, ok := cpa.CurrentAcceptedLegacyManagedProfile()
+	binarySHA256, ok := cpa.AcceptedBundledCPABinarySHA256(runtime.GOOS + "/" + runtime.GOARCH)
 	if !ok {
-		t.Fatal("unsupported test architecture for production CPA artifact")
+		t.Fatalf("unsupported test architecture %s/%s for production CPA artifact", runtime.GOOS, runtime.GOARCH)
 	}
 	return "sha256:" + binarySHA256
 }
@@ -116,6 +117,9 @@ func TestFreshProductionQualificationCannotBeExtendedByHTTPOrRestart(t *testing.
 					// because no destination Runtime capability exists. A legacy
 					// or unspecified class stays refused before any source read.
 					wantCode, wantBlocker := http.StatusConflict, "adoption_destination_staging_required"
+					if runtime.GOOS != "linux" {
+						wantBlocker = "adoption_source_qualification_required"
+					}
 					if item.class != bootstrap.AdoptNetworkExisting {
 						wantBlocker = "adoption_source_class_refused"
 					}
@@ -179,13 +183,18 @@ func TestFreshAdoptCanonicalRefusalsHaveNoSourceOrStateEffect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantNetworkBlocker := "adoption_destination_staging_required"
+	if runtime.GOOS != "linux" {
+		wantNetworkBlocker = "adoption_source_qualification_required"
+	}
 	for _, item := range []struct {
 		sourceClass bootstrap.AdoptSourceClass
 		blocker     string
 	}{
-		// Admitted, then refused only because this fixture has no destination
-		// Runtime capability. It is still typed, and still before the source.
-		{bootstrap.AdoptNetworkExisting, "adoption_destination_staging_required"},
+		// Admitted on Linux, refused on non-Linux MWN boundary at qualification;
+		// on Linux refused only because this fixture has no destination Runtime
+		// capability. Both are typed and before the source.
+		{bootstrap.AdoptNetworkExisting, wantNetworkBlocker},
 		{bootstrap.AdoptLegacyManaged, "adoption_source_class_refused"},
 		{bootstrap.AdoptSourceNone, "adoption_source_class_refused"},
 	} {

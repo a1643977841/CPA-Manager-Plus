@@ -29,10 +29,7 @@ func expectedRuntimeCapabilities() []string {
 	if runtimeupdate.SupportedPlatform(runtime.GOOS, runtime.GOARCH) {
 		capabilities = append(capabilities, "prepare_update", "activate_update")
 	}
-	capabilities = append(capabilities, "observe_update_operation")
-	if runtime.GOOS == "linux" {
-		capabilities = append(capabilities, "stage_destination")
-	}
+	capabilities = append(capabilities, "observe_update_operation", "stage_destination")
 	return capabilities
 }
 

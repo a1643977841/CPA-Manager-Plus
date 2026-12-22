@@ -497,8 +497,37 @@ func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
 	state.mu.Lock()
 	if !runtimeupdate.SupportedPlatform(state.goos, state.goarch) {
 		goos, goarch := state.goos, state.goarch
+		pinned, pinErr := state.resolvePinnedLocked()
+		bundled := state.bundled
 		state.mu.Unlock()
-		return ArtifactStatusResponse{}, unsupportedAcquisitionPlatformError(goos, goarch)
+		if pinErr != nil {
+			return ArtifactStatusResponse{}, unsupportedAcquisitionPlatformError(goos, goarch)
+		}
+		e.mu.Lock()
+		observer := e.artifact
+		descriptor := e.currentDescriptorLocked()
+		ambiguous := e.activeSelectionAmbiguous
+		var observed *artifact.Observation
+		if observer != nil {
+			observed = observer.Observation()
+		}
+		e.mu.Unlock()
+		if ambiguous ||
+			descriptor.IsFinalizedStage() ||
+			verifyBaselineExecutable(bundled, pinned) != nil ||
+			observed == nil ||
+			!observed.ArtifactID.IsValid() ||
+			observed.ArtifactID != pinned.ArtifactID ||
+			observed.Version != pinned.Version {
+			return ArtifactStatusResponse{}, unsupportedAcquisitionPlatformError(goos, goarch)
+		}
+		return ArtifactStatusResponse{
+			SchemaVersion:    ArtifactSchemaVersion,
+			Pinned:           pinned,
+			Active:           &ArtifactActiveStatus{ArtifactID: observed.ArtifactID, Origin: ArtifactOriginBundled},
+			Required:         false,
+			BundledAvailable: true,
+		}, nil
 	}
 	pinned, err := state.resolvePinnedLocked()
 	var opCopy *ArtifactOperationStatus

@@ -148,6 +148,46 @@ func (e *Executor) EnableActivateUpdate(
 	return nil
 }
 
+// BindBundledArtifact attaches a verified bundled descriptor and artifact
+// observer without configuring selection storage, prepare_update, or
+// activate_update.
+func (e *Executor) BindBundledArtifact(active selection.Descriptor, observer activeArtifactRefresher) error {
+	if e == nil {
+		return errors.New("executor is required")
+	}
+	if isNilInterface(observer) || active.Source != selection.SourceBundled || active.ExecutablePath == "" || !active.ArtifactID.IsValid() {
+		return errors.New("bundled artifact binding requires a bundled selection, executable path, valid artifact ID, and observer")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed.Load() {
+		return ErrPersistenceUnavailable
+	}
+	if e.selections != nil || e.isActivateUpdateConfigured() {
+		return errors.New("cannot bind bundled artifact after activate-update is configured")
+	}
+	if err := refreshSelectedDescriptor(observer, &active); err != nil {
+		return fmt.Errorf("bind bundled artifact: %w", err)
+	}
+	e.active = active
+	e.executable = active.ExecutablePath
+	e.artifact = observer
+	return nil
+}
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func refreshSelectedDescriptor(observer activeArtifactRefresher, selected *selection.Descriptor) error {
 	if observer == nil || selected == nil || selected.ExecutablePath == "" {
 		return ErrActiveArtifactUnavailable
