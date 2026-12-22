@@ -55,6 +55,7 @@ import (
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
+	updatecheckservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/worker"
@@ -396,6 +397,11 @@ func runServerWithOptions(options legacypreflight.Options) {
 	}
 	cfg = loadedConfig
 	cfg.DBPath = databaseLock.DatabasePath()
+	// H-2: Pre-engage process write hold & startup write freeze BEFORE
+	// store.Open SQLite migrations, bootstrap writes, or background workers
+	// run if an unresolved post-intent slot activation or corrupt activation
+	// state exists on disk.
+	updatecheckservice.PreEngageActivationWriteHoldIfPending(cfg.DBPath)
 	if err := sqliterepo.RequireDataKeyForInspectedConnection(
 		databaseLock.ConnectionStorage,
 		cfg.DataKey,
@@ -429,7 +435,6 @@ func runServerWithOptions(options legacypreflight.Options) {
 			log.Printf("close sqlite: %v", err)
 		}
 	}()
-
 	bootstrapResult, err := bootstrapservice.Run(context.Background(), cfg, db, dataKeyCreated)
 	if err != nil {
 		log.Fatalf("bootstrap manager server: %v", err)
@@ -448,7 +453,33 @@ func runServerWithOptions(options legacypreflight.Options) {
 	walMaintenance, err := sqliterepo.NewWALMaintenance(cfg.DBPath)
 	if err != nil {
 		log.Printf("configure SQLite WAL maintenance: %v", err)
-	} else {
+	}
+
+	serverApp := httpapi.New(cfg, db, manager)
+	if serverApp.AppContext() != nil && serverApp.AppContext().UpdateCheckService != nil {
+		updateSvc := serverApp.AppContext().UpdateCheckService
+		updateSvc.WithPostFreezeInitHook(
+			func(hookCtx context.Context) error {
+				if err := sqliterepo.Migrate(db.SQLDB()); err != nil {
+					return err
+				}
+				if _, err := bootstrapservice.Run(hookCtx, cfg, db, dataKeyCreated); err != nil {
+					return err
+				}
+				return nil
+			},
+			func(afterCtx context.Context) {
+				if err := db.RunDerivedStartupMaintenance(afterCtx); err != nil && afterCtx.Err() == nil {
+					log.Printf("[startup] post-freeze index preparation failed: %v", err)
+				}
+			},
+		)
+		middleware.SetProcessTrialHoldReleaseHook(func() {
+			updateSvc.RecoverPendingActivation(ctx)
+		})
+		updateSvc.RecoverPendingActivation(ctx)
+	}
+	if walMaintenance != nil {
 		walMaintenance.Start(ctx)
 		defer func() {
 			if err := walMaintenance.Close(); err != nil {
@@ -456,8 +487,6 @@ func runServerWithOptions(options legacypreflight.Options) {
 			}
 		}()
 	}
-
-	serverApp := httpapi.New(cfg, db, manager)
 	serverApp.AppContext().DatabaseMaintenance = walMaintenance
 	runtimeMode := model.RuntimeModeExternal
 	var runtimeClient runtimeservice.RuntimeClient
@@ -745,8 +774,10 @@ func runServerWithOptions(options legacypreflight.Options) {
 		log.Printf("[startup] start usage archive jobs: %v", err)
 	}
 
-	if err := db.RunDerivedStartupMaintenance(ctx); err != nil && ctx.Err() == nil {
-		log.Printf("[startup] post-listen index preparation failed; continuing without blocking background workers: %v", err)
+	if !middleware.IsProcessTrialHoldActive() {
+		if err := db.RunDerivedStartupMaintenance(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("[startup] post-listen index preparation failed; continuing without blocking background workers: %v", err)
+		}
 	}
 	if ctx.Err() == nil {
 		log.Printf("[startup] starting background workers")
@@ -812,7 +843,13 @@ func runServerWithOptions(options legacypreflight.Options) {
 			serverApp.AppContext().UsageService,
 			legacyRuntimeShutdownHooks{
 				collectorManager: manager,
-				importSessions:   serverApp.AppContext().UsageService,
+				importSessions: serverApp.AppContext().UsageService,
+				stopAsyncActivation: func(stopCtx context.Context) error {
+					if serverApp.AppContext() == nil || serverApp.AppContext().UpdateCheckService == nil {
+						return nil
+					}
+					return serverApp.AppContext().UpdateCheckService.StopAndWait(stopCtx)
+				},
 				stopRetentionStart: func() {
 					retentionStartMu.Lock()
 					retentionStopped = true
@@ -848,7 +885,13 @@ func runServerWithOptions(options legacypreflight.Options) {
 		serverApp.AppContext().UsageService,
 		legacyRuntimeShutdownHooks{
 			collectorManager:     manager,
-			importSessions:       serverApp.AppContext().UsageService,
+			importSessions: serverApp.AppContext().UsageService,
+			stopAsyncActivation: func(stopCtx context.Context) error {
+				if serverApp.AppContext() == nil || serverApp.AppContext().UpdateCheckService == nil {
+					return nil
+				}
+				return serverApp.AppContext().UpdateCheckService.StopAndWait(stopCtx)
+			},
 			waitBackground:       bgWG.Wait,
 			waitUpgradeCanonical: upgradeCanonical.Wait,
 			workerWaits: []func(){
@@ -881,6 +924,7 @@ func newUsageArchiveRetentionWorker(cfg config.Config, serverApp *httpapi.Server
 type legacyRuntimeShutdownHooks struct {
 	collectorManager     interface{ StopAndWait(context.Context) error }
 	importSessions       interface{ StopAndWaitImportSessions(context.Context) error }
+	stopAsyncActivation  func(context.Context) error
 	stopRetentionStart   func()
 	waitMigration        func()
 	waitBackground       func()
@@ -951,6 +995,13 @@ func shutdownLegacyRuntime(
 			_ = pprofServer.Close()
 		}
 		cancelPprof()
+	}
+	if hooks.stopAsyncActivation != nil {
+		asyncStopCtx, cancelAsyncStop := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := hooks.stopAsyncActivation(asyncStopCtx); err != nil {
+			log.Printf("shutdown async slot activation: %v", err)
+		}
+		cancelAsyncStop()
 	}
 	stopCodexInspectionWorker(codexInspectionWorker, 20*time.Second)
 	collectorCtx, cancelCollector := context.WithTimeout(context.Background(), 10*time.Second)

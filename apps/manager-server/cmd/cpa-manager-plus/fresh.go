@@ -356,9 +356,6 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	// ProductComplete, when the committed install-derived CPA authority exists;
 	// pending installs cannot start collection through an old host route.
 	legacyStore := store.New(opened.DB, opened.Protector)
-	if err := legacyStore.RunDerivedStartupMaintenance(context.Background()); err != nil {
-		log.Printf("[startup] fresh post-open index preparation failed; continuing without blocking background workers: %v", err)
-	}
 	legacyCollector := collector.NewManager(cfg, legacyStore)
 	legacyCollectorService := collectorservice.New(legacyCollector)
 	appCfg := cfg
@@ -370,6 +367,9 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 			}
 		}
 	}
+	// H-2: Pre-engage process write hold BEFORE any derived startup maintenance
+	// or completed-install reconciliation mutations run.
+	updatecheck.PreEngageActivationWriteHoldIfPending(appCfg.DBPath)
 	legacyContext := app.FromExistingWithModelsDev(
 		appCfg,
 		legacyStore,
@@ -381,9 +381,38 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		&freshOpenRouterModelPriceSyncURL,
 		"cpamp",
 	)
+	if legacyContext != nil && legacyContext.UpdateCheckService != nil {
+		updateSvc := legacyContext.UpdateCheckService
+		updateSvc.WithPostFreezeInitHook(
+			func(hookCtx context.Context) error {
+				if err := sqliterepo.Migrate(opened.DB); err != nil {
+					return err
+				}
+				_ = a.prepareCompletedStartup(hookCtx, opened.Record.Operation)
+				return nil
+			},
+			func(afterCtx context.Context) {
+				if err := legacyStore.RunDerivedStartupMaintenance(afterCtx); err != nil && afterCtx.Err() == nil {
+					log.Printf("[startup] fresh post-freeze index preparation failed: %v", err)
+				}
+			},
+		)
+		middleware.SetProcessTrialHoldReleaseHook(func() {
+			releaseCtx := a.closeCtx
+			if releaseCtx == nil {
+				releaseCtx = context.Background()
+			}
+			updateSvc.RecoverPendingActivation(releaseCtx)
+		})
+		updateSvc.RecoverPendingActivation(context.Background())
+	}
+	if !middleware.IsProcessTrialHoldActive() {
+		if err := legacyStore.RunDerivedStartupMaintenance(context.Background()); err != nil {
+			log.Printf("[startup] fresh post-open index preparation failed; continuing without blocking background workers: %v", err)
+		}
+	}
 	a.legacyCollector = legacyCollectorService
 	a.legacyApp = legacyContext
-	// Fresh owns Collector lifecycle on a.runCtx: narrow monitoring-switch PATCH
 	// updates only Manager's DB settings row, ConnectExternal blocks whole-config
 	// PUT and skips Get's optional CPA usage probe (External posture lives on
 	// GET external/usage), and Managed/Adopt reconcile the host-bound Collector
@@ -703,6 +732,9 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	if a.gatewayConfig != nil {
 		a.pluginCapability = newPluginCapabilityProbe(pluginCapabilityTTL, pluginCapabilityProbeTimeout, a.v8PluginCapable)
 	}
+	if a.legacyApp != nil && a.legacyApp.ProxyService != nil {
+		a.legacyApp.ProxyService.SetBeforePluginStoreRead(a.reconcileManagedCPAMPStoreSource)
+	}
 	// Only the build-bound consumer record can grant production qualification.
 	// Pending/missing evidence retains the existing typed strategy blockers. The
 	// strategy's post-Start destination read-back must not race the spawn, so its
@@ -976,6 +1008,11 @@ func (a *freshApplication) Close() {
 		a.bgWG.Wait()
 		// 4. Drain legacy async jobs reachable through the Fresh router bridge.
 		if a.legacyApp != nil {
+			if a.legacyApp.UpdateCheckService != nil {
+				stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = a.legacyApp.UpdateCheckService.StopAndWait(stopCtx)
+				cancelStop()
+			}
 			if a.legacyApp.CodexInspectionService != nil {
 				_ = a.legacyApp.CodexInspectionService.StopAndWait(context.Background())
 			}
@@ -1392,6 +1429,8 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 		a.gatewayConfiguration(w, r, strings.TrimPrefix(strings.TrimPrefix(resource, "gateway/config"), "/"))
 	case resource == "plugins/runtime" || strings.HasPrefix(resource, "plugins/runtime/"):
 		a.pluginRuntime(w, r, strings.TrimPrefix(strings.TrimPrefix(resource, "plugins/runtime"), "/"))
+	case resource == "plugins/store-source":
+		a.pluginStoreSource(w, r)
 	case resource == "settings/update-channel":
 		a.updateChannel(w, r, op)
 	case resource == "api-keys/access-info":
@@ -1925,6 +1964,9 @@ func serveExistingFresh(ctx context.Context, cfg config.Config, paths sqliterepo
 	if err := validateFreshHostAuthority(cfg); err != nil {
 		return nil, err
 	}
+	// H-2: Pre-engage process write hold & startup write freeze BEFORE
+	// fresh.Open runs SQLite migrations or startup reconciliation writes.
+	updatecheck.PreEngageActivationWriteHoldIfPending(paths.Database)
 	opened, err := fresh.Open(ctx, paths, fresh.OpenOptions{AdminKey: cfg.AdminKey, DataKey: cfg.DataKey})
 	if err != nil {
 		return nil, err
@@ -1934,7 +1976,10 @@ func serveExistingFresh(ctx context.Context, cfg config.Config, paths sqliterepo
 	// not the request that triggered them, and must drain before opened.Close().
 	workerCtx := app.lifecycleContext(ctx)
 	app.runCtx = workerCtx
-	op := app.prepareCompletedStartup(workerCtx, opened.Record.Operation)
+	op := opened.Record.Operation
+	if !middleware.IsProcessTrialHoldActive() {
+		op = app.prepareCompletedStartup(workerCtx, op)
+	}
 	h.SetTrialReadiness(app.trialReadiness)
 	h.SetFreshHandler(app)
 	if app.runtime != nil && app.embeddedDesiredStateInner() != nil {

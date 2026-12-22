@@ -2518,7 +2518,9 @@ func (m *Manager) recordSubscribeDelayedProof(
 		PreObserveSeqSet:        preSeqOK,
 	}, false); delivered && err == nil {
 		m.clearRecoveredReceiptForTarget(ctx, runID, subSourceID, targetID, "subscribe")
-		if !forceGap && !obs.continuityRiskLatched {
+		if forceGap {
+			obs.continuityRiskLatched = true
+		} else if !obs.continuityRiskLatched {
 			m.setRunStatus(ctx, runID, func(status *Status) {
 				status.SourceContinuityRisk = false
 			})
@@ -3032,7 +3034,9 @@ func (m *Manager) tryPromoteToSubscribe(
 		return nil, nil
 	}
 	m.clearRecoveredReceiptForTarget(ctx, runID, subSourceID, targetID, "subscribe")
-	if !forceGap && !obs.continuityRiskLatched {
+	if forceGap {
+		obs.continuityRiskLatched = true
+	} else if !obs.continuityRiskLatched {
 		m.setRunStatus(ctx, runID, func(status *Status) {
 			status.SourceContinuityRisk = false
 		})
@@ -3072,9 +3076,9 @@ func (m *Manager) consumeHTTPWithPromote(
 	obs *pollRunObservationState,
 	promote *autoPromoteState,
 ) (*resp.Client, error) {
-	ticker := time.NewTicker(m.pollInterval(cfg))
+	pollInterval := m.pollInterval(cfg)
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
-
 	batchSize := m.batchSize(cfg)
 	cadenceElapsed := true
 	targetID := valueOr(obs.targetID, ComputeTargetID(cfg))
@@ -3180,6 +3184,16 @@ func (m *Manager) consumeHTTPWithPromote(
 					return nil, promoteErr
 				}
 			}
+			if !cadenceElapsed {
+				// A multi-batch drain burst can outlast pollInterval and leave
+				// a stale tick buffered in ticker.C; reset so idle polling
+				// waits a full pollInterval after the queue drains.
+				ticker.Reset(pollInterval)
+				select {
+				case <-ticker.C:
+				default:
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -3193,9 +3207,9 @@ func (m *Manager) consumeHTTPWithPromote(
 }
 
 func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *resp.Client, queue string, popSide string, sourceID string, runID uint64, obs *pollRunObservationState) error {
-	ticker := time.NewTicker(m.pollInterval(cfg))
+	pollInterval := m.pollInterval(cfg)
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
-
 	batchSize := m.batchSize(cfg)
 	cadenceElapsed := true
 	for {
@@ -3289,6 +3303,13 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 		m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
 		endPoll()
 		if len(items) < batchSize {
+			if !cadenceElapsed {
+				ticker.Reset(pollInterval)
+				select {
+				case <-ticker.C:
+				default:
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -4007,6 +4028,7 @@ func (m *Manager) markPersistenceStall(ctx context.Context, runID uint64, cfg Ru
 	budget, verified := m.retentionBudget(runID, cfg)
 	if !verified || budget <= 0 || m.nowMS()-anchor > budget {
 		obs.unreplayedLoss = true
+		obs.continuityRiskLatched = true
 		m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = true })
 	}
 }
@@ -4032,6 +4054,7 @@ func (m *Manager) recoveredPollObservationForTarget(ctx context.Context, runID u
 		// retained upstream, even inside a verified retention window.
 		if recovery.uncertainPop {
 			obs.unreplayedLoss = true
+			obs.continuityRiskLatched = true
 			m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = true })
 		}
 	}
