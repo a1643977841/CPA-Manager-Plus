@@ -208,11 +208,17 @@ export function planV2ChannelEffects(
   const targetPolicy = target ? v2ReleaseLinePolicy(target.version) : null;
   const selectedBetaVersion = index?.channels?.beta?.version || null;
   const selectedBetaStage = selectedBetaVersion ? parseVersion(selectedBetaVersion).stage || null : null;
+  const selectedStableVersion = index?.channels?.stable?.version || null;
+  const selectedStableStage = selectedStableVersion
+    ? parseVersion(selectedStableVersion).stage || null
+    : null;
   const touchesWithdrawn = Boolean(withdraw || restore);
-  const advancesStable = policy.mayAdvanceGlobalStable && Boolean(index?.channels?.stable);
+  const advancesStableVersionTxt =
+    policy.advancesStableVersionTxt && Boolean(index?.channels?.stable);
+  const advancesGithubLatest = policy.advancesGithubLatest && Boolean(index?.channels?.stable);
   const files = ['release-catalog.json', v2UpdateIndexFilename];
   if (touchesWithdrawn) files.push('withdrawn.json');
-  if (advancesStable) files.push('stable-version.txt');
+  if (advancesStableVersionTxt) files.push('stable-version.txt');
   files.sort();
   return {
     channel: v2Channel,
@@ -222,6 +228,8 @@ export function planV2ChannelEffects(
     targetVersion: target?.version || null,
     selectedBetaVersion,
     selectedBetaStage,
+    selectedStableVersion,
+    selectedStableStage,
     channels: {
       stable: index?.channels?.stable?.version || null,
       rc: index?.channels?.rc?.version || null,
@@ -229,10 +237,10 @@ export function planV2ChannelEffects(
     },
     files,
     touchesUpdateIndexV1: false,
-    advancesStableVersionTxt: advancesStable,
-    stableVersionTxt: advancesStable ? `${index.channels.stable.version}\n` : null,
-    advancesGithubLatest: advancesStable,
-    githubLatestTag: advancesStable ? index.channels.stable.version : null,
+    advancesStableVersionTxt,
+    stableVersionTxt: advancesStableVersionTxt ? `${index.channels.stable.version}\n` : null,
+    advancesGithubLatest,
+    githubLatestTag: advancesGithubLatest ? index.channels.stable.version : null,
     ociExactTags: targetPolicy ? targetPolicy.exactTags : null,
     ociAliases: targetPolicy ? targetPolicy.aliases : { slim: [], full: [] },
   };
@@ -306,9 +314,7 @@ export async function publishUpdateIndex({
   if (legacyRehearsal && !dryRunValue)
     throw new Error('--allow-v2-beta-dry-run requires --dry-run');
   if (allowChannelDryRun && !dryRunValue)
-    throw new Error(
-      '--allow-v2-channel-dry-run requires --dry-run; live v2 Stable remains fail-closed'
-    );
+    throw new Error('--allow-v2-channel-dry-run requires --dry-run');
   const normalizedV2Channel = typeof v2Channel === 'string' ? v2Channel.trim() : '';
   if (v2Channel !== undefined && v2Channel !== '' && typeof v2Channel !== 'string') {
     throw new TypeError('v2Channel must be a string');
@@ -318,27 +324,17 @@ export async function publishUpdateIndex({
   }
   const v2Mode = allowBeta || legacyRehearsal || allowChannelDryRun || Boolean(normalizedV2Channel);
   const resolvedV2Channel = v2Mode ? normalizedV2Channel || 'beta' : '';
-  if (v2Mode && resolvedV2Channel === 'stable') {
-    if (!dryRunValue) {
+  if (v2Mode && (resolvedV2Channel === 'rc' || resolvedV2Channel === 'stable')) {
+    if (!dryRunValue && !allowBeta) {
       throw new Error(
-        'v2 stable live publication/recovery remains fail-closed until GA-02 live gate unlock'
+        `v2 ${resolvedV2Channel} live publication/recovery requires --allow-v2-beta`
       );
     }
-    if (!allowChannelDryRun) {
+    if (dryRunValue && !allowBeta && !allowChannelDryRun) {
       throw new Error(
-        `v2 ${resolvedV2Channel} dry-run requires explicit --allow-v2-channel-dry-run opt-in`
+        `v2 ${resolvedV2Channel} dry-run requires explicit --allow-v2-beta or --allow-v2-channel-dry-run opt-in`
       );
     }
-  }
-  if (v2Mode && resolvedV2Channel === 'rc' && !dryRunValue && !allowBeta) {
-    throw new Error(
-      'v2 rc live publication/recovery requires --allow-v2-beta (v2 prerelease opt-in)'
-    );
-  }
-  if (v2Mode && resolvedV2Channel === 'rc' && dryRunValue && !allowBeta && !allowChannelDryRun) {
-    throw new Error(
-      'v2 rc dry-run requires explicit --allow-v2-beta or --allow-v2-channel-dry-run opt-in'
-    );
   }
   if (v2Mode && resolvedV2Channel === 'beta' && !allowBeta && !legacyRehearsal && !allowChannelDryRun) {
     throw new Error('v2 update index publication requires --allow-v2-beta or --allow-v2-beta-dry-run');
@@ -657,7 +653,9 @@ export async function publishUpdateIndex({
         const actual = verifyImage(inspect(image + ':' + alias), candidates.get(tag));
         if (actual !== digests.get(tag)) throw new Error('Alias digest mismatch: ' + alias);
       }
-  if (channels.stable && !dryRunValue) {
+  // Once v2 GA exists in update-index-v2.json, 1.x maintenance releases update
+  // 1.x metadata/aliases/stable-version.txt without reclaiming GitHub Latest.
+  if (channels.stable && !dryRunValue && !oldV2?.channels?.stable) {
     const stable = releases.find((r) => r.tag_name === channels.stable.version);
     await api('/releases/' + stable.id, 'PATCH', { make_latest: 'true' });
     const latest = await api('/releases/latest');
@@ -726,7 +724,7 @@ const parseCliOptions = (argumentsList) => {
   if (options.dryRun !== true && options.allowEphemeralSlotKey === true)
     throw new Error('--allow-ephemeral-slot-key requires --dry-run');
   if (options.dryRun !== true && options.allowV2ChannelDryRun === true)
-    throw new Error('--allow-v2-channel-dry-run requires --dry-run; live v2 Stable remains fail-closed');
+    throw new Error('--allow-v2-channel-dry-run requires --dry-run');
   return options;
 };
 
