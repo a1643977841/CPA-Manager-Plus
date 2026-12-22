@@ -45,7 +45,7 @@
 <a href="https://cpamp-demo.seakee.dev/v2/">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="img/v2/hero-demo-zh-dark.webp">
-    <img src="img/v2/hero-demo-zh-light.webp" alt="CPAMP v2 CLIProxyAPI 控制面演示：仪表盘概览、SQLite 请求监控、Token 成本分析、配额健康与统一 OAuth" width="840">
+    <img src="img/v2/hero-demo-zh-light.webp" alt="CPAMP v2 CLIProxyAPI 控制面演示：仪表盘概览、SQLite 请求监控、Token 成本分析、配额健康与插件生态" width="840">
   </picture>
 </a>
 
@@ -92,9 +92,9 @@
       <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/credential-quota-zh-dark.webp"><img src="img/v2/credential-quota-zh-light.webp" alt="CPAMP v2 多模型账号健康与配额窗口监控" width="420"></picture>
     </td>
     <td align="center" width="50%">
-      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">统一 OAuth 与插件生态</a></strong><br>
-      <sub>原生 OAuth 网格、Plugin Host Bridge v1 与 CPAMC 兼容</sub><br><br>
-      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/oauth-plugins-zh-dark.webp"><img src="img/v2/oauth-plugins-zh-light.webp" alt="CPAMP v2 统一原生 OAuth 与第三方插件开放生态" width="420"></picture>
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">插件商店与开放生态</a></strong><br>
+      <sub>CPAMP Plugins Store、Plugin Host Bridge v1 与 CPAMC 兼容</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/plugins-zh-dark.webp"><img src="img/v2/plugins-zh-light.webp" alt="CPAMP v2 官方插件商店与第三方插件开放生态" width="420"></picture>
     </td>
   </tr>
 </table>
