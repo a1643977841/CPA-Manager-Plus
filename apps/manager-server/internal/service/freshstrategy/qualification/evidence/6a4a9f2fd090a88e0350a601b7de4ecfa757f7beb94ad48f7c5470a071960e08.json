@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "runId": "cpamp-fresh-adoption-resource-legacy-arm64-2b8b095d651b",
+  "caseRef": "fresh-legacy-client-api-keys-replay",
+  "platform": "linux/arm64",
+  "sourceClass": "legacy_managed",
+  "consumerImplementationSha256": "8047e2d8d9f2c83c7f7d174e72f1e9e4d738318612c6d83638080ccd3ee2a2dc",
+  "replayVerified": true,
+  "copiedResources": {
+    "client-api-keys": 133
+  },
+  "targetArtifactId": "sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f",
+  "targetArchiveSha256": "2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9",
+  "targetBinarySha256": "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f",
+  "sourcePreserved": true,
+  "gatewayPending": true
+}
