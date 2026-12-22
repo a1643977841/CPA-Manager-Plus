@@ -174,6 +174,7 @@ export interface PluginStoreEntry {
   authConfigured: boolean;
   platforms: PluginStorePlatform[];
   logo: string;
+  logoToken?: string;
   homepage: string;
   license: string;
   tags: string[];

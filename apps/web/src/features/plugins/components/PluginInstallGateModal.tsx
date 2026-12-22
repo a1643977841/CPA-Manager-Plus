@@ -22,6 +22,7 @@ interface PluginInstallGateModalProps {
   entry: PluginStoreEntry | null;
   isUpdate: boolean;
   installing: boolean;
+  logoUrl?: string;
   onClose: () => void;
   onConfirm: () => void | Promise<void>;
 }
@@ -41,6 +42,7 @@ export function PluginInstallGateModal({
   entry,
   isUpdate,
   installing,
+  logoUrl,
   onClose,
   onConfirm,
 }: PluginInstallGateModalProps) {
@@ -64,7 +66,7 @@ export function PluginInstallGateModal({
   const repositoryURL = buildRepositoryURL(entry.repository);
   const repoLabel = repoSlug || entry.id;
   const token = getPluginConfirmToken(entry);
-  const logo = resolveOwnedPluginImageURL(entry.id, entry.logo, apiBase);
+  const logo = logoUrl || resolveOwnedPluginImageURL(entry.id, entry.logo, apiBase);
   const rawSourceText = decodePlainHtmlEntities(entry.sourceName).trim() || entry.sourceUrl;
   const sourceText = isCpampPluginStoreSource(entry)
     ? t('plugin_store.cpamp_source_name')

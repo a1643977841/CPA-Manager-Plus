@@ -682,6 +682,8 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		u.servePluginRuntime(w, r, resource)
 	case resource == "plugins/store-source":
 		u.servePluginStoreSource(w, r)
+	case strings.HasPrefix(resource, "plugins/store-logo/"):
+		servePluginStoreLogo(w, r, strings.TrimPrefix(resource, "plugins/store-logo/"), u.pluginStoreLogoCache())
 	case resource == "settings/update-channel":
 		u.serveUpdateChannel(w, r)
 	case resource == "runtime/status":
