@@ -38,7 +38,7 @@ import zhCNLocale from '@/i18n/locales/zh-CN.json';
 import type * as ApiModule from '@/services/api';
 import { apiClient } from '@/services/api/client';
 import type * as StoresModule from '@/stores';
-import type { PluginStoreEntry, PluginStoreResponse } from '@/types';
+import type { PluginListEntry, PluginStoreEntry, PluginStoreResponse } from '@/types';
 import { PluginInstallGateModal } from './components/PluginInstallGateModal';
 import { PluginStorePage } from './PluginStorePage';
 import { PLUGIN_STORE_UI_STATE_STORAGE_KEY } from './pluginStoreUiState';
@@ -59,6 +59,8 @@ const mocks = vi.hoisted(() => ({
   showNotification: vi.fn(),
   showConfirmation: vi.fn(),
   clearCache: vi.fn(),
+  catalogPlugins: [] as PluginListEntry[],
+  ensureCatalogLoaded: vi.fn(),
 }));
 vi.mock('@/stores', async (importOriginal) => {
   const actual = await importOriginal<typeof StoresModule>();
@@ -82,6 +84,18 @@ vi.mock('@/stores', async (importOriginal) => {
     };
     return selector ? selector(state) : state;
   },
+    usePluginCatalogStore: (
+      selector?: (state: {
+        plugins: PluginListEntry[];
+        ensureLoaded: (...args: unknown[]) => Promise<void>;
+      }) => unknown
+    ) => {
+      const state = {
+        plugins: mocks.catalogPlugins,
+        ensureLoaded: mocks.ensureCatalogLoaded,
+      };
+      return selector ? selector(state) : state;
+    },
   };
 });
 
@@ -239,6 +253,9 @@ describe('PluginStorePage UI preference persistence', () => {
     mocks.showNotification.mockReset();
     mocks.showConfirmation.mockReset();
     mocks.clearCache.mockReset();
+    mocks.catalogPlugins = [];
+    mocks.ensureCatalogLoaded.mockReset();
+    mocks.ensureCatalogLoaded.mockResolvedValue(undefined);
   });
 
   afterEach(async () => {
@@ -1522,5 +1539,155 @@ describe('PluginStorePage UI preference persistence', () => {
         'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
       })
     ).toHaveLength(0);
+  });
+
+  it('marks same-id cross-author local installs as ID conflict without reinstall, update, or delete actions', async () => {
+    const onManageInstalled = vi.fn();
+    mocks.catalogPlugins = [
+      {
+        id: 'workbuddy',
+        path: '/data/runtime/gateway/plugins/linux/amd64/workbuddy.so',
+        configured: true,
+        registered: true,
+        enabled: true,
+        effectiveEnabled: true,
+        supportsOAuth: true,
+        logo: '',
+        configFields: [],
+        menus: [],
+        metadata: {
+          name: 'workbuddy',
+          version: '0.1.0',
+          author: 'raven-van',
+          githubRepository: '',
+          logo: '',
+          configFields: [],
+        },
+      },
+    ];
+    mocks.list.mockResolvedValue({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [{ id: 'official', name: 'official', url: '' }],
+      sourceErrors: [],
+      plugins: [
+        buildStoreEntry({
+          storeId: 'official/workbuddy',
+          sourceId: 'official',
+          sourceName: 'official',
+          id: 'workbuddy',
+          name: 'CodeBuddy Intl CPA',
+          author: 'zidanefaqih',
+          version: '0.10.0',
+          repository: 'https://github.com/zidanefaqih/codebuddy-intl-cpa',
+          installed: true,
+          installedVersion: '0.1.0',
+          installSourceStatus: 'assumed',
+          effectiveEnabled: true,
+          updateAvailable: true,
+        }),
+      ],
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage onManageInstalled={onManageInstalled} />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const treeText = extractText(renderer!.toJSON());
+    expect(treeText).toContain(enLocale.plugin_store.badge_id_conflict);
+    expect(treeText).toContain('v0.10.0');
+    expect(treeText).not.toContain('v0.1.0 -> v0.10.0');
+    expect(treeText).not.toContain(enLocale.plugin_store.badge_effective);
+    expect(treeText).not.toContain(enLocale.plugin_store.reinstall_plugin);
+
+    const buttons = renderer!.root.findAllByType('button');
+    const installButton = buttons.find(
+      (node) => extractText(node).trim() === enLocale.plugin_store.install
+    );
+    const manageButton = buttons.find(
+      (node) => extractText(node).trim() === enLocale.plugin_store.manage
+    );
+    const deleteButton = buttons.find(
+      (node) => node.props.title === enLocale.plugin_store.delete_plugin
+    );
+    const updateButton = buttons.find(
+      (node) => extractText(node).trim() === enLocale.plugin_store.update
+    );
+
+    expect(installButton).toBeDefined();
+    expect(installButton!.props.disabled).toBe(true);
+    expect(installButton!.props.title).toContain('raven-van');
+    expect(manageButton).toBeDefined();
+    expect(deleteButton).toBeUndefined();
+    expect(updateButton).toBeUndefined();
+
+    act(() => {
+      manageButton!.props.onClick();
+    });
+    expect(onManageInstalled).toHaveBeenCalledTimes(1);
+
+    const installedTab = buttons.find((node) =>
+      extractText(node).includes(enLocale.plugin_store.filter_installed)
+    );
+    expect(installedTab).toBeDefined();
+    expect(extractText(installedTab!)).toContain('0');
+  });
+
+  it('marks store entries installed from a different source as ID conflict with source hint', async () => {
+    mocks.list.mockResolvedValue({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [
+        { id: 'official', name: 'official', url: '' },
+        {
+          id: 'cpamp',
+          name: 'CPAMP Plugins Store',
+          url: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+          isCpamp: true,
+        },
+      ],
+      sourceErrors: [],
+      plugins: [
+        buildStoreEntry({
+          storeId: 'cpamp/shared',
+          sourceId: 'cpamp',
+          sourceName: 'CPAMP Plugins Store',
+          sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+          isCpamp: true,
+          id: 'shared',
+          name: 'Shared Plugin',
+          author: 'someone',
+          version: '2.0.0',
+          repository: 'https://github.com/someone/shared',
+          installed: true,
+          installedVersion: '1.0.0',
+          installedSourceId: 'official',
+          installSourceStatus: 'different',
+          updateAvailable: false,
+        }),
+      ],
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const buttons = renderer!.root.findAllByType('button');
+    const installButton = buttons.find(
+      (node) => extractText(node).trim() === enLocale.plugin_store.install
+    );
+    expect(installButton).toBeDefined();
+    expect(installButton!.props.disabled).toBe(true);
+    expect(installButton!.props.title).toContain(enLocale.plugin_store.cli_proxy_api_source);
   });
 });
