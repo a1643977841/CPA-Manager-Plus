@@ -24,6 +24,13 @@ if (typeof globalThis.window.dispatchEvent !== 'function') {
     value: () => true,
   });
 }
+if (typeof globalThis.window.location === 'undefined') {
+  Object.defineProperty(globalThis.window, 'location', {
+    configurable: true,
+    writable: true,
+    value: { origin: 'https://admin.example.test' },
+  });
+}
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
@@ -42,6 +49,7 @@ import type { PluginListEntry, PluginStoreEntry, PluginStoreResponse } from '@/t
 import { PluginInstallGateModal } from './components/PluginInstallGateModal';
 import { PluginStorePage } from './PluginStorePage';
 import { PLUGIN_STORE_UI_STATE_STORAGE_KEY } from './pluginStoreUiState';
+import { clearPluginStoreLogoCacheForTests } from './usePluginStoreLogos';
 const mocks = vi.hoisted(() => ({
   authState: {
     apiBase: 'https://cpa.test',
@@ -55,6 +63,7 @@ const mocks = vi.hoisted(() => ({
   install: vi.fn(),
   getCpampSourceStatus: vi.fn(),
   setCpampSourceEnabled: vi.fn(),
+  fetchStoreLogoDataUrl: vi.fn(),
   deletePlugin: vi.fn(),
   showNotification: vi.fn(),
   showConfirmation: vi.fn(),
@@ -110,6 +119,7 @@ vi.mock('@/services/api', async (importOriginal) => {
       install: mocks.install,
       getCpampSourceStatus: mocks.getCpampSourceStatus,
       setCpampSourceEnabled: mocks.setCpampSourceEnabled,
+      fetchStoreLogoDataUrl: mocks.fetchStoreLogoDataUrl,
     },
   };
 });
@@ -249,6 +259,9 @@ describe('PluginStorePage UI preference persistence', () => {
     mocks.getCpampSourceStatus.mockReset();
     mocks.getCpampSourceStatus.mockResolvedValue(null);
     mocks.setCpampSourceEnabled.mockReset();
+    mocks.fetchStoreLogoDataUrl.mockReset();
+    mocks.fetchStoreLogoDataUrl.mockResolvedValue(null);
+    clearPluginStoreLogoCacheForTests();
     mocks.deletePlugin.mockReset();
     mocks.showNotification.mockReset();
     mocks.showConfirmation.mockReset();
@@ -1689,5 +1702,210 @@ describe('PluginStorePage UI preference persistence', () => {
     expect(installButton).toBeDefined();
     expect(installButton!.props.disabled).toBe(true);
     expect(installButton!.props.title).toContain(enLocale.plugin_store.cli_proxy_api_source);
+  });
+});
+
+describe('PluginStorePage store logo resolution', () => {
+  let renderer: ReactTestRenderer | undefined;
+
+  beforeEach(async () => {
+    memoryStorage.clear();
+    await i18n.changeLanguage('en');
+    mocks.authState.apiBase = 'https://cpa.test';
+    mocks.authState.managementKey = 'secret';
+    mocks.authState.connectionStatus = 'connected';
+    mocks.authState.supportsPlugin = true;
+    mocks.authState.sessionMode = 'manager_embedded';
+    mocks.useRealStoreList = false;
+    mocks.list.mockReset();
+    mocks.install.mockReset();
+    mocks.getCpampSourceStatus.mockReset();
+    mocks.getCpampSourceStatus.mockResolvedValue(null);
+    mocks.setCpampSourceEnabled.mockReset();
+    mocks.fetchStoreLogoDataUrl.mockReset();
+    mocks.fetchStoreLogoDataUrl.mockResolvedValue(null);
+    clearPluginStoreLogoCacheForTests();
+    mocks.deletePlugin.mockReset();
+    mocks.showNotification.mockReset();
+    mocks.showConfirmation.mockReset();
+    mocks.clearCache.mockReset();
+    mocks.catalogPlugins = [];
+    mocks.ensureCatalogLoaded.mockReset();
+    mocks.ensureCatalogLoaded.mockResolvedValue(undefined);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (renderer) {
+      await act(async () => {
+        renderer?.unmount();
+      });
+      renderer = undefined;
+    }
+    clearPluginStoreLogoCacheForTests();
+  });
+
+  const buildInstalledPlugin = (overrides: Partial<PluginListEntry> = {}): PluginListEntry => ({
+    id: 'local-logo',
+    path: '/data/runtime/gateway/plugins/linux/amd64/local-logo.so',
+    configured: true,
+    registered: true,
+    enabled: true,
+    effectiveEnabled: true,
+    supportsOAuth: false,
+    logo: '/v0/resource/plugins/local-logo/logo.svg',
+    configFields: [],
+    menus: [],
+    metadata: {
+      name: 'Local Logo',
+      version: '1.0.0',
+      author: 'local-author',
+      githubRepository: 'https://github.com/local-author/local-logo',
+      logo: '',
+      configFields: [],
+    },
+    ...overrides,
+  });
+
+  const findLogoImages = (root: ReactTestRenderer): string[] =>
+    root.root
+      .findAllByType('img')
+      .map((node) => String(node.props.src ?? ''))
+      .filter((src) => src.length > 0);
+
+  it('falls back to the installed local plugin logo for a matched store entry whose entry.logo is external', async () => {
+    mocks.authState.apiBase = '/console/api/v2/cpamp';
+    mocks.catalogPlugins = [buildInstalledPlugin()];
+    mocks.list.mockResolvedValue({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [{ id: 'official', name: 'official', url: '' }],
+      sourceErrors: [],
+      plugins: [
+        buildStoreEntry({
+          storeId: 'official:local-logo',
+          sourceId: 'official',
+          id: 'local-logo',
+          name: 'Local Logo Store Entry',
+          logo: 'https://external.example.com/logo.svg',
+          installed: true,
+          installedVersion: '1.0.0',
+          installSourceStatus: 'matched',
+        }),
+      ],
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const images = findLogoImages(renderer!);
+    expect(images.some((src) => src.endsWith('/v0/resource/plugins/local-logo/logo.svg'))).toBe(
+      true
+    );
+    expect(images.some((src) => src.includes('external.example.com'))).toBe(false);
+  });
+
+  it('does not borrow the unrelated local plugin logo for a conflicting same-id store entry', async () => {
+    mocks.catalogPlugins = [
+      buildInstalledPlugin({
+        id: 'workbuddy',
+        logo: '/v0/resource/plugins/workbuddy/logo.svg',
+        metadata: {
+          name: 'workbuddy',
+          version: '0.1.0',
+          author: 'raven-van',
+          githubRepository: 'https://github.com/raven-van/workbuddy',
+          logo: '',
+          configFields: [],
+        },
+      }),
+    ];
+    mocks.list.mockResolvedValue({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [{ id: 'official', name: 'official', url: '' }],
+      sourceErrors: [],
+      plugins: [
+        buildStoreEntry({
+          storeId: 'official/workbuddy',
+          sourceId: 'official',
+          id: 'workbuddy',
+          name: 'CodeBuddy Intl CPA',
+          author: 'zidanefaqih',
+          version: '0.10.0',
+          repository: 'https://github.com/zidanefaqih/codebuddy-intl-cpa',
+          installed: true,
+          installedVersion: '0.1.0',
+          installSourceStatus: 'assumed',
+        }),
+      ],
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const treeText = extractText(renderer!.toJSON());
+    expect(treeText).toContain(enLocale.plugin_store.badge_id_conflict);
+    const images = findLogoImages(renderer!);
+    expect(images.some((src) => src.includes('/v0/resource/plugins/workbuddy/logo.svg'))).toBe(
+      false
+    );
+  });
+
+  it('fetches and renders the proxied data URL logo for an uninstalled store entry with logoToken in manager_embedded mode', async () => {
+    const token = '0123456789abcdef0123456789abcdef';
+    const logoDataUrl = 'data:image/svg+xml;base64,PHN2Zy8+';
+    mocks.authState.apiBase = '/console/api/v2/cpamp';
+    mocks.authState.sessionMode = 'manager_embedded';
+    mocks.fetchStoreLogoDataUrl.mockResolvedValue(logoDataUrl);
+    mocks.list.mockResolvedValue({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [{ id: 'official', name: 'official', url: '' }],
+      sourceErrors: [],
+      plugins: [
+        buildStoreEntry({
+          storeId: 'official:proxied',
+          sourceId: 'official',
+          id: 'proxied',
+          name: 'Proxied Logo Plugin',
+          logo: 'https://external.example.com/logo.svg',
+          logoToken: token,
+        }),
+      ],
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    await act(async () => {
+      await flushPromises();
+    });
+
+    expect(mocks.fetchStoreLogoDataUrl).toHaveBeenCalledWith(
+      token,
+      { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' },
+      expect.objectContaining({ sessionMode: 'manager_embedded' })
+    );
+    const images = findLogoImages(renderer!);
+    expect(images).toContain(logoDataUrl);
   });
 });

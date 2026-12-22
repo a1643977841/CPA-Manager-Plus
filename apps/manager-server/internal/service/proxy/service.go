@@ -45,6 +45,7 @@ type Service struct {
 	pluginRoutes                   pluginRouteCache
 	pluginExtensionManifestTimeout time.Duration
 	adaptedCache                   atomic.Pointer[pluginstore.AdaptedCache]
+	logoCache                      atomic.Pointer[pluginstore.LogoCache]
 	beforePluginStoreRead          atomic.Pointer[func(context.Context)]
 }
 
@@ -221,6 +222,7 @@ func NewWithMutationCoordinator(
 		authFileMutations:    coordinator,
 	}
 	service.adaptedCache.Store(pluginstore.NewAdaptedCache())
+	service.logoCache.Store(pluginstore.NewLogoCache())
 	if len(stores) > 0 {
 		service.store = stores[0]
 	}

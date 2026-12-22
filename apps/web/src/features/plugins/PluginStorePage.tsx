@@ -81,6 +81,7 @@ import {
   pluginVersionMatches,
   waitForPluginStoreState,
 } from './pluginPolling';
+import { usePluginStoreLogos } from './usePluginStoreLogos';
 import { PluginInstallGateModal } from './components/PluginInstallGateModal';
 import {
   buildGitHubReleasesPageURL,
@@ -911,6 +912,52 @@ export function PluginStorePage({
     resetDeps: [filter, statusFilter, sourceFilter, adaptationFilter],
   });
 
+  const resolveEntryLogo = useCallback(
+    (entry: PluginStoreEntry): string => {
+      const directLogo = resolveOwnedPluginImageURL(entry.id, entry.logo, apiBase);
+      if (directLogo) return directLogo;
+      const installConflict = conflictsByEntryKey.get(getStoreEntryKey(entry)) ?? null;
+      if (!isStoreEntryEffectiveInstalled(entry, installConflict)) return '';
+      const localPlugin = installedPluginsById.get(entry.id);
+      return resolveOwnedPluginImageURL(
+        entry.id,
+        localPlugin?.logo || localPlugin?.metadata?.logo || '',
+        apiBase
+      );
+    },
+    [apiBase, conflictsByEntryKey, installedPluginsById]
+  );
+
+  const missingProxyLogoTokens = useMemo<readonly string[]>(() => {
+    const tokens: string[] = [];
+    const seen = new Set<string>();
+    const appendIfNeeded = (entry: PluginStoreEntry | null | undefined) => {
+      if (!entry || !entry.logoToken || seen.has(entry.logoToken)) return;
+      if (resolveEntryLogo(entry)) return;
+      seen.add(entry.logoToken);
+      tokens.push(entry.logoToken);
+    };
+    for (const entry of paginatedPlugins) appendIfNeeded(entry);
+    appendIfNeeded(installOptionsEntry);
+    appendIfNeeded(gateEntry);
+    return tokens;
+  }, [gateEntry, installOptionsEntry, paginatedPlugins, resolveEntryLogo]);
+
+  const proxiedLogos = usePluginStoreLogos(missingProxyLogoTokens, {
+    active,
+    sessionMode,
+    requestScope,
+  });
+
+  const resolveEntryLogoWithProxy = useCallback(
+    (entry: PluginStoreEntry): string => {
+      const directOrLocal = resolveEntryLogo(entry);
+      if (directOrLocal) return directOrLocal;
+      return entry.logoToken ? proxiedLogos[entry.logoToken] || '' : '';
+    },
+    [proxiedLogos, resolveEntryLogo]
+  );
+
   const restartNames = restartRequiredIDs.map((key) => {
     const entry = data?.plugins.find((plugin) => getStoreEntryKey(plugin) === key);
     return entry ? getStoreEntryTitle(entry) : key;
@@ -1366,7 +1413,7 @@ export function PluginStorePage({
   const renderCard = (entry: PluginStoreEntry) => {
     const entryKey = getStoreEntryKey(entry);
     const language = i18n?.language || 'en';
-    const logo = resolveOwnedPluginImageURL(entry.id, entry.logo, apiBase);
+    const logo = resolveEntryLogoWithProxy(entry);
     const homepageURL = /^https?:\/\//i.test(entry.homepage) ? entry.homepage : '';
     const repositoryURL = buildRepositoryURL(entry.repository);
     const repoSlug = getPluginRepositorySlug(entry.repository);
@@ -2024,6 +2071,7 @@ export function PluginStorePage({
               installingID === `${getStoreEntryKey(gateEntry)}:reinstall`
             : false
         }
+        logoUrl={gateEntry ? resolveEntryLogoWithProxy(gateEntry) : ''}
         onClose={handleGateClose}
         onConfirm={handleGateConfirm}
       />

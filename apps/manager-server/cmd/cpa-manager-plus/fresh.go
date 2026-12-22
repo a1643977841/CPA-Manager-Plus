@@ -1431,6 +1431,8 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 		a.pluginRuntime(w, r, strings.TrimPrefix(strings.TrimPrefix(resource, "plugins/runtime"), "/"))
 	case resource == "plugins/store-source":
 		a.pluginStoreSource(w, r)
+	case strings.HasPrefix(resource, "plugins/store-logo/"):
+		servePluginStoreLogo(w, r, strings.TrimPrefix(resource, "plugins/store-logo/"), a.pluginStoreLogoCache())
 	case resource == "settings/update-channel":
 		a.updateChannel(w, r, op)
 	case resource == "api-keys/access-info":
