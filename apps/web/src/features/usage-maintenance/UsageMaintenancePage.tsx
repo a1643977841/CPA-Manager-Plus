@@ -6,6 +6,7 @@ import { PageControlBar } from '@/components/common/PageControlBar';
 import { LocalizedPaginationFooter } from '@/components/common/LocalizedPaginationFooter';
 import { WorkspaceListPanel } from '@/components/common/WorkspaceListPanel';
 import { SplashScreen } from '@/components/common/SplashScreen';
+import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
 import {
   DRAWER_WIDTH,
   DrawerActionFooter,
@@ -40,6 +41,7 @@ import {
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { useIsRouteActive } from '@/router/routeActivity';
+import { normalizeHistoricalBackfillPercent } from '@/services/api/historicalBackfill';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
@@ -167,6 +169,7 @@ function UsageMaintenancePageContent() {
   const managementKey = useAuthStore((state) => state.managementKey);
   const { showNotification } = useNotificationStore();
   const featureAvailability = usePanelFeatureAvailability();
+  const maintenanceContext = useDatabaseMaintenance();
   const managerBase = featureAvailability.managerServiceBase;
 
   const activeTab = parseUsageMaintenanceTab(searchParams.get('tab'));
@@ -465,8 +468,28 @@ function UsageMaintenancePageContent() {
     loadWorkspace,
   ]);
 
+  const wasBackfillBlocked = useRef(false);
+  const manualStatusReads = useRef(0);
+
+  const refreshWorkspace = async () => {
+    manualStatusReads.current++;
+    let nextStatus: UsageServiceStatus | null | void;
+    try {
+      nextStatus = await maintenanceContext.refresh();
+      if (nextStatus && (!nextStatus.historicalBackfill || nextStatus.historicalBackfill.status === 'completed')) {
+        wasBackfillBlocked.current = false;
+      }
+    } finally {
+      manualStatusReads.current--;
+    }
+    await loadWorkspace(true);
+    return nextStatus !== null;
+  };
+
   useHeaderRefresh(
-    () => loadWorkspace(true),
+    async () => {
+      if (!await refreshWorkspace()) throw new Error(t('usage_service_errors.request_failed'));
+    },
     !featureAvailability.checking && featureAvailability.managerServiceAvailable
   );
 
@@ -591,9 +614,36 @@ function UsageMaintenancePageContent() {
     Boolean(maintenance?.active_run && isArchiveRunActiveStatus(maintenance.active_run.status)) ||
     Boolean(maintenance?.active_lock);
   const archiveReadinessBlocked = Boolean(maintenance && !maintenance.readiness.migration_ready);
+  // A successful scoped poll is authoritative, even when it omits backfill metadata.
+  const historicalBackfill = (maintenanceContext.status ?? serviceStatus)?.historicalBackfill;
+  const archiveBackfillBlocked = Boolean(maintenanceContext.archiveBlockedByConflict || (historicalBackfill && historicalBackfill.status !== 'completed'));
+  const backfillFailed = historicalBackfill?.status === 'failed';
+  const backfillNotice = backfillFailed
+    ? t('usage_maintenance.historical_backfill_failed_notice')
+    : archiveBackfillBlocked && historicalBackfill && historicalBackfill.status !== 'completed'
+      ? t('usage_maintenance.historical_backfill_pending_progress', {
+          copied: Number.isFinite(historicalBackfill.copiedEvents) ? historicalBackfill.copiedEvents.toLocaleString(i18n.language) : '—',
+          total: Number.isFinite(historicalBackfill.totalEvents) ? historicalBackfill.totalEvents.toLocaleString(i18n.language) : '—',
+          percent: normalizeHistoricalBackfillPercent(historicalBackfill).toLocaleString(i18n.language, { maximumFractionDigits: 1 }),
+        })
+      : archiveBackfillBlocked ? t('usage_service_errors.historical_backfill_pending') : '';
+
+  useEffect(() => {
+    if (!isRouteActive) return;
+    const wasBlocked = wasBackfillBlocked.current;
+    wasBackfillBlocked.current = archiveBackfillBlocked;
+    if (wasBlocked && !archiveBackfillBlocked && manualStatusReads.current === 0) void loadWorkspace(true);
+  }, [archiveBackfillBlocked, isRouteActive, loadWorkspace]);
 
   // Auto-preview whenever Create Drawer is open and cutoff changes
   useEffect(() => {
+    if (archiveBackfillBlocked) {
+      setCreateConfirmStep(false);
+      setPreview(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
     if (
       !createDrawerOpen ||
       createConfirmStep ||
@@ -660,6 +710,7 @@ function UsageMaintenancePageContent() {
     createConfirmStep,
     createDrawerOpen,
     createWorking,
+    archiveBackfillBlocked,
     loaded,
     managementKey,
     managerBase,
@@ -673,6 +724,7 @@ function UsageMaintenancePageContent() {
   ]);
 
   const openCreateDrawer = () => {
+    if (archiveBackfillBlocked) return;
     setReferenceNowMS(Date.now());
     setCreateConfirmStep(false);
     setPreview(null);
@@ -707,11 +759,16 @@ function UsageMaintenancePageContent() {
       !managementKey ||
       createWorking ||
       hasActiveMutex ||
-      archiveReadinessBlocked
+      archiveReadinessBlocked ||
+      archiveBackfillBlocked ||
+      !preview ||
+      preview.event_count <= 0 ||
+      previewLoading ||
+      previewError
     ) {
       return;
     }
-    const cutoff = preview?.cutoff_timestamp_ms ?? resolvedCutoffMS;
+    const cutoff = preview.cutoff_timestamp_ms;
     if (!cutoff) {
       showNotification(t('usage_maintenance.invalid_cutoff'), 'warning');
       return;
@@ -778,6 +835,9 @@ function UsageMaintenancePageContent() {
     } catch (err) {
       if (!mountedRef.current || controller.signal.aborted) return;
       showNotification(resolveApiError(err), 'error');
+      if (getUsageServiceErrorCode(err) === 'historical_backfill_pending') {
+        void maintenanceContext.refresh({ archiveConflict: true });
+      }
       invalidateUsageAnalyticsCaches();
       await loadWorkspace(true);
     } finally {
@@ -793,7 +853,7 @@ function UsageMaintenancePageContent() {
     run: UsageArchiveRunSummary,
     action: 'verify' | 'delete' | 'resume' | 'cancel'
   ) => {
-    if (!managerBase || !managementKey || actingRunId) return;
+    if (!managerBase || !managementKey || actingRunId || (archiveBackfillBlocked && action !== 'cancel')) return;
     const expectedStage = action === 'resume' ? resumeExpectedStage(run) : null;
     if (action === 'resume' && !expectedStage) {
       showNotification(t('usage_maintenance.archive_response_invalid'), 'error');
@@ -850,6 +910,9 @@ function UsageMaintenancePageContent() {
       }
       if (!mountedRef.current) return;
       showNotification(resolveApiError(err), 'error');
+      if (getUsageServiceErrorCode(err) === 'historical_backfill_pending') {
+        void maintenanceContext.refresh({ archiveConflict: true });
+      }
     } finally {
       if (mountedRef.current) {
         setActingRunId('');
@@ -869,7 +932,7 @@ function UsageMaintenancePageContent() {
   };
 
   const handleConfirmDeleteRun = async () => {
-    if (!deleteTargetRun || !deleteAcknowledged) return;
+    if (!deleteTargetRun || !deleteAcknowledged || archiveBackfillBlocked) return;
     const target = deleteTargetRun;
     setDeleteTargetRun(null);
     setDeleteAcknowledged(false);
@@ -1044,7 +1107,7 @@ function UsageMaintenancePageContent() {
             variant="secondary"
             size="xs"
             loading={rowBusy}
-            disabled={Boolean(actingRunId) || migrationBlocked}
+            disabled={Boolean(actingRunId) || migrationBlocked || archiveBackfillBlocked}
             title={migrationBlocked ? t('usage_maintenance.archive_readiness_pending') : undefined}
             onClick={() => void executeRunAction(run, 'verify')}
           >
@@ -1056,7 +1119,7 @@ function UsageMaintenancePageContent() {
             variant="danger"
             size="xs"
             loading={rowBusy}
-            disabled={Boolean(actingRunId) || deleteBlocked}
+            disabled={Boolean(actingRunId) || deleteBlocked || archiveBackfillBlocked}
             title={deleteBlocked ? t('usage_maintenance.delete_disabled') : undefined}
             onClick={() => openDeleteConfirmation(run)}
           >
@@ -1069,7 +1132,7 @@ function UsageMaintenancePageContent() {
             variant="secondary"
             size="xs"
             loading={rowBusy}
-            disabled={Boolean(actingRunId) || migrationBlocked}
+            disabled={Boolean(actingRunId) || migrationBlocked || archiveBackfillBlocked}
             title={migrationBlocked ? t('usage_maintenance.archive_readiness_pending') : undefined}
             onClick={() => void executeRunAction(run, 'resume')}
           >
@@ -1150,7 +1213,7 @@ function UsageMaintenancePageContent() {
               variant="secondary"
               size="sm"
               loading={refreshing || loading}
-              onClick={() => void loadWorkspace(true)}
+              onClick={() => void refreshWorkspace()}
               data-testid="usage-maintenance-refresh-btn"
             >
               <IconRefreshCw size={15} aria-hidden="true" />
@@ -1159,7 +1222,7 @@ function UsageMaintenancePageContent() {
             <Button
               variant="primary"
               size="sm"
-              disabled={loading || createWorking}
+              disabled={loading || createWorking || archiveBackfillBlocked}
               onClick={openCreateDrawer}
               data-testid="usage-maintenance-open-create-btn"
             >
@@ -1228,10 +1291,16 @@ function UsageMaintenancePageContent() {
         }
       />
 
-      {loadError ? (
+      {backfillNotice ? (
+        <div className={`${styles.alertBanner} ${backfillFailed ? styles.alertDanger : styles.alertWarn}`} role={backfillFailed ? 'alert' : undefined}>
+          {backfillNotice}
+        </div>
+      ) : null}
+
+      {loadError || maintenanceContext.error ? (
         <div className={`${styles.alertBanner} ${styles.alertDanger}`} role="alert">
-          <span>{loadError}</span>
-          <Button variant="secondary" size="xs" onClick={() => void loadWorkspace(true)}>
+          <span>{loadError || maintenanceContext.error}</span>
+          <Button variant="secondary" size="xs" onClick={() => void refreshWorkspace()}>
             {t('common.refresh')}
           </Button>
         </div>
@@ -1362,7 +1431,7 @@ function UsageMaintenancePageContent() {
                       {t('common.clear', { defaultValue: 'Clear filter' })}
                     </Button>
                   ) : (
-                    <Button variant="primary" size="sm" onClick={openCreateDrawer}>
+                    <Button variant="primary" size="sm" disabled={loading || createWorking || archiveBackfillBlocked} onClick={openCreateDrawer}>
                       <IconPlus size={14} aria-hidden="true" />
                       <span>{t('usage_maintenance.new_archive')}</span>
                     </Button>
@@ -1697,7 +1766,10 @@ function UsageMaintenancePageContent() {
                   variant="primary"
                   size="sm"
                   loading={createWorking}
-                  disabled={hasActiveMutex || archiveReadinessBlocked}
+                  disabled={
+                    hasActiveMutex || archiveReadinessBlocked || archiveBackfillBlocked ||
+                    !preview || preview.event_count <= 0 || previewLoading || Boolean(previewError)
+                  }
                   onClick={() => void handleExecuteCreateArchive()}
                   data-testid="usage-maintenance-create-confirm-btn"
                 >
@@ -1729,7 +1801,7 @@ function UsageMaintenancePageContent() {
                       previewLoading ||
                       Boolean(previewError) ||
                       hasActiveMutex ||
-                      archiveReadinessBlocked
+                      archiveReadinessBlocked || archiveBackfillBlocked
                     }
                     onClick={() => setCreateConfirmStep(true)}
                     data-testid="usage-maintenance-create-btn"
@@ -1760,6 +1832,8 @@ function UsageMaintenancePageContent() {
                 working={createWorking}
                 hasActiveMutex={hasActiveMutex}
                 archiveReadinessBlocked={archiveReadinessBlocked}
+                backfillNotice={backfillNotice}
+                backfillFailed={backfillFailed}
                 confirmStep={createConfirmStep}
                 onChangeIntent={setCreateIntent}
                 onSelectRetention={(next) => {
@@ -1848,7 +1922,7 @@ function UsageMaintenancePageContent() {
                   variant="danger"
                   size="sm"
                   loading={actingRunId === deleteTargetRun.id}
-                  disabled={deleteBlocked || !deleteAcknowledged || Boolean(actingRunId)}
+                  disabled={deleteBlocked || !deleteAcknowledged || Boolean(actingRunId) || archiveBackfillBlocked}
                   onClick={() => void handleConfirmDeleteRun()}
                   data-testid="usage-maintenance-confirm-delete-btn"
                 >
@@ -1905,12 +1979,19 @@ function UsageMaintenancePageContent() {
         <DrawerBodyShell>
           <DrawerViewport>
             {deleteTargetRun ? (
-              <UsageMaintenanceDeleteConfirmationView
-                run={deleteTargetRun}
-                deletionEnabled={Boolean(maintenance?.readiness.archive_delete_enabled)}
-                acknowledged={deleteAcknowledged}
-                onToggleAcknowledged={setDeleteAcknowledged}
-              />
+              <>
+                {backfillNotice ? (
+                  <div className={`${styles.alertBanner} ${backfillFailed ? styles.alertDanger : styles.alertWarn}`} role={backfillFailed ? 'alert' : undefined}>
+                    {backfillNotice}
+                  </div>
+                ) : null}
+                <UsageMaintenanceDeleteConfirmationView
+                  run={deleteTargetRun}
+                  deletionEnabled={Boolean(maintenance?.readiness.archive_delete_enabled)}
+                  acknowledged={deleteAcknowledged}
+                  onToggleAcknowledged={setDeleteAcknowledged}
+                />
+              </>
             ) : detailLoading && !freshestDetail ? (
               <SplashScreen variant="content" />
             ) : detailError && !freshestDetail ? (

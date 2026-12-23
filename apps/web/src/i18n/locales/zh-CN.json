@@ -865,6 +865,16 @@
     "message": "正在使用本地保存的连接信息尝试连接服务器"
   },
   "database_maintenance": {
+    "backfill_title": "历史数据回填",
+    "backfill_progress": "{{copied}} / {{total}} 条事件 · {{percent}}%",
+    "backfill_body": "实时流量和近期用量正常运行，较早的历史事件正在后台回填。回填完成前无法执行用量归档操作。",
+    "backfill_failed_hint": "请检查 cpamp upgrade status 的输出和 Manager Server 日志。",
+    "backfill_status_pending": "等待中",
+    "backfill_status_running": "进行中",
+    "backfill_status_paused": "已暂停",
+    "backfill_status_verifying": "校验中",
+    "backfill_status_completed": "已完成",
+    "backfill_status_failed": "失败",
     "title": "数据库升级维护尚未完成",
     "badge": "性能降级",
     "query_index_count_other": "{{formattedCount}} 个查询索引",
@@ -5158,6 +5168,7 @@
     }
   },
   "usage_service_errors": {
+    "historical_backfill_pending": "历史数据回填完成前无法执行用量归档操作。",
     "request_failed": "Manager Server 请求失败",
     "connection_env_managed": "连接配置由环境变量管理，无法在面板中修改。",
     "retention_env_managed": "归档保留策略由环境变量管理，无法在面板中修改。",
@@ -6146,6 +6157,9 @@
     "shim_notice_unsupported_response": "该插件的桥接管理请求返回了二进制、流式或非 UTF-8 响应，宿主桥接无法中继。请在「管理插件」或插件商店更新为已适配版本，或在连接外部 CPA 时使用其原生管理面板。"
   },
   "system_info": {
+    "database_backfill_title": "历史数据回填",
+    "database_backfill_skipped": "跳过的重复事件：{{duplicates}}",
+    "database_backfill_detach": "回填已完成。Docker Compose 部署可通过 upgrade-cpamp-v2.sh 的 --detach-backfill-source 移除只读源挂载，也可用 --handoff-compose 重新执行移交。",
     "title": "系统信息",
     "about_title": "CPAMP",
     "database_status_title": "SQLite 存储",
@@ -6466,6 +6480,8 @@
     }
   },
   "usage_maintenance": {
+    "historical_backfill_pending_progress": "历史数据回填完成前，用量归档操作已暂停。{{copied}} / {{total}} 条事件 · {{percent}}%",
+    "historical_backfill_failed_notice": "历史数据回填失败，仍无法执行归档操作。请检查 cpamp upgrade status 的输出和 Manager Server 日志。",
     "archive_management": "归档管理",
     "archive_records": "归档记录",
     "archive_retained": "归档仍保留",

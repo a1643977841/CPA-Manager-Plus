@@ -865,6 +865,16 @@
     "message": "Attempting to connect to server using locally saved connection information"
   },
   "database_maintenance": {
+    "backfill_title": "Historical backfill",
+    "backfill_progress": "{{copied}} / {{total}} events · {{percent}}%",
+    "backfill_body": "Live traffic and recent usage continue normally while older historical events are copied in the background. Usage archive actions are unavailable until backfill completes.",
+    "backfill_failed_hint": "Check cpamp upgrade status and the Manager Server logs.",
+    "backfill_status_pending": "Pending",
+    "backfill_status_running": "Running",
+    "backfill_status_paused": "Paused",
+    "backfill_status_verifying": "Verifying",
+    "backfill_status_completed": "Completed",
+    "backfill_status_failed": "Failed",
     "title": "Database upgrade maintenance is not finished",
     "badge": "Degraded",
     "query_index_count_one": "{{formattedCount}} query index",
@@ -5159,6 +5169,7 @@
     }
   },
   "usage_service_errors": {
+    "historical_backfill_pending": "Usage archive actions are unavailable until historical backfill completes.",
     "request_failed": "Manager Server request failed",
     "connection_env_managed": "Connection setup is managed by environment variables and cannot be changed from the panel.",
     "retention_env_managed": "Retention settings are managed by environment variables and cannot be changed from the panel.",
@@ -6147,6 +6158,9 @@
     "shim_notice_unsupported_response": "A bridged management request returned binary, streaming, or non-UTF-8 content that cannot be relayed over the host bridge. Update to an adapted plugin version in Plugin Management / Plugin Store, or use CPA's native management panel when operating an external CPA."
   },
   "system_info": {
+    "database_backfill_title": "Historical backfill",
+    "database_backfill_skipped": "Duplicates skipped: {{duplicates}}",
+    "database_backfill_detach": "Backfill is complete. For Docker Compose, use upgrade-cpamp-v2.sh with --detach-backfill-source or re-run the handoff with --handoff-compose to remove the read-only source mount.",
     "title": "System Info",
     "about_title": "CPAMP",
     "database_status_title": "SQLite Storage",
@@ -6467,6 +6481,8 @@
     }
   },
   "usage_maintenance": {
+    "historical_backfill_pending_progress": "Usage archive actions are paused until historical backfill completes. {{copied}} / {{total}} events · {{percent}}%",
+    "historical_backfill_failed_notice": "Historical backfill failed. Archive actions remain unavailable. Check cpamp upgrade status and the Manager Server logs.",
     "archive_management": "Archive management",
     "archive_records": "Archive records",
     "archive_retained": "Archive retained",
