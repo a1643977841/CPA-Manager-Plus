@@ -326,4 +326,108 @@ describe('KeyComparisonPanel partial pricing & zero-call behavior', () => {
     expect(chart.props.option.series[0].data).toEqual([75]);
     expect(chart.props.option.series[1].data).toEqual([25]);
   });
+
+  it('keeps null cost rows last in both ascending and descending table sorts', () => {
+    const rows: CubeEntityRow[] = [
+      { ...sampleRows[0], id: 'key:null', label: 'Key Unpriced', costUsd: null, costUsdRaw: 0 },
+      { ...sampleRows[0], id: 'key:zero', label: 'Key Free', costUsd: 0, costUsdRaw: 0 },
+      { ...sampleRows[0], id: 'key:paid', label: 'Key Paid', costUsd: 2, costUsdRaw: 2 },
+    ];
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <KeyComparisonPanel
+          apiKeyRows={rows}
+          composition={createPartialPricingComposition()}
+          activeApiKeyHash="all"
+          activeModel="all"
+          apiKeyKeyword=""
+          onApiKeyKeywordChange={vi.fn()}
+          viewMode="table"
+          onViewModeChange={vi.fn()}
+          pricingUnavailable={false}
+          onToggleApiKey={vi.fn()}
+          onSelectKeyModelPair={vi.fn()}
+          onInspectApiKey={vi.fn()}
+        />
+      );
+    });
+
+    const readOrder = () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'key-comparison-table' })
+        .findAllByType('tbody')[0]
+        .findAllByType('tr')
+        .map((tr) => getText(tr));
+
+    expect(readOrder()[0]).toContain('Key Paid');
+    expect(readOrder()[1]).toContain('Key Free');
+    expect(readOrder()[2]).toContain('Key Unpriced');
+
+    const costSortBtn = renderer.root
+      .findByProps({ 'data-testid': 'key-comparison-table' })
+      .findAllByType('button')
+      .find((b) => getText(b).includes('usage_analytics.col_cost'))!;
+    act(() => {
+      costSortBtn.props.onClick();
+    });
+    expect(readOrder()[0]).toContain('Key Free');
+    expect(readOrder()[1]).toContain('Key Paid');
+    expect(readOrder()[2]).toContain('Key Unpriced');
+  });
+
+  it('shows Cross Matrix basis note and keyboard pair controls in chart view', () => {
+    const onSelectKeyModelPair = vi.fn();
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <KeyComparisonPanel
+          apiKeyRows={sampleRows}
+          composition={createPartialPricingComposition()}
+          activeApiKeyHash="all"
+          activeModel="all"
+          apiKeyKeyword=""
+          onApiKeyKeywordChange={vi.fn()}
+          viewMode="matrix"
+          onViewModeChange={vi.fn()}
+          pricingUnavailable={false}
+          onToggleApiKey={vi.fn()}
+          onSelectKeyModelPair={onSelectKeyModelPair}
+          onInspectApiKey={vi.fn()}
+        />
+      );
+    });
+    expect(
+      getText(renderer.root.findByProps({ 'data-testid': 'key-model-matrix-basis-note' }))
+    ).toBe('usage_analytics.key_matrix_basis_cost');
+
+    act(() => {
+      renderer.update(
+        <KeyComparisonPanel
+          apiKeyRows={sampleRows}
+          composition={createPartialPricingComposition()}
+          activeApiKeyHash="all"
+          activeModel="all"
+          apiKeyKeyword=""
+          onApiKeyKeywordChange={vi.fn()}
+          viewMode="chart"
+          onViewModeChange={vi.fn()}
+          pricingUnavailable={true}
+          onToggleApiKey={vi.fn()}
+          onSelectKeyModelPair={onSelectKeyModelPair}
+          onInspectApiKey={vi.fn()}
+        />
+      );
+    });
+    const keyboardBar = renderer.root.findByProps({
+      'data-testid': 'key-model-chart-keyboard-controls',
+    });
+    const applyBtn = keyboardBar
+      .findAllByType('button')
+      .find((b) => getText(b).includes('usage_analytics.filter_this_key'))!;
+    act(() => {
+      applyBtn.props.onClick();
+    });
+    expect(onSelectKeyModelPair).toHaveBeenCalledWith('hash-a', 'gpt-priced');
+  });
 });

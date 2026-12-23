@@ -14,7 +14,7 @@ import {
   type MonitoringDetailUrlFilters,
 } from '../model/drilldown';
 import { formatUsageUsd } from '../model/cubePivot';
-import { UNAVAILABLE_COST_DISPLAY, formatCostMetricValue } from '../model/filters';
+import { UNAVAILABLE_COST_DISPLAY } from '../model/filters';
 import {
   PricingUnavailableContext,
   compactNumber,
@@ -252,7 +252,11 @@ export function HeatmapDetailPanel({
           accentClass: styles.heatmapDetailMetricAmber,
           icon: <IconDollarSign size={18} />,
           label: t('usage_analytics.metric_estimated_cost'),
-          value: formatCostMetricValue(detail.point.estimatedCost, pricingUnavailable),
+          value:
+            pricingUnavailable ||
+            (detail.point.requestCount > 0 && detail.point.pricedCalls === 0)
+              ? UNAVAILABLE_COST_DISPLAY
+              : formatUsageUsd(detail.point.estimatedCost),
         },
         {
           accentClass: styles.heatmapDetailMetricRed,

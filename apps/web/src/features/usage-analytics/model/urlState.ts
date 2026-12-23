@@ -27,6 +27,21 @@ import type {
 } from './types';
 
 export const USAGE_ANALYTICS_UI_STATE_STORAGE_KEY = 'usageAnalytics.uiState';
+export const USAGE_ANALYTICS_MIN_CUSTOM_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+export const USAGE_ANALYTICS_MAX_CUSTOM_TIMESTAMP_MS = Date.UTC(2100, 0, 1);
+export const USAGE_ANALYTICS_MAX_CUSTOM_RANGE_MS = 400 * 86_400_000;
+
+const isValidCustomTimestampMs = (value: unknown): value is number =>
+  typeof value === 'number' &&
+  Number.isSafeInteger(value) &&
+  value >= USAGE_ANALYTICS_MIN_CUSTOM_TIMESTAMP_MS &&
+  value <= USAGE_ANALYTICS_MAX_CUSTOM_TIMESTAMP_MS;
+
+const isValidCustomRangeBounds = (startMs: unknown, endMs: unknown): boolean =>
+  isValidCustomTimestampMs(startMs) &&
+  isValidCustomTimestampMs(endMs) &&
+  startMs < endMs &&
+  endMs - startMs <= USAGE_ANALYTICS_MAX_CUSTOM_RANGE_MS;
 
 export const CANONICAL_ANALYTICS_TABS: readonly CanonicalAnalyticsTab[] = [
   'insights',
@@ -256,16 +271,10 @@ const normalizeCustomRange = (value: unknown): UsageAnalyticsCustomRange | null 
   const record = value as Record<string, unknown>;
   const startMs = record.startMs;
   const endMs = record.endMs;
-  if (
-    typeof startMs !== 'number' ||
-    typeof endMs !== 'number' ||
-    !Number.isFinite(startMs) ||
-    !Number.isFinite(endMs) ||
-    startMs >= endMs
-  ) {
+  if (!isValidCustomRangeBounds(startMs, endMs)) {
     return null;
   }
-  return { startMs, endMs };
+  return { startMs: startMs as number, endMs: endMs as number };
 };
 
 export const normalizeUsageAnalyticsDisplayState = (
@@ -428,30 +437,45 @@ export const readUsageAnalyticsUiState = (
 };
 
 const parseQueryTimestamp = (params: URLSearchParams, key: string) => {
-  const value = Number(params.get(key));
-  return Number.isFinite(value) && value > 0 ? value : null;
+  const raw = params.get(key)?.trim() ?? '';
+  if (!raw) return null;
+  const value = Number(raw);
+  return isValidCustomTimestampMs(value) ? value : null;
 };
 
-const queryHasAnyFilter = (params: URLSearchParams) =>
-  [
-    'time_range',
-    'from_ms',
-    'to_ms',
-    'granularity',
-    'model',
-    'apiKeyId',
-    'api_key_hash',
-    'provider',
-    'auth_file',
-    'credential',
-    'client_category',
-    'status',
-    'search',
-    'min_latency_ms',
-    'cache_status',
-    'api_key_keyword',
-  ].some((key) => params.has(key));
+const ANALYTICS_URL_FILTER_KEYS = [
+  'time_range',
+  'from_ms',
+  'to_ms',
+  'granularity',
+  'model',
+  'apiKeyId',
+  'api_key_hash',
+  'provider',
+  'auth_file',
+  'credential',
+  'client_category',
+  'status',
+  'search',
+  'min_latency_ms',
+  'cache_status',
+  'api_key_keyword',
+] as const;
 
+const ANALYTICS_URL_DISPLAY_KEYS = [
+  'metric',
+  'group_by',
+  'compare',
+  'anatomy_scope',
+  'tps_mode',
+  'perf_dim',
+  'perf_view',
+] as const;
+
+const queryHasAnyAnalyticsParam = (params: URLSearchParams) =>
+  params.has('tab') ||
+  ANALYTICS_URL_FILTER_KEYS.some((key) => params.has(key)) ||
+  ANALYTICS_URL_DISPLAY_KEYS.some((key) => params.has(key));
 const parseDisplayFromSearchParams = (
   params: URLSearchParams,
   fallbackDisplay: UsageAnalyticsDisplayState
@@ -513,26 +537,29 @@ export const buildUsageAnalyticsUiStateFromSearchParams = (
   fallback: UsageAnalyticsUiState = getDefaultUsageAnalyticsUiState(),
   nowMs: number = Date.now()
 ): UsageAnalyticsUiState => {
-  const apiKeyIdParam = params.get('apiKeyId')?.trim() || '';
-  const rawTab = params.has('tab') ? params.get('tab') : null;
-  const activeTab = params.has('tab')
-    ? resolveCanonicalAnalyticsTab(rawTab)
-    : apiKeyIdParam
-      ? 'insights'
-      : resolveCanonicalAnalyticsTab(fallback.activeTab);
-  const focusHint = resolveAnalyticsFocusHint(rawTab, Boolean(apiKeyIdParam));
-  const display = parseDisplayFromSearchParams(params, fallback.display);
-
-  if (!queryHasAnyFilter(params)) {
+  if (!queryHasAnyAnalyticsParam(params)) {
     return {
-      activeTab,
-      ...(focusHint ? { focusHint } : {}),
-      filters: fallback.filters,
-      display,
+      activeTab: resolveCanonicalAnalyticsTab(fallback.activeTab),
+      filters: normalizeUsageAnalyticsFilters(fallback.filters, nowMs),
+      display: normalizeUsageAnalyticsDisplayState(fallback.display),
     };
   }
 
-  const record: Record<string, unknown> = { ...fallback.filters };
+  const apiKeyIdParam = params.get('apiKeyId')?.trim() || '';
+  const rawTab = params.has('tab') ? params.get('tab') : null;
+  const activeTab = params.has('tab') ? resolveCanonicalAnalyticsTab(rawTab) : 'insights';
+  const focusHint = resolveAnalyticsFocusHint(rawTab, Boolean(apiKeyIdParam));
+  const fallbackDisplay = normalizeUsageAnalyticsDisplayState(fallback.display);
+  const urlDisplayBaseline: UsageAnalyticsDisplayState = {
+    ...USAGE_ANALYTICS_DEFAULT_DISPLAY_STATE,
+    keyComparisonView: fallbackDisplay.keyComparisonView,
+    heatmapMetric: fallbackDisplay.heatmapMetric,
+    heatmapScaleMode: fallbackDisplay.heatmapScaleMode,
+    advancedOpen: fallbackDisplay.advancedOpen,
+  };
+  const display = parseDisplayFromSearchParams(params, urlDisplayBaseline);
+
+  const record: Record<string, unknown> = { ...USAGE_ANALYTICS_DEFAULT_FILTERS };
   if (apiKeyIdParam) {
     record.apiKeyId = apiKeyIdParam;
     if (!params.has('api_key_hash')) {
@@ -541,12 +568,12 @@ export const buildUsageAnalyticsUiStateFromSearchParams = (
   }
   const fromMs = parseQueryTimestamp(params, 'from_ms');
   const toMs = parseQueryTimestamp(params, 'to_ms');
-  const hasRange = fromMs !== null && toMs !== null && fromMs < toMs;
+  const hasRange = isValidCustomRangeBounds(fromMs, toMs);
 
   const timeRangeParam = params.get('time_range');
   if (hasRange) {
     record.timeRange = 'custom';
-    record.customRange = { startMs: fromMs, endMs: toMs };
+    record.customRange = { startMs: fromMs as number, endMs: toMs as number };
   } else if (params.has('time_range') && isLegacyCustomTimeRange(timeRangeParam)) {
     record.timeRange = 'custom';
     record.customRange = getCustomQuickRangeBounds(timeRangeParam, nowMs);

@@ -7,7 +7,6 @@ import type {
 } from '@/services/api/usageService';
 import { UNAVAILABLE_COST_DISPLAY, formatUsd } from '@/utils/usage';
 import {
-  DAY_MS,
   formatLocalBucketLabel,
   getLocalBucketStartMs,
   getNextUsageBucketStartMs,
@@ -716,6 +715,7 @@ export interface ComputeTrendSeriesOptions {
   granularity?: 'hour' | 'day' | 'week';
   windowFromMs?: number;
   windowToMs?: number;
+  timezone?: string;
   isFiltered?: boolean;
   apiKeyDisplayMap?: UsageApiKeyDisplayMap;
   credentialDisplayContext?: UsageCredentialDisplayContext;
@@ -732,11 +732,124 @@ type TrendBucketAccumulator = {
   latencySamples: number;
 };
 
+const TREND_WEEKDAY_BY_SHORT: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+const normalizeTrendTimeZone = (timeZone?: string): string => {
+  const candidate =
+    String(timeZone ?? '').trim() ||
+    (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : '') ||
+    'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format(new Date(0));
+    return candidate;
+  } catch {
+    return 'UTC';
+  }
+};
+
+const createZonedPartsFormatter = (timeZone: string) =>
+  new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    weekday: 'short',
+    hourCycle: 'h23',
+  });
+
+const getZonedDateParts = (utcMs: number, formatter: Intl.DateTimeFormat) => {
+  if (!Number.isFinite(utcMs) || Math.abs(utcMs) > 8.64e15) return null;
+  try {
+    const parts = formatter.formatToParts(new Date(utcMs));
+    const read = (type: Intl.DateTimeFormatPartTypes) =>
+      parts.find((part) => part.type === type)?.value ?? '';
+    const year = Number(read('year'));
+    const month = Number(read('month'));
+    const day = Number(read('day'));
+    const rawHour = Number(read('hour'));
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const minute = Number(read('minute'));
+    const second = Number(read('second'));
+    const weekday = TREND_WEEKDAY_BY_SHORT[read('weekday')];
+    if (
+      !Number.isInteger(year) ||
+      !Number.isInteger(month) ||
+      !Number.isInteger(day) ||
+      !Number.isInteger(hour) ||
+      !Number.isInteger(minute) ||
+      !Number.isInteger(second) ||
+      !Number.isInteger(weekday)
+    ) {
+      return null;
+    }
+    return { year, month, day, hour, minute, second, weekday };
+  } catch {
+    return null;
+  }
+};
+
+const addCalendarDays = (year: number, month: number, day: number, deltaDays: number) => {
+  const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+  };
+};
+
+const zonedMidnightToUtcMs = (
+  year: number,
+  month: number,
+  day: number,
+  formatter: Intl.DateTimeFormat
+): number => {
+  const targetUtc = Date.UTC(year, month - 1, day, 0, 0, 0);
+  let guess = targetUtc;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const parts = getZonedDateParts(guess, formatter);
+    if (!parts) break;
+    const renderedUtc = Date.UTC(
+      parts.year,
+      parts.month - 1,
+      parts.day,
+      parts.hour,
+      parts.minute,
+      parts.second
+    );
+    const diff = targetUtc - renderedUtc;
+    if (diff === 0) return guess;
+    guess += diff;
+  }
+  return guess;
+};
+
 const formatTrendBucketLabel = (
   bucketMs: number,
-  granularity: 'hour' | 'day' | 'week'
+  granularity: 'hour' | 'day' | 'week',
+  zonedFormatter: Intl.DateTimeFormat | null
 ): string => {
   const resolved: UsageAnalyticsResolvedGranularity = granularity === 'hour' ? 'hour' : 'day';
+  if (zonedFormatter) {
+    const parts = getZonedDateParts(bucketMs, zonedFormatter);
+    if (parts) {
+      const mm = String(parts.month).padStart(2, '0');
+      const dd = String(parts.day).padStart(2, '0');
+      if (resolved === 'day') return `${mm}/${dd}`;
+      const hh = String(parts.hour).padStart(2, '0');
+      return `${mm}/${dd} ${hh}:00`;
+    }
+  }
   return formatLocalBucketLabel(bucketMs, resolved);
 };
 
@@ -752,6 +865,11 @@ export function computeTrendSeries(
   const granularity = options.granularity ?? 'hour';
   const totalLabel = options.totalLabel ?? 'Total';
   const otherLabel = options.otherLabel ?? 'Other';
+  const explicitTimeZone = options.timezone?.trim() ? normalizeTrendTimeZone(options.timezone) : null;
+  const zonedPartsFormatter =
+    granularity === 'week' || explicitTimeZone
+      ? createZonedPartsFormatter(explicitTimeZone ?? normalizeTrendTimeZone())
+      : null;
 
   const bucketSet = new Set<number>();
   for (const row of rows) {
@@ -765,21 +883,57 @@ export function computeTrendSeries(
     Number.isFinite(options.windowToMs) &&
     options.windowFromMs < options.windowToMs
   ) {
-    if (granularity === 'week') {
-      const step = 7 * DAY_MS;
-      const anchor =
-        bucketSet.size > 0
-          ? Math.min(...bucketSet)
-          : getLocalBucketStartMs(options.windowFromMs, 'day');
-      let cursor = anchor;
-      while (cursor > options.windowFromMs) {
-        cursor -= step;
+    if (granularity === 'week' && zonedPartsFormatter) {
+      const startParts = getZonedDateParts(options.windowFromMs, zonedPartsFormatter);
+      if (startParts) {
+        const isoMondayOffset = (startParts.weekday + 6) % 7;
+        let weekDate = addCalendarDays(
+          startParts.year,
+          startParts.month,
+          startParts.day,
+          -isoMondayOffset
+        );
+        let cursor = zonedMidnightToUtcMs(
+          weekDate.year,
+          weekDate.month,
+          weekDate.day,
+          zonedPartsFormatter
+        );
+        for (let guard = 0; cursor < options.windowToMs && guard < 1000; guard += 1) {
+          bucketSet.add(cursor);
+          weekDate = addCalendarDays(weekDate.year, weekDate.month, weekDate.day, 7);
+          const nextCursor = zonedMidnightToUtcMs(
+            weekDate.year,
+            weekDate.month,
+            weekDate.day,
+            zonedPartsFormatter
+          );
+          if (!Number.isFinite(nextCursor) || nextCursor <= cursor) break;
+          cursor = nextCursor;
+        }
       }
-      if (cursor + step <= options.windowFromMs) {
-        cursor += step;
-      }
-      for (let guard = 0; cursor < options.windowToMs && guard < 1000; cursor += step, guard += 1) {
-        bucketSet.add(cursor);
+    } else if (granularity === 'day' && explicitTimeZone && zonedPartsFormatter) {
+      const startParts = getZonedDateParts(options.windowFromMs, zonedPartsFormatter);
+      if (startParts) {
+        let dayDate = { year: startParts.year, month: startParts.month, day: startParts.day };
+        let cursor = zonedMidnightToUtcMs(
+          dayDate.year,
+          dayDate.month,
+          dayDate.day,
+          zonedPartsFormatter
+        );
+        for (let guard = 0; cursor < options.windowToMs && guard < 1200; guard += 1) {
+          bucketSet.add(cursor);
+          dayDate = addCalendarDays(dayDate.year, dayDate.month, dayDate.day, 1);
+          const nextCursor = zonedMidnightToUtcMs(
+            dayDate.year,
+            dayDate.month,
+            dayDate.day,
+            zonedPartsFormatter
+          );
+          if (!Number.isFinite(nextCursor) || nextCursor <= cursor) break;
+          cursor = nextCursor;
+        }
       }
     } else {
       const resolvedGranularity: UsageAnalyticsResolvedGranularity =
@@ -796,7 +950,9 @@ export function computeTrendSeries(
   }
 
   const buckets = Array.from(bucketSet).sort((left, right) => left - right);
-  const bucketLabels = buckets.map((ms) => formatTrendBucketLabel(ms, granularity));
+  const bucketLabels = buckets.map((ms) =>
+    formatTrendBucketLabel(ms, granularity, explicitTimeZone ? zonedPartsFormatter : null)
+  );
 
   const groupMeta = new Map<
     string,
@@ -1033,7 +1189,12 @@ export function computeTrendSeries(
     for (let idx = 0; idx < buckets.length; idx += 1) {
       const point = byOffset.get(idx);
       if (!point) continue;
-      if (metric === 'cost') aligned[idx] = point.cost_usd;
+      if (metric === 'cost') {
+        aligned[idx] =
+          point.calls > 0 && typeof point.priced_calls === 'number' && point.priced_calls === 0
+            ? null
+            : point.cost_usd;
+      }
       else if (metric === 'tokens') aligned[idx] = point.total_tokens;
       else if (metric === 'calls') aligned[idx] = point.calls;
       else aligned[idx] = point.calls > 0 ? point.avg_latency_ms : null;

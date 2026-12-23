@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import { Select, type SelectOption } from '@/components/ui/Select';
 import { IconCheck, IconCopy, IconSearch } from '@/components/ui/icons';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
@@ -130,6 +131,8 @@ export function KeyComparisonPanel({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [compositionScale, setCompositionScale] = useState<'absolute' | 'percent'>('absolute');
 
+  const [keyboardKeyHash, setKeyboardKeyHash] = useState('');
+  const [keyboardModel, setKeyboardModel] = useState('');
   const viewItems = useMemo<ReadonlyArray<SegmentedTabItem<UsageKeyComparisonView>>>(
     () => [
       { id: 'table', label: t('usage_analytics.key_view_table') },
@@ -159,24 +162,24 @@ export function KeyComparisonPanel({
         })
       : apiKeyRows;
 
-    const getSortVal = (row: CubeEntityRow): number => {
+    const getSortVal = (row: CubeEntityRow): number | null => {
       switch (effectiveSortKey) {
         case 'calls':
           return row.calls;
         case 'totalTokens':
           return row.totalTokens;
         case 'costUsd':
-          return row.costUsd ?? -1;
+          return row.costUsd;
         case 'costPerCall':
-          return row.costPerCall ?? -1;
+          return row.costPerCall;
         case 'cacheHitRate':
           return row.cacheHitRate;
         case 'reasoningShare':
           return row.reasoningShare;
         case 'avgTtftMs':
-          return row.avgTtftMs ?? -1;
+          return row.avgTtftMs;
         case 'avgLatencyMs':
-          return row.avgLatencyMs ?? -1;
+          return row.avgLatencyMs;
         case 'successRate':
           return row.successRate;
         case 'share':
@@ -185,7 +188,14 @@ export function KeyComparisonPanel({
     };
 
     return [...filtered].sort((left, right) => {
-      const diff = getSortVal(right) - getSortVal(left);
+      const leftVal = getSortVal(left);
+      const rightVal = getSortVal(right);
+      const leftMissing = leftVal === null || !Number.isFinite(leftVal);
+      const rightMissing = rightVal === null || !Number.isFinite(rightVal);
+      if (leftMissing && rightMissing) return left.label.localeCompare(right.label);
+      if (leftMissing) return 1;
+      if (rightMissing) return -1;
+      const diff = rightVal - leftVal;
       const signed = sortDir === 'desc' ? diff : -diff;
       return signed !== 0 ? signed : left.label.localeCompare(right.label);
     });
@@ -220,6 +230,46 @@ export function KeyComparisonPanel({
     () => !pricingUnavailable && composition.keys.some((k) => k.pricedCalls > 0),
     [composition.keys, pricingUnavailable]
   );
+  const matrixHeatUsesCost = useMemo(
+    () =>
+      hasCost &&
+      composition.keys.some((keyRow) =>
+        composition.models.some(
+          (modelCol) => (composition.cells[keyRow.keyId]?.[modelCol.modelId]?.costUsd ?? 0) > 0
+        )
+      ),
+    [composition.cells, composition.keys, composition.models, hasCost]
+  );
+  const selectableKeyOptions = useMemo<SelectOption[]>(
+    () =>
+      composition.keys
+        .filter((k) => !k.isOther && Boolean(k.filterValue))
+        .map((k) => ({ value: k.filterValue, label: k.label })),
+    [composition.keys]
+  );
+  const selectableModelOptions = useMemo<SelectOption[]>(
+    () =>
+      composition.models
+        .filter((m) => !m.isOther && Boolean(m.filterValue))
+        .map((m) => ({ value: m.filterValue, label: m.label })),
+    [composition.models]
+  );
+  const effectiveKeyboardKey = selectableKeyOptions.some((o) => o.value === keyboardKeyHash)
+    ? keyboardKeyHash
+    : (selectableKeyOptions.find(
+        (o) => o.value.toLowerCase() === activeApiKeyHash.toLowerCase()
+      )?.value ??
+        selectableKeyOptions[0]?.value ??
+        '');
+  const effectiveKeyboardModel = selectableModelOptions.some((o) => o.value === keyboardModel)
+    ? keyboardModel
+    : (selectableModelOptions.find((o) => o.value === activeModel)?.value ??
+        selectableModelOptions[0]?.value ??
+        '');
+  const isKeyboardPairSelected =
+    Boolean(effectiveKeyboardKey && effectiveKeyboardModel) &&
+    activeApiKeyHash.toLowerCase() === effectiveKeyboardKey.toLowerCase() &&
+    activeModel === effectiveKeyboardModel;
 
   const chartOption = useMemo<StackedBarOption>(() => {
     const palette = [
@@ -582,6 +632,42 @@ export function KeyComparisonPanel({
               onClick={handleChartClick}
               style={{ width: '100%', height: `${Math.max(240, composition.keys.length * 38 + 70)}px` }}
             />
+            {selectableKeyOptions.length > 0 && selectableModelOptions.length > 0 ? (
+              <div
+                className={styles.matrixKeyboardBar}
+                data-testid="key-model-chart-keyboard-controls"
+              >
+                <Select
+                  size="sm"
+                  value={effectiveKeyboardKey}
+                  options={selectableKeyOptions}
+                  onChange={setKeyboardKeyHash}
+                  ariaLabel={t('usage_analytics.col_api_key')}
+                />
+                <Select
+                  size="sm"
+                  value={effectiveKeyboardModel}
+                  options={selectableModelOptions}
+                  onChange={setKeyboardModel}
+                  ariaLabel={t('usage_analytics.col_model')}
+                />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  aria-pressed={isKeyboardPairSelected}
+                  onClick={() => {
+                    if (effectiveKeyboardKey && effectiveKeyboardModel) {
+                      onSelectKeyModelPair(effectiveKeyboardKey, effectiveKeyboardModel);
+                    }
+                  }}
+                >
+                  {isKeyboardPairSelected
+                    ? t('usage_analytics.clear_filter')
+                    : t('usage_analytics.filter_this_key')}
+                </Button>
+              </div>
+            ) : null}
           </div>
         )
       ) : composition.keys.length === 0 ? (
@@ -592,6 +678,11 @@ export function KeyComparisonPanel({
         />
       ) : (
         <div className={styles.tableWrap}>
+          <p className={styles.matrixBasisNote} data-testid="key-model-matrix-basis-note">
+            {matrixHeatUsesCost
+              ? t('usage_analytics.key_matrix_basis_cost')
+              : t('usage_analytics.key_matrix_basis_calls')}
+          </p>
           <table className={styles.matrixTable} data-testid="key-model-matrix">
             <thead>
               <tr>

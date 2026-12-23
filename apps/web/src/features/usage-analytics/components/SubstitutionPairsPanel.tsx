@@ -24,6 +24,7 @@ export interface SubstitutionPairsPanelProps {
   bounds: UsageAnalyticsRangeBounds | null;
   activeFilters: UsageAnalyticsFiltersState;
   credentialDisplayContext?: UsageCredentialDisplayContext;
+  drilldownsDisabled?: boolean;
 }
 const DEFAULT_SUB_LIMIT = 10;
 
@@ -39,6 +40,7 @@ export function SubstitutionPairsPanel({
   bounds,
   activeFilters,
   credentialDisplayContext,
+  drilldownsDisabled = false,
 }: SubstitutionPairsPanelProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -172,7 +174,9 @@ export function SubstitutionPairsPanel({
               <tbody>
                 {visiblePairs.map((pair, idx) => {
                   const drillFilters = buildPairDrillFilters(pair);
-                  const canDrill = Boolean(bounds && canDrillToMonitoring(drillFilters));
+                  const canDrill = Boolean(
+                    !drilldownsDisabled && bounds && canDrillToMonitoring(drillFilters)
+                  );
                   const matchBadgeClass = pair.matches_resolved
                     ? 'status-pill is-success'
                     : pair.is_variant_suffix

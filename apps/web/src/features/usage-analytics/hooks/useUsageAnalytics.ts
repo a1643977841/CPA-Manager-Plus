@@ -9,6 +9,7 @@ import {
 } from '@/entities/monitoring';
 import type { RequestMonitoringUnavailableReason } from '@/hooks/useRequestMonitoringAvailability';
 import { useDebounce } from '@/hooks/useDebounce';
+import { useIsRouteActive } from '@/router/routeActivity';
 import type {
   AnalyticsClientsResponse,
   AnalyticsCubeCompareMode,
@@ -161,6 +162,11 @@ export interface UseUsageAnalyticsReturn {
   browserTimeZone: string;
   loading: boolean;
   isTransitioning: boolean;
+  cubeDataStale: boolean;
+  telemetryDataStale: boolean;
+  heatmapDataStale: boolean;
+  activeDataStale: boolean;
+  analyticsSecurityScopeKey: string;
   clientsLoading: boolean;
   telemetryLoading: boolean;
   apiKeyResolutionFailed: boolean;
@@ -198,6 +204,7 @@ export interface UseUsageAnalyticsReturn {
   telemetryData: AnalyticsTelemetryResponse | null;
   summary: UsageSummaryMetrics;
   heatmap: UsageHeatmapPoint[];
+  heatmapLoaded: boolean;
   heatmapFirstStoredMs: number | null;
   heatmapRangeContext: UsageHeatmapRangeContext;
   heatmapDateOptions: UsageHeatmapDateOption[];
@@ -219,8 +226,18 @@ export function useUsageAnalytics(
   options: UseUsageAnalyticsOptions = {}
 ): UseUsageAnalyticsReturn {
   const { language, totalLabel, otherLabel } = options;
+  const isRouteActive = useIsRouteActive();
   const [searchParams, setSearchParams] = useSearchParams();
   const currentSearch = searchParams.toString();
+  const lastActiveSearchRef = useRef(currentSearch);
+  if (isRouteActive) {
+    lastActiveSearchRef.current = currentSearch;
+  }
+  const effectiveSearch = isRouteActive ? currentSearch : lastActiveSearchRef.current;
+  const effectiveSearchParams = useMemo(
+    () => new URLSearchParams(effectiveSearch),
+    [effectiveSearch]
+  );
   const initialMountNowRef = useRef<number>(Date.now());
   const initialUiState = useMemo(
     () =>
@@ -251,7 +268,12 @@ export function useUsageAnalytics(
   );
   const [selectedHeatmapCell, setSelectedHeatmapCell] =
     useState<UsageHeatmapCellSelection | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [clockNowMs, setClockNowMs] = useState(() => Date.now());
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const handledRefreshNonceRef = useRef(0);
+  const wasRouteActiveRef = useRef(isRouteActive);
+  const isReactivating = !wasRouteActiveRef.current && isRouteActive;
+  const routePaused = !isRouteActive || isReactivating;
   const browserTimeZone = useMemo(() => getBrowserTimeZone(), []);
   const pendingWrittenSearchRef = useRef<Set<string>>(new Set());
   const lastSeenSearchRef = useRef(currentSearch);
@@ -273,7 +295,7 @@ export function useUsageAnalytics(
     credentialDisplayContext,
   } = useUsageAnalyticsMeta(language);
 
-  const apiKeyIdParam = searchParams.get('apiKeyId')?.trim() || '';
+  const apiKeyIdParam = effectiveSearchParams.get('apiKeyId')?.trim() || '';
   const [appliedApiKeyId, setAppliedApiKeyId] = useState('');
   const [failedApiKeyId, setFailedApiKeyId] = useState('');
   const apiKeyResolutionPending = Boolean(apiKeyIdParam && appliedApiKeyId !== apiKeyIdParam);
@@ -294,6 +316,7 @@ export function useUsageAnalytics(
   }, []);
 
   useEffect(() => {
+    if (!isRouteActive) return;
     if (lastSeenSearchRef.current === currentSearch) return;
     lastSeenSearchRef.current = currentSearch;
     if (pendingWrittenSearchRef.current.has(currentSearch)) {
@@ -325,9 +348,10 @@ export function useUsageAnalytics(
     setFocusHint(parsed.focusHint ?? null);
     setDisplayState(parsed.display);
     displayRef.current = parsed.display;
-  }, [activeTabState, applyFiltersState, currentSearch]);
+  }, [activeTabState, applyFiltersState, currentSearch, isRouteActive]);
 
   useEffect(() => {
+    if (!isRouteActive) return;
     const skipWrite = skipNextUrlWriteRef.current;
     skipNextUrlWriteRef.current = false;
     if (skipWrite || !apiKeyResolutionSettled) return;
@@ -343,9 +367,18 @@ export function useUsageAnalytics(
       if (oldest !== undefined) pendingWrittenSearchRef.current.delete(oldest);
     }
     setSearchParams(nextParams, { replace: true });
-  }, [activeTabState, apiKeyResolutionSettled, currentSearch, displayState, filters, setSearchParams]);
+  }, [
+    activeTabState,
+    apiKeyResolutionSettled,
+    currentSearch,
+    displayState,
+    filters,
+    isRouteActive,
+    setSearchParams,
+  ]);
 
   useEffect(() => {
+    if (!isRouteActive) return;
     if (!apiKeyIdParam) {
       setAppliedApiKeyId('');
       setFailedApiKeyId('');
@@ -375,7 +408,7 @@ export function useUsageAnalytics(
     }
     const aliasList = Array.isArray(apiKeyAliases) ? apiKeyAliases : [];
     const aliasesReady = apiKeyAliasesLoaded === true || aliasList.length > 0;
-    const hasExplicitTab = Boolean(searchParams.get('tab')?.trim());
+    const hasExplicitTab = Boolean(effectiveSearchParams.get('tab')?.trim());
     if (!aliasesReady) {
       if (apiKeyAliasesError !== true) return;
       setFailedApiKeyId(apiKeyIdParam);
@@ -466,7 +499,8 @@ export function useUsageAnalytics(
     apiKeyIdParam,
     appliedApiKeyId,
     applyFiltersState,
-    searchParams,
+    effectiveSearchParams,
+    isRouteActive,
   ]);
 
   const setActiveTab = useCallback((tab: UsageAnalyticsTab) => {
@@ -560,11 +594,11 @@ export function useUsageAnalytics(
     filters.searchQuery.trim(),
     USAGE_SEARCH_DEBOUNCE_MS
   );
-  const bounds = useMemo(() => getUsageRangeBounds(filters, nowMs), [filters, nowMs]);
+  const bounds = useMemo(() => getUsageRangeBounds(filters, clockNowMs), [clockNowMs, filters]);
   const presentationRangeScopeKey = getUsagePresentationRangeScopeKey(filters, bounds);
   const resolvedGranularity = useMemo(
-    () => resolveUsageGranularity(filters, nowMs),
-    [filters, nowMs]
+    () => resolveUsageGranularity(filters, clockNowMs),
+    [clockNowMs, filters]
   );
   const isSentinelBlocked = useMemo(
     () =>
@@ -628,7 +662,7 @@ export function useUsageAnalytics(
     filters: cubeServerFilters,
     dataScopeKey: cubeScopeKey,
     enabled: canFetchAnalytics,
-    paused: activeTabState !== 'insights',
+    paused: routePaused || activeTabState !== 'insights',
     keepPreviousData: true,
     securityScopeKey: analyticsSecurityScopeKey,
     allowWhenDisabled: true,
@@ -650,7 +684,7 @@ export function useUsageAnalytics(
     filters: clientsServerFilters,
     dataScopeKey: clientsScopeKey,
     enabled: canFetchAnalytics,
-    paused: activeTabState !== 'insights',
+    paused: routePaused || activeTabState !== 'insights',
     keepPreviousData: true,
     securityScopeKey: analyticsSecurityScopeKey,
     allowWhenDisabled: true,
@@ -690,7 +724,7 @@ export function useUsageAnalytics(
     filters: telemetryServerFilters,
     dataScopeKey: telemetryScopeKey,
     enabled: canFetchAnalytics,
-    paused: activeTabState !== 'performance',
+    paused: routePaused || activeTabState !== 'performance',
     keepPreviousData: true,
     securityScopeKey: analyticsSecurityScopeKey,
     allowWhenDisabled: true,
@@ -740,13 +774,16 @@ export function useUsageAnalytics(
   const heatmapQuery = useMonitoringAnalytics({
     fromMs: canFetchAnalytics && activeTabState === 'rhythm' ? bounds?.fromMs : undefined,
     toMs: canFetchAnalytics && activeTabState === 'rhythm' ? bounds?.toMs : undefined,
-    nowMs,
+    nowMs: clockNowMs,
     dataScopeKey: heatmapDataScopeKey,
     searchQuery: debouncedSearchQuery,
     filters: heatmapFilters,
     include: heatmapInclude,
     throttleMs: 0,
     allowWhenDisabled: true,
+    paused: routePaused || activeTabState !== 'rhythm',
+    keepPreviousData: true,
+    securityScopeKey: analyticsSecurityScopeKey,
   });
 
   const heatmapDateInclude = useMemo(
@@ -776,13 +813,15 @@ export function useUsageAnalytics(
       canFetchAnalytics && activeTabState === 'rhythm' ? selectedHeatmapDate?.fromMs : undefined,
     toMs:
       canFetchAnalytics && activeTabState === 'rhythm' ? selectedHeatmapDate?.toMs : undefined,
-    nowMs,
+    nowMs: clockNowMs,
     dataScopeKey: heatmapDateDataScopeKey,
     searchQuery: debouncedSearchQuery,
     filters: heatmapFilters,
     include: heatmapDateInclude,
     throttleMs: 0,
     allowWhenDisabled: true,
+    paused: routePaused || activeTabState !== 'rhythm',
+    securityScopeKey: analyticsSecurityScopeKey,
   });
 
   const cubeData = !canFetchAnalytics ? null : cubeQuery.data;
@@ -886,6 +925,7 @@ export function useUsageAnalytics(
           granularity: cubeData?.window.granularity ?? resolvedGranularity,
           windowFromMs: cubeData?.window.from_ms ?? bounds?.fromMs,
           windowToMs: cubeData?.window.to_ms ?? bounds?.toMs,
+          timezone: cubeData?.window.timezone || browserTimeZone || undefined,
           isFiltered: isCubeDimensionFiltered,
           apiKeyDisplayMap,
           credentialDisplayContext,
@@ -896,6 +936,7 @@ export function useUsageAnalytics(
     [
       apiKeyDisplayMap,
       bounds?.fromMs,
+      browserTimeZone,
       bounds?.toMs,
       credentialDisplayContext,
       cubeData?.comparison?.series,
@@ -903,6 +944,7 @@ export function useUsageAnalytics(
       cubeData?.window.from_ms,
       cubeData?.window.granularity,
       cubeData?.window.to_ms,
+      cubeData?.window.timezone,
       displayState.compare,
       displayState.groupBy,
       effectiveMetric,
@@ -928,6 +970,7 @@ export function useUsageAnalytics(
           granularity: cubeData?.window.granularity ?? resolvedGranularity,
           windowFromMs: cubeData?.window.from_ms ?? bounds?.fromMs,
           windowToMs: cubeData?.window.to_ms ?? bounds?.toMs,
+          timezone: cubeData?.window.timezone || browserTimeZone || undefined,
           isFiltered: isCubeDimensionFiltered,
           apiKeyDisplayMap,
           credentialDisplayContext,
@@ -938,6 +981,7 @@ export function useUsageAnalytics(
     [
       apiKeyDisplayMap,
       bounds?.fromMs,
+      browserTimeZone,
       bounds?.toMs,
       credentialDisplayContext,
       cubeData?.comparison?.series,
@@ -945,6 +989,7 @@ export function useUsageAnalytics(
       cubeData?.window.from_ms,
       cubeData?.window.granularity,
       cubeData?.window.to_ms,
+      cubeData?.window.timezone,
       displayState.compare,
       displayState.groupBy,
       filteredCubeRows,
@@ -1005,19 +1050,32 @@ export function useUsageAnalytics(
   );
 
   // Rhythm / Heatmap adaption
-  const heatmapResponseData =
-    !canFetchAnalytics || heatmapQuery.dataStale ? null : heatmapQuery.data;
+  const heatmapResponseData = !canFetchAnalytics ? null : heatmapQuery.data;
   const summary = useMemo(
     () => buildUsageSummary(heatmapResponseData?.summary),
     [heatmapResponseData?.summary]
   );
-  const heatmapPoints = useMemo<UsageHeatmapPoint[]>(
-    () => buildUsageHeatmap(heatmapResponseData?.heatmap ?? [], apiKeyDisplayMap),
-    [apiKeyDisplayMap, heatmapResponseData?.heatmap]
-  );
 
   const heatmapDateData =
     !canFetchAnalytics || heatmapDateQuery.dataStale ? null : heatmapDateQuery.data;
+  const heatmapFirstStoredMs = useMemo(() => {
+    const candidate = selectedHeatmapDate
+      ? heatmapDateData?.first_stored_ms ?? heatmapResponseData?.first_stored_ms
+      : heatmapResponseData?.first_stored_ms;
+    return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0
+      ? candidate
+      : null;
+  }, [heatmapDateData?.first_stored_ms, heatmapResponseData?.first_stored_ms, selectedHeatmapDate]);
+  const heatmapPoints = useMemo<UsageHeatmapPoint[]>(
+    () =>
+      heatmapResponseData?.heatmap && heatmapResponseData.heatmap.length > 0
+        ? buildUsageHeatmap(heatmapResponseData.heatmap, apiKeyDisplayMap, {
+            rangeContext: heatmapRangeContext,
+            firstStoredMs: heatmapFirstStoredMs,
+          })
+        : [],
+    [apiKeyDisplayMap, heatmapFirstStoredMs, heatmapRangeContext, heatmapResponseData?.heatmap]
+  );
   const heatmapDatePoints = useMemo<UsageHeatmapPoint[]>(
     () => buildUsageHeatmap(heatmapDateData?.heatmap ?? [], apiKeyDisplayMap),
     [apiKeyDisplayMap, heatmapDateData?.heatmap]
@@ -1059,14 +1117,6 @@ export function useUsageAnalytics(
   const heatmapDetailPricingUnavailable = selectedHeatmapDate
     ? Boolean(heatmapDateCoverage?.pricing_unavailable)
     : heatmapPricingUnavailable;
-  const heatmapFirstStoredMs = useMemo(() => {
-    const candidate = selectedHeatmapDate
-      ? heatmapDateData?.first_stored_ms ?? heatmapResponseData?.first_stored_ms
-      : heatmapResponseData?.first_stored_ms;
-    return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0
-      ? candidate
-      : null;
-  }, [heatmapDateData?.first_stored_ms, heatmapResponseData?.first_stored_ms, selectedHeatmapDate]);
 
   const setFilters = useCallback(
     (patch: Partial<UsageAnalyticsFiltersState>) => {
@@ -1192,9 +1242,20 @@ export function useUsageAnalytics(
   }, []);
 
   const refresh = useCallback(() => {
-    setNowMs(Date.now());
+    setClockNowMs(Date.now());
+    setRefreshNonce((prev) => prev + 1);
     void loadApiKeyAliases();
     void loadMonitoringMeta();
+  }, [loadApiKeyAliases, loadMonitoringMeta]);
+
+  useEffect(() => {
+    if (!isRouteActive || isReactivating) {
+      return;
+    }
+    if (refreshNonce === 0 || refreshNonce === handledRefreshNonceRef.current) {
+      return;
+    }
+    handledRefreshNonceRef.current = refreshNonce;
     if (activeTabState === 'insights') {
       void cubeQuery.refresh({ force: true });
       void clientsQuery.refresh({ force: true });
@@ -1212,11 +1273,22 @@ export function useUsageAnalytics(
     cubeQuery,
     heatmapDateQuery,
     heatmapQuery,
-    loadApiKeyAliases,
-    loadMonitoringMeta,
+    isReactivating,
+    isRouteActive,
+    refreshNonce,
     selectedHeatmapDate,
     telemetryQuery,
   ]);
+
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+  useEffect(() => {
+    const wasActive = wasRouteActiveRef.current;
+    wasRouteActiveRef.current = isRouteActive;
+    if (!wasActive && isRouteActive) {
+      refreshRef.current();
+    }
+  }, [isRouteActive]);
 
   const activeQuery =
     activeTabState === 'rhythm'
@@ -1224,12 +1296,21 @@ export function useUsageAnalytics(
       : activeTabState === 'performance'
         ? telemetryQuery
         : cubeQuery;
+  const cubeDataStale = canFetchAnalytics ? cubeQuery.dataStale : false;
+  const telemetryDataStale = canFetchAnalytics ? telemetryQuery.dataStale : false;
+  const heatmapDataStale = canFetchAnalytics ? heatmapQuery.dataStale : false;
+  const activeDataStale =
+    activeTabState === 'insights'
+      ? cubeDataStale
+      : activeTabState === 'performance'
+        ? telemetryDataStale
+        : heatmapDataStale;
   const isTransitioning =
     activeTabState === 'insights'
       ? cubeQuery.isTransitioning
       : activeTabState === 'performance'
         ? telemetryQuery.isTransitioning
-        : false;
+        : heatmapQuery.isTransitioning;
   const cubeCompareMode: AnalyticsCubeCompareMode =
     cubeData?.comparison?.compare_mode ?? 'previous_span';
   const activeCoverage =
@@ -1292,6 +1373,11 @@ export function useUsageAnalytics(
         ? cubeQuery.loading || telemetryQuery.loading
         : activeQuery.loading,
     isTransitioning,
+    cubeDataStale,
+    telemetryDataStale,
+    heatmapDataStale,
+    activeDataStale,
+    analyticsSecurityScopeKey,
     clientsLoading: clientsQuery.loading,
     telemetryLoading: telemetryQuery.loading,
     apiKeyResolutionFailed,
@@ -1340,6 +1426,7 @@ export function useUsageAnalytics(
     clientsData,
     telemetryData,
     heatmap: heatmapPoints,
+    heatmapLoaded: Boolean(heatmapResponseData),
     heatmapFirstStoredMs,
     heatmapRangeContext,
     heatmapDateOptions,

@@ -152,7 +152,7 @@ export function EntityDetailDrawer({
   const identityTitle = useMemo(() => {
     if (!target) return '';
     if (target.kind === 'client') {
-      return t(`usage_analytics.client_category_${target.row.category}`, {
+      return t(`usage_analytics.client_category.${target.row.category}`, {
         defaultValue: target.row.category,
       });
     }

@@ -216,7 +216,7 @@ export function AnalyticsFilterToolbar({
   const clientCategoryOptions = useMemo<SelectOption[]>(() => {
     const base = (usage.clientsData?.categories ?? []).map((row) => ({
       value: row.category,
-      label: t(`usage_analytics.client_category_${row.category}`, {
+      label: t(`usage_analytics.client_category.${row.category}`, {
         defaultValue: row.category,
       }),
     }));
@@ -227,7 +227,7 @@ export function AnalyticsFilterToolbar({
             ...base,
             {
               value: active,
-              label: t(`usage_analytics.client_category_${active}`, {
+              label: t(`usage_analytics.client_category.${active}`, {
                 defaultValue: active,
               }),
             },
@@ -498,9 +498,11 @@ export function AnalyticsFilterToolbar({
             onClick={onExportCsv}
             disabled={!canExportCsv}
             title={
-              canExportCsv
-                ? t('usage_analytics.export_csv_hint')
-                : t('usage_analytics.export_empty')
+              usage.activeDataStale || usage.isTransitioning
+                ? t('usage_analytics.transitioning_hint')
+                : canExportCsv
+                  ? t('usage_analytics.export_csv_hint')
+                  : t('usage_analytics.export_empty')
             }
           >
             <IconDownload size={15} />

@@ -102,7 +102,12 @@ export function CubeTrendChart({
 
   const hasData =
     trend.buckets.length > 0 &&
-    trend.series.some((item) => item.values.some((v) => v !== null && v > 0));
+    trend.series.some(
+      (item) =>
+        item.values.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0) ||
+        (item.callsByBucket.some((c) => c > 0) &&
+          item.values.some((v) => typeof v === 'number' && Number.isFinite(v)))
+    );
 
   const hasComparisonOverlay =
     compareEnabled &&
@@ -123,7 +128,7 @@ export function CubeTrendChart({
         smoothMonotone: 'x',
         showSymbol: trend.buckets.length <= 2,
         symbolSize: 6,
-        connectNulls: trend.metric === 'latency',
+        connectNulls: false,
         data: seriesItem.values,
         lineStyle: {
           width: seriesItem.isOther ? 1.5 : 2,
@@ -158,7 +163,7 @@ export function CubeTrendChart({
         smooth: 0.25,
         smoothMonotone: 'x',
         showSymbol: false,
-        connectNulls: trend.metric === 'latency',
+        connectNulls: false,
         data: trend.comparisonValues,
         lineStyle: {
           width: 2,

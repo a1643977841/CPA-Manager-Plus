@@ -39,6 +39,7 @@ export interface ModelProviderMatrixPanelProps {
   credentialDisplayContext?: UsageCredentialDisplayContext;
   rankings?: CubeEntityRankings;
   onInspectEntity?: (target: EntityDrawerTarget) => void;
+  drilldownsDisabled?: boolean;
 }
 
 const formatStatsPair = (
@@ -68,6 +69,7 @@ export function ModelProviderMatrixPanel({
   credentialDisplayContext,
   rankings,
   onInspectEntity,
+  drilldownsDisabled = false,
 }: ModelProviderMatrixPanelProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -412,7 +414,11 @@ export function ModelProviderMatrixPanel({
               {visibleRows.map((row, idx) => {
                 const drillFilters = buildRowDrillFilters(row);
                 const canDrill = Boolean(
-                  bounds && row.key && row.key !== '-' && canDrillToMonitoring(drillFilters)
+                  !drilldownsDisabled &&
+                    bounds &&
+                    row.key &&
+                    row.key !== '-' &&
+                    canDrillToMonitoring(drillFilters)
                 );
                 const inspectTarget = onInspectEntity ? findInspectTarget(row) : null;
                 const displayKey =
@@ -519,11 +525,14 @@ export function ModelProviderMatrixPanel({
                           <button
                             type="button"
                             className={styles.inlineIconButton}
+                            disabled={drilldownsDisabled}
                             title={t('usage_analytics.inspect_entity')}
                             aria-label={t('usage_analytics.inspect_entity')}
                             onClick={(event) => {
                               event.stopPropagation();
-                              onInspectEntity(inspectTarget);
+                              if (!drilldownsDisabled) {
+                                onInspectEntity(inspectTarget);
+                              }
                             }}
                           >
                             <IconEye size={14} />

@@ -431,4 +431,3 @@ export interface UseMonitoringDataReturn {
   refreshMeta: (showLoading?: boolean) => Promise<MonitoringMetaPayload | null>;
   loadMoreEvents: () => void;
 }
-

@@ -499,6 +499,7 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
               ? (heatmapDateResponses[dateKey] ?? null)
               : heatmapResponseOverride,
           dataStale: false,
+          isTransitioning: false,
           loading: isDateSlice ? heatmapDateLoading : false,
           error: isDateSlice ? heatmapDateError : '',
           enabled: true,
@@ -946,14 +947,29 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     expect(cubeRefresh).not.toHaveBeenCalled();
   });
 
-  it('skips URL updates while inactive and refreshes time bounds and analytics on reactivation', async () => {
+  it('gates URL sync and pauses all analytics queries while inactive, then refreshes bounds and active queries on reactivation', async () => {
+    function ActivityHarness() {
+      const value = useUsageAnalytics({
+        language: 'en',
+        totalLabel: 'Total',
+        otherLabel: 'Other',
+      });
+      const location = useLocation();
+      const navigate = useNavigate();
+      useEffect(() => {
+        latestResult = value;
+        latestLocation = { pathname: location.pathname, search: location.search };
+        navigateFn = navigate;
+      });
+      return null;
+    }
+
     const renderWithActivity = async (active: boolean) => {
       await act(async () => {
         renderer?.update(
           <RouteActivityContext.Provider value={active}>
-            <MemoryRouter initialEntries={['/usage-analytics?tab=overview&model=gpt-4o']}>
-              <Harness />
-              <LocationBridge />
+            <MemoryRouter initialEntries={['/usage-analytics?tab=insights&model=gpt-5']}>
+              <ActivityHarness />
             </MemoryRouter>
           </RouteActivityContext.Provider>
         );
@@ -962,45 +978,125 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     };
 
     await act(async () => {
-      renderer?.unmount();
       renderer = create(
         <RouteActivityContext.Provider value={true}>
-          <MemoryRouter initialEntries={['/usage-analytics?tab=overview&model=gpt-4o']}>
-            <Harness />
-            <LocationBridge />
+          <MemoryRouter initialEntries={['/usage-analytics?tab=insights&model=gpt-5']}>
+            <ActivityHarness />
           </MemoryRouter>
         </RouteActivityContext.Provider>
       );
       await Promise.resolve();
     });
 
-    const initialNowMs = lastParams((params) => Boolean(params.include?.summary))?.nowMs ?? 0;
+    const lastCubeCall = () =>
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0];
+    const lastClientsCall = () =>
+      useMonitoringAnalyticsClientsMock.mock.calls[useMonitoringAnalyticsClientsMock.mock.calls.length - 1]?.[0];
+    const lastTelemetryCall = () =>
+      useMonitoringAnalyticsTelemetryMock.mock.calls[useMonitoringAnalyticsTelemetryMock.mock.calls.length - 1]?.[0];
+    const lastHeatmapCall = () =>
+      [...useMonitoringAnalyticsMock.mock.calls]
+        .reverse()
+        .find((call) => call[0].include?.heatmap && call[0].include?.summary)?.[0];
+    const lastHeatmapDateCall = () =>
+      [...useMonitoringAnalyticsMock.mock.calls]
+        .reverse()
+        .find((call) => call[0].include?.heatmap && !call[0].include?.summary)?.[0];
+
+    const initialToMs = lastCubeCall()?.toMs ?? 0;
+    expect(initialToMs).toBeGreaterThan(0);
+    expect(lastCubeCall()?.paused).toBe(false);
+    expect(lastClientsCall()?.paused).toBe(false);
+    expect(lastTelemetryCall()?.paused).toBe(true);
+    expect(lastHeatmapCall()?.paused).toBe(true);
+
+    // Park the route inside HotRouteHost: every query is paused and URL sync stops.
     await renderWithActivity(false);
-    mainRefresh.mockClear();
-    selectorRefresh.mockClear();
+    expect(lastCubeCall()?.paused).toBe(true);
+    expect(lastClientsCall()?.paused).toBe(true);
+    expect(lastTelemetryCall()?.paused).toBe(true);
+    expect(lastHeatmapCall()?.paused).toBe(true);
+    expect(lastHeatmapDateCall()?.paused).toBe(true);
+    cubeRefresh.mockClear();
+    clientsRefresh.mockClear();
+    telemetryRefresh.mockClear();
+    heatmapRefresh.mockClear();
 
     await act(async () => {
       latestResult?.setFilters({ model: 'claude' });
       await Promise.resolve();
     });
-    expect(latestLocationSearch).toContain('model=gpt-4o');
-    expect(latestLocationSearch).not.toContain('model=claude');
+    expect(latestLocation.search).toContain('model=gpt-5');
+    expect(latestLocation.search).not.toContain('model=claude');
 
     await act(async () => {
-      navigateTo?.({ pathname: '/usage-analytics', search: '?tab=overview&model=gemini' });
+      navigateFn?.('/usage-analytics?tab=insights&model=gemini');
       await Promise.resolve();
     });
-    expect(latestLocationSearch).toBe('?tab=overview&model=gemini');
+    expect(latestLocation.search).toBe('?tab=insights&model=gemini');
     expect(latestResult?.filters.model).toBe('claude');
 
+    // Advance clock and reactivate: bounds advance, URL syncs, and active tab queries refresh.
     vi.setSystemTime(Date.now() + 60_000);
     await renderWithActivity(true);
 
-    expect(mainRefresh).toHaveBeenCalledWith({ force: true });
-    expect(selectorRefresh).toHaveBeenCalledWith({ force: true });
-    expect(lastParams((params) => Boolean(params.include?.summary))?.nowMs).toBe(
-      initialNowMs + 60_000
-    );
+    expect(cubeRefresh).toHaveBeenCalledWith({ force: true });
+    expect(clientsRefresh).toHaveBeenCalledWith({ force: true });
+    expect(telemetryRefresh).not.toHaveBeenCalled();
+    expect(heatmapRefresh).not.toHaveBeenCalled();
+    expect(lastCubeCall()?.paused).toBe(false);
+    expect(lastClientsCall()?.paused).toBe(false);
+    expect(lastCubeCall()?.toMs).toBe(initialToMs + 60_000);
+    expect(lastClientsCall()?.toMs).toBe(initialToMs + 60_000);
     expect(latestResult?.filters.model).toBe('gemini');
+  });
+
+  it('forwards apiKeyHash/apiKeyHashes server-side in cube requests and exposes stale-scope + Rhythm transition contract', async () => {
+    useMonitoringAnalyticsCubeMock.mockImplementation(() => ({
+      enabled: true,
+      loading: false,
+      error: '',
+      data: null,
+      dataStale: true,
+      isTransitioning: false,
+      lastRefreshedAt: null,
+      serviceBase: 'http://manager.local',
+      unavailableReason: '',
+      refresh: vi.fn(),
+    }));
+    useMonitoringAnalyticsMock.mockImplementation((params) => ({
+      enabled: true,
+      loading: Boolean(params.include?.summary),
+      error: '',
+      data: params.include?.summary ? heatmapResponseOverride : null,
+      dataStale: Boolean(params.include?.summary),
+      isTransitioning: Boolean(params.include?.summary),
+      lastRefreshedAt: new Date(),
+      serviceBase: 'http://manager.local',
+      unavailableReason: '',
+      refresh: vi.fn(),
+    }));
+
+    await mount(['/usage-analytics?api_key_hash=hash_prod']);
+    const cubeCall =
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0];
+    expect(cubeCall?.filters).toEqual({ api_key_hashes: ['hash_prod'] });
+    expect(latestResult?.cubeDataStale).toBe(true);
+    expect(latestResult?.activeDataStale).toBe(true);
+    expect(latestResult?.analyticsSecurityScopeKey).toContain('hash_prod');
+
+    await act(async () => {
+      latestResult?.setActiveTab('rhythm');
+      await Promise.resolve();
+    });
+    const heatmapCall = [...useMonitoringAnalyticsMock.mock.calls]
+      .reverse()
+      .find((call) => call[0].include?.heatmap && call[0].include?.summary)?.[0];
+    expect(heatmapCall?.keepPreviousData).toBe(true);
+    expect(heatmapCall?.securityScopeKey).toBe(latestResult?.analyticsSecurityScopeKey);
+    expect(latestResult?.heatmapDataStale).toBe(true);
+    expect(latestResult?.activeDataStale).toBe(true);
+    expect(latestResult?.isTransitioning).toBe(true);
+    expect(latestResult?.heatmapLoaded).toBe(true);
   });
 });

@@ -153,7 +153,8 @@ describe('SankeyFlowChart', () => {
         />
       );
     });
-
+    const svg = renderer.root.findByType('svg');
+    expect(svg.props.role).toBe('group');
     const paths = renderer.root.findAllByType('path');
     expect(paths).toHaveLength(3);
 

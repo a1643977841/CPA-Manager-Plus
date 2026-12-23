@@ -180,11 +180,23 @@ describe('usage analytics app wiring', () => {
     expect(enKeys).toContain('tab_rhythm');
     expect(enKeys).toContain('heatmap_view_monitoring_details');
     expect(enKeys).toContain('heatmap_before_first_stored');
+    expect(enKeys).toContain('client_category');
+    expect(enKeys.filter((k) => k.startsWith('client_category_'))).toEqual([]);
+
+    const enClientCategories = Object.keys(en.usage_analytics.client_category).sort();
+    expect(enClientCategories.length).toBe(20);
+    expect(enClientCategories).toContain('other');
 
     for (const [localeName, locale] of Object.entries({ ru, zhCN, zhTW })) {
       const localeKeys = Object.keys(locale.usage_analytics).sort();
       expect(localeKeys, `${localeName} keys mismatch`).toEqual(enKeys);
+      expect(
+        Object.keys(locale.usage_analytics.client_category).sort(),
+        `${localeName} client_category keys mismatch`
+      ).toEqual(enClientCategories);
     }
+    expect(ru.monitoring.response_model).toBeTypeOf('string');
+    expect(ru.monitoring.model_mismatch).toBeTypeOf('string');
     expect(en.nav.usage_analytics).toBeTypeOf('string');
     expect(ru.nav.usage_analytics).toBeTypeOf('string');
     expect(zhCN.nav.usage_analytics).toBeTypeOf('string');

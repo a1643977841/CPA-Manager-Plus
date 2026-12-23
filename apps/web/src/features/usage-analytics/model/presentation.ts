@@ -6,6 +6,7 @@ import type {
   MetricSummaryCardTone,
 } from '@/components/common/MetricSummaryCard';
 import { computeRowCacheHitRate } from './adapters';
+import { formatUsageUsd } from './cubePivot';
 import {
   UNAVAILABLE_COST_DISPLAY,
   USAGE_MODEL_LONG_TAIL_SHARE,
@@ -587,7 +588,7 @@ export const buildUsageHeatmapSummaryCards = ({
     meta: pricingUnavailable
       ? t('usage_analytics.pricing_unavailable_short')
       : t('usage_analytics.summary_cost_meta'),
-    value: formatCostMetricValue(summary.estimatedCost, pricingUnavailable),
+    value: pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatUsageUsd(summary.estimatedCost),
     showModelPriceAttention: !pricingUnavailable,
   },
   {

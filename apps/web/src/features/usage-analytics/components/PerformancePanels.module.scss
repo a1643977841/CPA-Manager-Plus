@@ -1,8 +1,3 @@
-.transitioning {
-  opacity: 0.72;
-  transition: opacity 150ms ease;
-}
-
 .transitioningHint {
   display: inline-flex;
   align-items: center;
@@ -203,6 +198,12 @@ td.successRateGood {
   }
 }
 
+th.colAction,
+td.colAction {
+  width: 1%;
+  white-space: nowrap;
+}
+
 .summaryClamp {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -223,6 +224,12 @@ td.successRateGood {
 
 .subFilterChip {
   gap: 6px;
+}
+
+.laneChipActive {
+  border-color: var(--primary-color);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
 }
 
 @media (max-width: 1200px) {

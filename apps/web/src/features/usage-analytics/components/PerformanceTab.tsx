@@ -3,6 +3,11 @@ import { useTranslation } from 'react-i18next';
 import { MetricSummaryCard } from '@/components/common/MetricSummaryCard';
 import { IconInfo, IconTriangleAlert } from '@/components/ui/icons';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import {
+  ChartCardSkeleton,
+  MetricSummaryGridSkeleton,
+  WorkspaceTableSkeleton,
+} from '@/components/ui/Skeleton';
 import type {
   AnalyticsDistributionStats,
   AnalyticsTelemetryDimension,
@@ -21,6 +26,7 @@ import panelStyles from './PerformancePanels.module.scss';
 export interface PerformanceTabProps {
   usage: UseUsageAnalyticsReturn;
   onInspectEntity?: (target: EntityDrawerTarget) => void;
+  suppressErrorBanner?: boolean;
 }
 
 const formatTpsStat = (value: number): string => `${value.toFixed(1)} tok/s`;
@@ -36,10 +42,22 @@ const formatStatValue = (
   return formatter(raw);
 };
 
-export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) {
+export function PerformanceTab({
+  usage,
+  onInspectEntity,
+  suppressErrorBanner = false,
+}: PerformanceTabProps) {
   const { t, i18n } = useTranslation();
   const telemetry = usage.telemetryData;
   const summary = telemetry?.summary;
+  const displayedDimension = telemetry?.dimension ?? usage.perfDimension;
+  const displayedBounds = telemetry?.window
+    ? { fromMs: telemetry.window.from_ms, toMs: telemetry.window.to_ms }
+    : usage.bounds;
+  const drilldownsDisabled = Boolean(usage.telemetryDataStale || usage.isTransitioning);
+  const isInitialLoading = Boolean(
+    usage.telemetryLoading && !telemetry && !usage.telemetryError && !usage.isTransitioning
+  );
   const anySampled = Boolean(
     summary && (summary.latency.sampled || summary.ttft.sampled || summary.tps.sampled)
   );
@@ -75,14 +93,12 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
 
   return (
     <div
-      className={[styles.tabContent, usage.isTransitioning ? panelStyles.transitioning : '']
-        .filter(Boolean)
-        .join(' ')}
-      aria-busy={usage.isTransitioning || undefined}
+      className={styles.tabContent}
+      aria-busy={usage.isTransitioning || isInitialLoading || undefined}
       data-testid="performance-tab"
     >
-      {usage.telemetryError ? (
-        <div className={styles.alertPanel} data-testid="telemetry-error-banner">
+      {!suppressErrorBanner && usage.telemetryError ? (
+        <div className={styles.alertPanel} role="alert" data-testid="telemetry-error-banner">
           <IconTriangleAlert size={18} />
           <div>
             <strong>{t('usage_analytics.telemetry_error_title')}</strong>
@@ -91,6 +107,28 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
         </div>
       ) : null}
 
+      {isInitialLoading ? (
+        <>
+          <MetricSummaryGridSkeleton
+            count={4}
+            columns={4}
+            label={t('common.loading')}
+            testId="telemetry-kpi-skeleton"
+          />
+          <ChartCardSkeleton
+            height={300}
+            label={t('common.loading')}
+            testId="telemetry-chart-skeleton"
+          />
+          <WorkspaceTableSkeleton
+            rows={5}
+            columns={6}
+            label={t('common.loading')}
+            testId="telemetry-table-skeleton"
+          />
+        </>
+      ) : (
+        <>
       {telemetry && isRetentionTruncated ? (
         <div className={styles.telemetryStatusBanner} data-testid="telemetry-coverage-banner">
           <div className={styles.telemetryBannerLead}>
@@ -125,11 +163,6 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
           <span className="status-pill is-warning" data-testid="telemetry-sampling-badge">
             {t('usage_analytics.telemetry_sampled_badge')}
           </span>
-        </div>
-      ) : !telemetry && usage.telemetryLoading ? (
-        <div className={styles.noticeBanner} data-testid="telemetry-loading-banner">
-          <IconInfo size={16} />
-          <span>{t('common.loading')}</span>
         </div>
       ) : null}
       <div className={styles.headlineMetricGrid} data-testid="telemetry-kpi-grid">
@@ -225,12 +258,13 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
       <ModelProviderMatrixPanel
         matrixRows={telemetry?.model_provider_matrix ?? []}
         dimensionRows={telemetry?.by_dimension ?? []}
-        dimension={usage.perfDimension}
-        bounds={usage.bounds}
+        dimension={displayedDimension}
+        bounds={displayedBounds}
         activeFilters={usage.filters}
         credentialDisplayContext={usage.credentialDisplayContext}
-        rankings={usage.rankings}
+        rankings={usage.cubeDataStale ? undefined : usage.rankings}
         onInspectEntity={onInspectEntity}
+        drilldownsDisabled={drilldownsDisabled}
       />
 
       <MoversPanel
@@ -241,7 +275,7 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
             baseline_mode: 'unavailable',
           }
         }
-        dimension={usage.perfDimension}
+        dimension={displayedDimension}
         credentialDisplayContext={usage.credentialDisplayContext}
       />
 
@@ -249,18 +283,22 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
         buckets={telemetry?.buckets ?? []}
         failureGroups={telemetry?.failure_groups ?? []}
         granularity={telemetryGranularity}
-        bounds={usage.bounds}
+        bounds={displayedBounds}
         activeFilters={usage.filters}
         credentialDisplayContext={usage.credentialDisplayContext}
+        drilldownsDisabled={drilldownsDisabled}
       />
 
       <SubstitutionPairsPanel
         pairs={telemetry?.substitution_pairs ?? []}
         missingResponseModelCalls={telemetry?.coverage.missing_response_model_calls ?? 0}
-        bounds={usage.bounds}
+        bounds={displayedBounds}
         activeFilters={usage.filters}
         credentialDisplayContext={usage.credentialDisplayContext}
+        drilldownsDisabled={drilldownsDisabled}
       />
+        </>
+      )}
     </div>
   );
 }

@@ -1,4 +1,10 @@
 import { useCallback } from 'react';
+import { useTranslation } from 'react-i18next';
+import {
+  ChartCardSkeleton,
+  MetricSummaryGridSkeleton,
+  WorkspaceTableSkeleton,
+} from '@/components/ui/Skeleton';
 import type { AnalyticsClientCategoryRow } from '@/services/api/usageService';
 import { CubeTrendChart } from '../charts/CubeTrendChart';
 import { SankeyFlowChart } from '../charts/SankeyFlowChart';
@@ -17,6 +23,7 @@ export interface InsightsTabProps {
 }
 
 export function InsightsTab({ usage, onInspectEntity }: InsightsTabProps) {
+  const { t } = useTranslation();
   const handleSelectKeyModelPair = useCallback(
     (apiKeyHash: string, model: string) => {
       const samePair =
@@ -62,6 +69,45 @@ export function InsightsTab({ usage, onInspectEntity }: InsightsTabProps) {
     },
     [onInspectEntity, usage.clientsData?.coverage]
   );
+
+  const isInitialLoading = Boolean(
+    usage.loading && !usage.cube && !usage.error && !usage.isTransitioning
+  );
+
+  if (isInitialLoading) {
+    const loadingLabel = t('common.loading');
+    return (
+      <div className={styles.tabContent} data-testid="insights-tab">
+        <MetricSummaryGridSkeleton
+          count={4}
+          columns={4}
+          label={loadingLabel}
+          testId="insights-kpi-skeleton"
+        />
+        <ChartCardSkeleton
+          height={320}
+          label={loadingLabel}
+          testId="insights-trend-skeleton"
+        />
+        <div className={styles.entityRankingGrid} data-testid="insights-ranking-skeleton">
+          {Array.from({ length: 4 }, (_, index) => (
+            <ChartCardSkeleton
+              key={index}
+              variant="list"
+              lines={5}
+              label={loadingLabel}
+            />
+          ))}
+        </div>
+        <WorkspaceTableSkeleton
+          rows={5}
+          columns={5}
+          label={loadingLabel}
+          testId="insights-table-skeleton"
+        />
+      </div>
+    );
+  }
 
   return (
     <div className={styles.tabContent} data-testid="insights-tab">

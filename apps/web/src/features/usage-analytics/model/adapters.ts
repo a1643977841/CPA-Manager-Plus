@@ -349,8 +349,7 @@ export const getUsageHeatmapMetricValue = (
   return point.requestCount;
 };
 
-const isValidUsageHeatmapPoint = (point: UsageHeatmapPoint) =>
-  point.requestCount > 0 &&
+const hasValidHeatmapCoordinates = (point: UsageHeatmapPoint) =>
   Number.isInteger(point.weekday) &&
   point.weekday >= 0 &&
   point.weekday < 7 &&
@@ -358,6 +357,11 @@ const isValidUsageHeatmapPoint = (point: UsageHeatmapPoint) =>
   point.hour >= 0 &&
   point.hour < 24;
 
+const isValidUsageHeatmapPoint = (point: UsageHeatmapPoint) =>
+  point.requestCount > 0 && hasValidHeatmapCoordinates(point);
+
+const isRenderableUsageHeatmapPoint = (point: UsageHeatmapPoint) =>
+  hasValidHeatmapCoordinates(point) && (point.requestCount > 0 || point.inRange === true);
 const heatmapBaseline = (points: UsageHeatmapPoint[], metric: UsageHeatmapMetricKey) => {
   if (points.length === 0) return 0;
   if (metric === 'failureRate') {
@@ -380,6 +384,8 @@ const usageHeatmapPointId = (point: Pick<UsageHeatmapPoint, 'weekday' | 'hour'>)
   `${point.weekday}-${point.hour}`;
 
 const USAGE_HEATMAP_SAMPLE_PREVIEW_LIMIT = 4;
+const MAX_JS_DATE_MS = 8.64e15;
+export const MAX_HEATMAP_RANGE_HOURS = 400 * 24;
 const WEEKDAY_INDEX_BY_SHORT_NAME: Record<string, number> = {
   Fri: 5,
   Mon: 1,
@@ -404,7 +410,15 @@ const partValue = (parts: Intl.DateTimeFormatPart[], type: Intl.DateTimeFormatPa
   parts.find((part) => part.type === type)?.value ?? '';
 
 const getHeatmapZonedHour = (timestampMs: number, zonedHourFormatter: Intl.DateTimeFormat) => {
-  const parts = zonedHourFormatter.formatToParts(new Date(timestampMs));
+  if (!Number.isFinite(timestampMs) || Math.abs(timestampMs) > MAX_JS_DATE_MS) {
+    return null;
+  }
+  let parts: Intl.DateTimeFormatPart[];
+  try {
+    parts = zonedHourFormatter.formatToParts(new Date(timestampMs));
+  } catch {
+    return null;
+  }
   const weekday = WEEKDAY_INDEX_BY_SHORT_NAME[partValue(parts, 'weekday')];
   const hour = Number(partValue(parts, 'hour'));
   const year = partValue(parts, 'year');
@@ -435,7 +449,14 @@ export const buildUsageHeatmapRangeContext = (
 ): UsageHeatmapRangeContext => {
   const fromMs = Number(bounds?.fromMs);
   const toMs = Number(bounds?.toMs);
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) {
+  if (
+    !Number.isFinite(fromMs) ||
+    !Number.isFinite(toMs) ||
+    Math.abs(fromMs) > MAX_JS_DATE_MS ||
+    Math.abs(toMs) > MAX_JS_DATE_MS ||
+    fromMs >= toMs ||
+    toMs - fromMs > MAX_HEATMAP_RANGE_HOURS * HOUR_MS
+  ) {
     return {
       cellSamples: {},
       dateOptions: [],
@@ -477,7 +498,11 @@ export const buildUsageHeatmapRangeContext = (
   const startMs = Math.floor(fromMs / HOUR_MS) * HOUR_MS;
   let sampleWindowCount = 0;
 
-  for (let timestampMs = startMs; timestampMs < toMs; timestampMs += HOUR_MS) {
+  for (
+    let timestampMs = startMs, iterations = 0;
+    timestampMs < toMs && iterations < MAX_HEATMAP_RANGE_HOURS + 2;
+    timestampMs += HOUR_MS, iterations += 1
+  ) {
     if (timestampMs + HOUR_MS <= fromMs) continue;
     const zonedHour = getHeatmapZonedHour(timestampMs, zonedHourFormatter);
     if (!zonedHour) continue;
@@ -1484,30 +1509,105 @@ const buildUsageHeatmapContributors = (
     };
   });
 
+export interface BuildUsageHeatmapOptions {
+  rangeContext?: UsageHeatmapRangeContext;
+  firstStoredMs?: number | null;
+}
+
 export const buildUsageHeatmap = (
   points: MonitoringAnalyticsHeatmapPoint[] = [],
-  apiKeyDisplayMap?: UsageApiKeyDisplayMap
-): UsageHeatmapPoint[] =>
-  points.map((point) => ({
-    weekday: toNumber(point.weekday),
-    hour: toNumber(point.hour),
-    requestCount: toNumber(point.calls),
-    successCount: toNumber(point.success),
-    failureCount: toNumber(point.failure),
-    totalTokens: toNumber(point.tokens),
-    estimatedCost: toNumber(point.cost),
-    failureRate: toNumber(point.failure_rate),
-    modelContributors: buildUsageHeatmapContributors(point.model_contributors),
-    apiKeyContributors: buildUsageHeatmapContributors(point.api_key_contributors, apiKeyDisplayMap),
-    providerContributors: buildUsageHeatmapContributors(point.provider_contributors),
-  }));
+  apiKeyDisplayMap?: UsageApiKeyDisplayMap,
+  options?: BuildUsageHeatmapOptions
+): UsageHeatmapPoint[] => {
+  const rangeContext = options?.rangeContext;
+  const firstStoredMs = options?.firstStoredMs;
+  const mapped = points.map((point): UsageHeatmapPoint => {
+    const weekday = toNumber(point.weekday);
+    const hour = toNumber(point.hour);
+    const requestCount = toNumber(point.calls);
+    const pricedCalls =
+      typeof point.priced_calls === 'number' && Number.isFinite(point.priced_calls)
+        ? point.priced_calls
+        : undefined;
+    const cellKey = `${weekday}-${hour}`;
+    const hasRangeSample = Boolean(rangeContext?.cellSamples[cellKey]?.sampleCount);
+    const beforeStorage =
+      rangeContext && requestCount === 0
+        ? resolveHeatmapCellStorageAndBounds(rangeContext, { weekday, hour }, firstStoredMs)
+            .isBeforeFirstStored
+        : rangeContext
+          ? false
+          : undefined;
+    return {
+      weekday,
+      hour,
+      requestCount,
+      successCount: toNumber(point.success),
+      failureCount: toNumber(point.failure),
+      totalTokens: toNumber(point.tokens),
+      estimatedCost: toNumber(point.cost),
+      failureRate: toNumber(point.failure_rate),
+      ...(rangeContext ? { inRange: hasRangeSample } : {}),
+      ...(beforeStorage !== undefined ? { beforeStorage } : {}),
+      ...(pricedCalls !== undefined ? { pricedCalls } : {}),
+      modelContributors: buildUsageHeatmapContributors(point.model_contributors),
+      apiKeyContributors: buildUsageHeatmapContributors(point.api_key_contributors, apiKeyDisplayMap),
+      providerContributors: buildUsageHeatmapContributors(point.provider_contributors),
+    };
+  });
+
+  if (!rangeContext?.cellSamples) {
+    return mapped;
+  }
+
+  const existingKeys = new Set(mapped.map((point) => `${point.weekday}-${point.hour}`));
+  const result = [...mapped];
+  for (const [cellKey, sample] of Object.entries(rangeContext.cellSamples)) {
+    if (sample.sampleCount <= 0 || existingKeys.has(cellKey)) continue;
+    const [weekdayRaw, hourRaw] = cellKey.split('-');
+    const weekday = Number(weekdayRaw);
+    const hour = Number(hourRaw);
+    if (
+      !Number.isInteger(weekday) ||
+      weekday < 0 ||
+      weekday >= 7 ||
+      !Number.isInteger(hour) ||
+      hour < 0 ||
+      hour >= 24
+    ) {
+      continue;
+    }
+    const storage = resolveHeatmapCellStorageAndBounds(
+      rangeContext,
+      { weekday, hour },
+      firstStoredMs
+    );
+    result.push({
+      weekday,
+      hour,
+      requestCount: 0,
+      successCount: 0,
+      failureCount: 0,
+      totalTokens: 0,
+      estimatedCost: 0,
+      failureRate: 0,
+      inRange: true,
+      beforeStorage: storage.isBeforeFirstStored,
+      pricedCalls: 0,
+      modelContributors: [],
+      apiKeyContributors: [],
+      providerContributors: [],
+    });
+  }
+  return result.sort((left, right) => left.weekday - right.weekday || left.hour - right.hour);
+};
 
 export const buildUsageHeatmapChartData = (
   points: UsageHeatmapPoint[],
   metric: UsageHeatmapMetricKey = 'requestCount',
   scaleMode: UsageHeatmapScaleMode = 'absolute'
 ): UsageHeatmapChartDatum[] => {
-  const validPoints = points.filter(isValidUsageHeatmapPoint);
+  const validPoints = points.filter(isRenderableUsageHeatmapPoint);
   const groupedMax = new Map<string, number>();
   if (scaleMode !== 'absolute') {
     validPoints.forEach((point) => {
@@ -1545,22 +1645,26 @@ export const buildUsageHeatmapCellDetail = (
   metric: UsageHeatmapMetricKey
 ): UsageHeatmapCellDetail | null => {
   if (!selection) return null;
-  const validPoints = points.filter(isValidUsageHeatmapPoint);
+  const renderablePoints = points.filter(isRenderableUsageHeatmapPoint);
   const point =
-    validPoints.find(
+    renderablePoints.find(
       (item) => item.weekday === selection.weekday && item.hour === selection.hour
     ) ?? null;
   if (!point) return null;
 
+  const trafficPoints = renderablePoints.filter(isValidUsageHeatmapPoint);
   const metricValue = getUsageHeatmapMetricValue(point, metric);
-  const sameWeekday = validPoints.filter((item) => item.weekday === point.weekday);
-  const sameHour = validPoints.filter((item) => item.hour === point.hour);
-  const overallBaseline = heatmapBaseline(validPoints, metric);
+  const sameWeekday = trafficPoints.filter((item) => item.weekday === point.weekday);
+  const sameHour = trafficPoints.filter((item) => item.hour === point.hour);
+  const overallBaseline = heatmapBaseline(trafficPoints, metric);
   const weekdayBaseline = heatmapBaseline(sameWeekday, metric);
   const hourBaseline = heatmapBaseline(sameHour, metric);
-  const ranked = [...validPoints].sort(
+  const ranked = [...trafficPoints].sort(
     (left, right) =>
       getUsageHeatmapMetricValue(right, metric) - getUsageHeatmapMetricValue(left, metric)
+  );
+  const rankIndex = ranked.findIndex(
+    (item) => usageHeatmapPointId(item) === usageHeatmapPointId(point)
   );
 
   return {
@@ -1572,8 +1676,8 @@ export const buildUsageHeatmapCellDetail = (
     overallDelta: metricDelta(metricValue, overallBaseline),
     weekdayDelta: metricDelta(metricValue, weekdayBaseline),
     hourDelta: metricDelta(metricValue, hourBaseline),
-    rank: ranked.findIndex((item) => usageHeatmapPointId(item) === usageHeatmapPointId(point)) + 1,
-    totalCells: validPoints.length,
+    rank: rankIndex >= 0 ? rankIndex + 1 : 0,
+    totalCells: trafficPoints.length,
   };
 };
 

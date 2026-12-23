@@ -36,7 +36,7 @@ export function ClientAttributionCard({
   const coverage = data?.coverage;
 
   return (
-    <section className={styles.panelCard} data-testid="client-attribution-card">
+    <section className={`${styles.panelCard} ${styles.rankCard}`} data-testid="client-attribution-card">
       <div className={styles.panelHeader}>
         <div className={styles.panelTitleGroup}>
           <h3 className={styles.panelTitle}>{t('usage_analytics.client_attribution_title')}</h3>
@@ -102,7 +102,7 @@ export function ClientAttributionCard({
                 >
                   <div className={styles.rankRowTop}>
                     <span className={styles.rankRowName}>
-                      {t(`usage_analytics.client_category_${row.category}`, {
+                      {t(`usage_analytics.client_category.${row.category}`, {
                         defaultValue: row.category,
                       })}
                     </span>

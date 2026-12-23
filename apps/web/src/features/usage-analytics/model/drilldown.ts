@@ -148,6 +148,8 @@ export const buildMonitoringDetailUrl = (
   if (point) {
     params.set('from_ms', String(point.bucketMs));
     params.set('to_ms', String(point.bucketEndMs));
+  } else {
+    params.set('source', 'usage-analytics');
   }
   if (filters.tab) {
     params.set('tab', filters.tab);

@@ -410,7 +410,9 @@ const serializeHeatmapCsv = (
     'total_tokens',
     'estimated_cost_usd',
   ],
-  rows: heatmap.map((point) => [
+  rows: heatmap
+    .filter((point) => point.requestCount > 0)
+    .map((point) => [
     point.weekday,
     point.hour,
     point.requestCount,

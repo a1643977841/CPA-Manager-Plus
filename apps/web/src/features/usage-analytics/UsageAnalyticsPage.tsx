@@ -2,7 +2,7 @@ import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { IconInfo, IconShield } from '@/components/ui/icons';
+import { IconInfo, IconShield, IconTriangleAlert } from '@/components/ui/icons';
 import { UsageCoverageWarning } from '@/components/usage/UsageCoverageWarning';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { downloadBlob } from '@/utils/download';
@@ -33,7 +33,21 @@ function UsageAnalyticsPageInner() {
     : true;
   useHeaderRefresh(usage.refresh, isCurrentLayer);
 
-  const [inspectedEntity, setInspectedEntity] = useState<EntityDrawerTarget | null>(null);
+  const drawerScopeKey = `${usage.analyticsSecurityScopeKey ?? ''}|${usage.activeTab}|${usage.cube ? '1' : '0'}|${usage.telemetryData ? '1' : '0'}|${usage.cubeDataStale ? '1' : '0'}`;
+  const [drawerState, setDrawerState] = useState<{
+    scopeKey: string;
+    target: EntityDrawerTarget | null;
+  }>({ scopeKey: drawerScopeKey, target: null });
+  if (drawerState.scopeKey !== drawerScopeKey) {
+    setDrawerState({ scopeKey: drawerScopeKey, target: null });
+  }
+  const inspectedEntity = drawerState.scopeKey === drawerScopeKey ? drawerState.target : null;
+  const setInspectedEntity = useCallback(
+    (target: EntityDrawerTarget | null) => {
+      setDrawerState({ scopeKey: drawerScopeKey, target });
+    },
+    [drawerScopeKey]
+  );
 
   const csvExport = useMemo(
     () =>
@@ -74,13 +88,17 @@ function UsageAnalyticsPageInner() {
     ]
   );
 
+  const canExportCsv = Boolean(
+    csvExport && !usage.activeDataStale && !usage.isTransitioning
+  );
+
   const handleExportCsv = useCallback(() => {
-    if (!csvExport) return;
+    if (!canExportCsv || !csvExport) return;
     downloadBlob({
       filename: csvExport.filename,
       blob: new Blob([csvExport.content], { type: 'text/csv;charset=utf-8' }),
     });
-  }, [csvExport]);
+  }, [canExportCsv, csvExport]);
 
   const handleNarrowFromDrawer = useCallback(
     (target: EntityDrawerTarget) => {
@@ -100,21 +118,26 @@ function UsageAnalyticsPageInner() {
       }
       setInspectedEntity(null);
     },
-    [usage]
+    [setInspectedEntity, usage]
   );
 
-  const isCubeTab = usage.activeTab === 'insights' || usage.activeTab === 'performance';
+  const isInsightsTab = usage.activeTab === 'insights';
   const errorMessage = usage.apiKeyResolutionFailed
     ? t('usage_analytics.api_key_deep_link_error')
     : usage.error;
+  const showTelemetryError =
+    usage.activeTab === 'performance' &&
+    Boolean(usage.telemetryError) &&
+    usage.telemetryError !== errorMessage;
   const showEmptyWorkspaceBanner =
     !usage.loading &&
     !errorMessage &&
+    !showTelemetryError &&
     (usage.activeTab === 'rhythm'
       ? usage.summary.requestCount === 0 && usage.heatmap.length === 0
       : usage.activeTab === 'performance'
-        ? !usage.isCubeFiltered &&
-          usage.headlineMetrics.calls === 0 &&
+        ? !usage.telemetryLoading &&
+          !usage.isCubeFiltered &&
           (usage.telemetryData?.summary.total_calls ?? 0) === 0
         : !usage.isCubeFiltered && usage.headlineMetrics.calls === 0);
   return (
@@ -125,19 +148,32 @@ function UsageAnalyticsPageInner() {
           advancedOpen={usage.advancedOpen}
           onToggleAdvanced={() => usage.setAdvancedOpen(!usage.advancedOpen)}
           onExportCsv={handleExportCsv}
-          canExportCsv={Boolean(csvExport)}
+          canExportCsv={canExportCsv}
         />
 
         {usage.unavailableReason === 'monitoring_disabled' ? <MonitoringPausedNotice /> : null}
 
-        {errorMessage ? (
-          <section className={styles.alertPanel}>
-            <IconShield size={22} />
-            <div>
-              <strong>{t('usage_analytics.error_title')}</strong>
-              <span>{errorMessage}</span>
-            </div>
-          </section>
+        {errorMessage || showTelemetryError ? (
+          <div className={styles.alertStack}>
+            {errorMessage ? (
+              <section className={styles.alertPanel} role="alert">
+                <IconShield size={22} />
+                <div>
+                  <strong>{t('usage_analytics.error_title')}</strong>
+                  <span>{errorMessage}</span>
+                </div>
+              </section>
+            ) : null}
+            {showTelemetryError ? (
+              <div className={styles.alertPanel} role="alert" data-testid="telemetry-error-banner">
+                <IconTriangleAlert size={18} />
+                <div>
+                  <strong>{t('usage_analytics.telemetry_error_title')}</strong>
+                  <span>{usage.telemetryError}</span>
+                </div>
+              </div>
+            ) : null}
+          </div>
         ) : null}
 
         <UsageCoverageWarning
@@ -146,7 +182,7 @@ function UsageAnalyticsPageInner() {
           storageKey="usageAnalytics.coverage_warning_dismissed"
         />
 
-        {isCubeTab && usage.cubeCoarsened ? (
+        {isInsightsTab && usage.cubeCoarsened ? (
           <section className={styles.noticeBanner} data-testid="cube-coarsened-banner">
             <IconInfo size={16} />
             <span>
@@ -157,7 +193,7 @@ function UsageAnalyticsPageInner() {
           </section>
         ) : null}
 
-        {isCubeTab && usage.headlineMetrics.historicalBandingPartial ? (
+        {isInsightsTab && usage.headlineMetrics.historicalBandingPartial ? (
           <section className={styles.noticeBanner} data-testid="cube-partial-banding-banner">
             <IconInfo size={16} />
             <span>{t('usage_analytics.historical_banding_partial_notice')}</span>
@@ -201,7 +237,11 @@ function UsageAnalyticsPageInner() {
             ) : null}
 
             {usage.activeTab === 'performance' ? (
-              <PerformanceTab usage={usage} onInspectEntity={setInspectedEntity} />
+              <PerformanceTab
+                usage={usage}
+                onInspectEntity={setInspectedEntity}
+                suppressErrorBanner
+              />
             ) : null}
 
             {usage.activeTab === 'rhythm' ? (

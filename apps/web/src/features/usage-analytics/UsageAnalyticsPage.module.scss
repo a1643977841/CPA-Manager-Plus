@@ -302,8 +302,8 @@
     line-height: 1.5;
   }
 
-  button,
-  a {
+  > button:not([class]),
+  > a:not([class]) {
     border: 0;
     background: transparent;
     color: var(--primary-text);
@@ -408,6 +408,14 @@
   font-weight: 700;
   line-height: 1;
   pointer-events: none;
+}
+
+.heatmapKeyboardBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
 }
 
 .chartEmptyInline {
@@ -1960,6 +1968,25 @@
   }
 }
 
+.alertStack {
+  position: fixed;
+  right: var(--app-gap);
+  bottom: calc(var(--app-gap) + var(--page-floating-dock-height, 0px) + env(safe-area-inset-bottom));
+  z-index: 1550;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(560px, calc(100vw - 2 * var(--app-gap)));
+  pointer-events: none;
+
+  .alertPanel {
+    position: static;
+    width: 100%;
+    pointer-events: auto;
+  }
+}
+
 .pausedNoticePanel {
   display: flex;
   flex-wrap: wrap;
@@ -2559,6 +2586,7 @@
 }
 
 .rankCard {
+  container-type: inline-size;
   gap: 10px;
   padding: 14px 16px;
 }
@@ -2956,6 +2984,21 @@
 
 .matrixCellEmpty {
   color: var(--text-muted);
+}
+
+.matrixBasisNote {
+  margin: 0 0 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.matrixKeyboardBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
 }
 
 .sankeySvgWrap {
@@ -3400,6 +3443,31 @@
 
   .sankeyMobileNote {
     display: flex;
+  }
+}
+
+@container (max-width: 440px) {
+  .rankColumnHeader {
+    display: none;
+  }
+
+  .rankRowTop {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .rankRowName {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .rankRowStats {
+    display: flex;
+    flex-wrap: wrap;
+    flex-shrink: 1;
+    min-width: 0;
+    gap: 6px 10px;
+    text-align: left;
   }
 }
 @media (max-width: 480px) {

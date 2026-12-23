@@ -70,5 +70,6 @@ export function useMonitoringAnalyticsClients({
     paused,
     keepPreviousData,
     securityScopeKey,
+    swrCacheKeyPrefix: 'monitoring-analytics:clients',
   });
 }

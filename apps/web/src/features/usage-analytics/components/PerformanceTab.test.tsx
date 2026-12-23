@@ -398,6 +398,11 @@ const createMockUsage = (
     facetOptions: { models: [], providers: [], apiKeys: [], credentials: [] },
     clientsData: null,
     telemetryData: telemetry,
+    cubeDataStale: false,
+    telemetryDataStale: false,
+    heatmapDataStale: false,
+    activeDataStale: false,
+    analyticsSecurityScopeKey: 'scope:default',
     summary: {
       requestCount: 100,
       totalTokens: 0,
@@ -423,6 +428,7 @@ const createMockUsage = (
     selectedHeatmapDateKey: 'all',
     selectHeatmapDate: vi.fn(),
     heatmapDateLoading: false,
+    heatmapLoaded: true,
     heatmapDateLoaded: true,
     heatmapDateError: '',
     heatmapDateCoverage: null,
@@ -884,5 +890,173 @@ describe('PerformanceTab phase-3 telemetry workspace', () => {
     expect(getText(renderer.root)).toContain(
       'usage_analytics.telemetry_movers_baseline_unavailable_title'
     );
+  });
+
+  it('shows height-matched skeletons on cold load and keeps real telemetry panels when data is present', () => {
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <PerformanceTab
+          usage={createMockUsage(null, {
+            telemetryLoading: true,
+            telemetryError: '',
+            isTransitioning: false,
+          })}
+        />
+      );
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'performance-tab' }).props['aria-busy']).toBe(
+      true
+    );
+    expect(renderer.root.findByProps({ 'data-testid': 'telemetry-kpi-skeleton' })).toBeDefined();
+    expect(renderer.root.findByProps({ 'data-testid': 'telemetry-chart-skeleton' })).toBeDefined();
+    expect(renderer.root.findByProps({ 'data-testid': 'telemetry-table-skeleton' })).toBeDefined();
+    expect(renderer.root.findAllByProps({ 'data-testid': 'telemetry-loading-banner' })).toHaveLength(
+      0
+    );
+    expect(renderer.root.findAllByProps({ 'data-testid': 'telemetry-kpi-grid' })).toHaveLength(0);
+
+    const telemetry = createTelemetryResponse();
+    act(() => {
+      renderer.update(
+        <PerformanceTab
+          usage={createMockUsage(telemetry, {
+            telemetryLoading: true,
+            telemetryError: '',
+            isTransitioning: false,
+          })}
+        />
+      );
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'telemetry-kpi-skeleton' })).toHaveLength(
+      0
+    );
+    expect(renderer.root.findByProps({ 'data-testid': 'telemetry-kpi-grid' })).toBeDefined();
+
+    act(() => {
+      renderer.update(
+        <PerformanceTab
+          usage={createMockUsage(telemetry, {
+            telemetryLoading: true,
+            telemetryError: '',
+            isTransitioning: true,
+          })}
+        />
+      );
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'telemetry-kpi-skeleton' })).toHaveLength(
+      0
+    );
+    expect(renderer.root.findByProps({ 'data-testid': 'telemetry-kpi-grid' })).toBeDefined();
+  });
+
+  it('shows telemetry error alert without skeletons on error and respects suppressErrorBanner', () => {
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <PerformanceTab
+          usage={createMockUsage(null, {
+            telemetryLoading: true,
+            telemetryError: 'telemetry request failed',
+          })}
+        />
+      );
+    });
+    const banner = renderer.root.findByProps({ 'data-testid': 'telemetry-error-banner' });
+    expect(banner.props.role).toBe('alert');
+    expect(getText(banner)).toContain('telemetry request failed');
+    expect(renderer.root.findAllByProps({ 'data-testid': 'telemetry-kpi-skeleton' })).toHaveLength(
+      0
+    );
+
+    act(() => {
+      renderer.update(
+        <PerformanceTab
+          usage={createMockUsage(null, {
+            telemetryLoading: false,
+            telemetryError: 'telemetry request failed',
+          })}
+          suppressErrorBanner
+        />
+      );
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'telemetry-error-banner' })).toHaveLength(
+      0
+    );
+  });
+
+  it('interprets retained telemetry rows using displayed response dimension/window and guards stale drilldowns', () => {
+    const responseFromMs = BASE_MS - 5 * HOUR_MS;
+    const responseToMs = BASE_MS - 3 * HOUR_MS;
+    const telemetry = createTelemetryResponse({
+      dimension: 'model',
+      window: {
+        from_ms: responseFromMs,
+        to_ms: responseToMs,
+        timezone: 'UTC',
+        requested_granularity: 'hour',
+        granularity: 'hour',
+        coarsened: false,
+      },
+    });
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <PerformanceTab
+          usage={createMockUsage(telemetry, {
+            perfDimension: 'provider',
+            bounds: { fromMs: BASE_MS, toMs: BASE_MS + 2 * HOUR_MS },
+          })}
+        />
+      );
+    });
+
+    const matrixTabs = renderer.root
+      .findByProps({ 'data-testid': 'model-provider-matrix-panel' })
+      .findAllByType('button');
+    const dimTab = matrixTabs.find((b) =>
+      getText(b).includes('usage_analytics.telemetry_matrix_tab_dimension')
+    )!;
+    act(() => {
+      dimTab.props.onClick({ stopPropagation: () => {} });
+    });
+
+    const matrixTable = renderer.root.findByProps({ 'data-testid': 'model-provider-matrix-table' });
+    expect(getText(matrixTable)).toContain('usage_analytics.col_model');
+    act(() => {
+      renderer.root.findByProps({ 'data-testid': 'matrix-drill-btn-0' }).props.onClick({
+        stopPropagation: () => {},
+      });
+    });
+    const drillUrl = mockNavigate.mock.calls[mockNavigate.mock.calls.length - 1]?.[0] as string;
+    const params = new URLSearchParams(drillUrl.split('?')[1]);
+    expect(params.get('model')).toBe('gpt-4o');
+    expect(params.has('provider')).toBe(false);
+    expect(params.get('from_ms')).toBe(String(responseFromMs));
+    expect(params.get('to_ms')).toBe(String(responseToMs));
+
+    mockNavigate.mockClear();
+    act(() => {
+      renderer.update(
+        <PerformanceTab
+          usage={createMockUsage(telemetry, {
+            telemetryDataStale: true,
+          })}
+        />
+      );
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'matrix-drill-btn-0' }).props.disabled).toBe(true);
+    expect(renderer.root.findByProps({ 'data-testid': 'failure-group-drill-0' }).props.disabled).toBe(true);
+    expect(renderer.root.findByProps({ 'data-testid': 'substitution-pair-drill-0' }).props.disabled).toBe(true);
+    act(() => {
+      renderer.root.findByProps({ 'data-testid': 'matrix-drill-btn-0' }).props.onClick({
+        stopPropagation: () => {},
+      });
+    });
+    expect(mockNavigate).not.toHaveBeenCalled();
+
+    const chip499 = renderer.root.findByProps({ 'data-testid': 'stability-lane-chip-client_canceled_499' });
+    expect(String(chip499.props.className)).not.toContain('is-active');
+    expect(String(chip499.props.className)).toContain('laneChipActive');
   });
 });

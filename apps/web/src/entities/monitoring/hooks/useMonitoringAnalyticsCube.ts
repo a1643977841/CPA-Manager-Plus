@@ -88,5 +88,6 @@ export function useMonitoringAnalyticsCube({
     paused,
     keepPreviousData,
     securityScopeKey,
+    swrCacheKeyPrefix: 'monitoring-analytics:cube',
   });
 }

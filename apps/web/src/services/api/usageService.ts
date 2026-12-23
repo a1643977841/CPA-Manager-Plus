@@ -1356,6 +1356,7 @@ export interface MonitoringAnalyticsHeatmapPoint {
   tokens: number;
   cost: number;
   failure_rate: number;
+  priced_calls?: number;
   model_contributors?: MonitoringAnalyticsHeatmapContributor[];
   api_key_contributors?: MonitoringAnalyticsHeatmapContributor[];
   provider_contributors?: MonitoringAnalyticsHeatmapContributor[];
@@ -1995,6 +1996,8 @@ export interface AnalyticsCubeRequest {
   granularity?: AnalyticsCubeGranularity;
   compare_mode?: AnalyticsCubeCompareMode;
   include_comparison?: boolean;
+  search_query?: string;
+  search_api_key_hash?: string;
   filters?: MonitoringAnalyticsFilters;
 }
 
@@ -2034,6 +2037,7 @@ export interface AnalyticsCubeComparisonSeriesPoint {
   calls: number;
   total_tokens: number;
   cost_usd: number;
+  priced_calls?: number;
   avg_latency_ms: number | null;
 }
 
@@ -2073,6 +2077,8 @@ export interface AnalyticsCubeResponse {
 export interface AnalyticsClientsRequest {
   from_ms: number;
   to_ms: number;
+  search_query?: string;
+  search_api_key_hash?: string;
   filters?: MonitoringAnalyticsFilters;
 }
 
@@ -3576,7 +3582,26 @@ export const monitoringAnalyticsApi = {
           signal,
         }
       );
-      return response.data;
+      const data = response.data;
+      return {
+        ...data,
+        buckets: Array.isArray(data.buckets)
+          ? data.buckets.map((bucket) => ({
+              ...bucket,
+              client_canceled_499:
+                typeof bucket.client_canceled_499 === 'number' &&
+                Number.isFinite(bucket.client_canceled_499)
+                  ? bucket.client_canceled_499
+                  : 0,
+            }))
+          : [],
+        substitution_pairs: Array.isArray(data.substitution_pairs)
+          ? data.substitution_pairs.map((pair) => ({
+              ...pair,
+              is_variant_suffix: Boolean(pair.is_variant_suffix),
+            }))
+          : [],
+      };
     });
   },
 };

@@ -80,6 +80,7 @@ export interface StabilityLanesPanelProps {
   bounds: UsageAnalyticsRangeBounds | null;
   activeFilters: UsageAnalyticsFiltersState;
   credentialDisplayContext?: UsageCredentialDisplayContext;
+  drilldownsDisabled?: boolean;
 }
 
 export function StabilityLanesPanel({
@@ -89,6 +90,7 @@ export function StabilityLanesPanel({
   bounds,
   activeFilters,
   credentialDisplayContext,
+  drilldownsDisabled = false,
 }: StabilityLanesPanelProps) {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
@@ -312,7 +314,7 @@ export function StabilityLanesPanel({
                 type="button"
                 className={[
                   'toggle-chip',
-                  active ? 'is-active' : '',
+                  active ? panelStyles.laneChipActive : '',
                   styles.telemetryLaneChip,
                 ]
                   .filter(Boolean)
@@ -380,7 +382,9 @@ export function StabilityLanesPanel({
               <tbody>
                 {visibleFailureGroups.map((group, idx) => {
                   const drillFilters = buildFailureGroupDrillFilters(group);
-                  const canDrill = Boolean(bounds && canDrillToMonitoring(drillFilters));
+                  const canDrill = Boolean(
+                    !drilldownsDisabled && bounds && canDrillToMonitoring(drillFilters)
+                  );
                   const credentialLabel =
                     group.credential && group.credential !== '-'
                       ? resolveCredentialMetadata(group.credential, credentialDisplayContext).label

@@ -8,6 +8,7 @@ import {
   type MonitoringAnalyticsResponse,
 } from '@/services/api/usageService';
 import {
+  clearSwrCache,
   getActiveSwrFetchCount,
   invalidateSwr,
 } from '@/services/cache/swrCache';
@@ -56,13 +57,17 @@ interface Deferred<T> {
 
 interface HarnessProps {
   dataScopeKey?: string;
-  fromMs?: number;
-  toMs?: number;
+  fromMs?: number | null;
+  toMs?: number | null;
   nowMs?: number;
   searchQuery?: string;
   filters?: MonitoringAnalyticsFilters;
   include?: MonitoringAnalyticsInclude;
   allowWhenDisabled?: boolean;
+  paused?: boolean;
+  keepPreviousData?: boolean;
+  securityScopeKey?: string;
+  onRender?: (result: UseMonitoringAnalyticsReturn) => void;
 }
 
 const flushPromises = async () => {
@@ -108,6 +113,7 @@ describe('useMonitoringAnalytics', () => {
     renderer?.unmount();
     renderer = null;
     latestResult = null;
+    clearSwrCache();
     getAnalyticsMock.mockReset();
     connection.apiBase = 'http://cpa.local';
     connection.managementKey = 'admin-key';
@@ -121,11 +127,15 @@ describe('useMonitoringAnalytics', () => {
     dataScopeKey = 'today',
     fromMs = 1,
     toMs = 10_000,
-    nowMs = toMs,
+    nowMs = toMs ?? undefined,
     searchQuery,
     filters,
     include = { summary: true },
     allowWhenDisabled,
+    paused,
+    keepPreviousData,
+    securityScopeKey,
+    onRender,
   }: HarnessProps) {
     const result = useMonitoringAnalytics({
       fromMs,
@@ -137,7 +147,11 @@ describe('useMonitoringAnalytics', () => {
       include,
       throttleMs: 0,
       allowWhenDisabled,
+      paused,
+      keepPreviousData,
+      securityScopeKey,
     });
+    onRender?.(result);
     useEffect(() => {
       latestResult = result;
     }, [result]);
@@ -558,5 +572,222 @@ describe('useMonitoringAnalytics', () => {
     expect(keyA).not.toBe(keyDifferentBounds);
     expect(keyScopedA).toBe(keyScopedB);
     expect(keyScopedA).not.toBe(keyDifferentOption);
+  });
+
+  it('preserves warm cached data while paused, aborts in-flight requests, and resumes cleanly', async () => {
+    const requests = installDeferredAnalyticsMock();
+
+    await act(async () => {
+      renderer = create(<Harness dataScopeKey="range:pause-test" />);
+    });
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      requests[0]?.resolve(createResponse(1));
+      await flushPromises();
+    });
+    expect(latestResult?.data?.generated_at_ms).toBe(1);
+    expect(latestResult?.loading).toBe(false);
+
+    // Pausing preserves warm data and fires no fetches; unpausing on same fresh scope skips refetch.
+    await act(async () => {
+      renderer?.update(<Harness dataScopeKey="range:pause-test" paused />);
+      await flushPromises();
+    });
+    expect(latestResult?.data?.generated_at_ms).toBe(1);
+    expect(latestResult?.loading).toBe(false);
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      renderer?.update(<Harness dataScopeKey="range:pause-test" paused={false} />);
+      await flushPromises();
+    });
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(1);
+    expect(latestResult?.data?.generated_at_ms).toBe(1);
+
+    // Start a new scope request, then pause mid-flight: aborts in-flight and preserves prior warm data.
+    await act(async () => {
+      renderer?.update(
+        <Harness dataScopeKey="range:pause-test-2" fromMs={2} toMs={20_000} paused={false} keepPreviousData />
+      );
+      await flushPromises();
+    });
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(2);
+    const secondSignal = getAnalyticsMock.mock.calls[1]?.[3] as AbortSignal | undefined;
+    expect(secondSignal?.aborted).toBe(false);
+
+    await act(async () => {
+      renderer?.update(
+        <Harness dataScopeKey="range:pause-test-2" fromMs={2} toMs={20_000} paused keepPreviousData />
+      );
+      await flushPromises();
+    });
+    expect(secondSignal?.aborted).toBe(true);
+    expect(latestResult?.loading).toBe(false);
+    expect(latestResult?.data?.generated_at_ms).toBe(1);
+
+    // Scope changes while paused do not fetch until resumed.
+    await act(async () => {
+      renderer?.update(
+        <Harness dataScopeKey="range:pause-test-3" fromMs={3} toMs={30_000} paused keepPreviousData />
+      );
+      await flushPromises();
+    });
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      renderer?.update(
+        <Harness dataScopeKey="range:pause-test-3" fromMs={3} toMs={30_000} paused={false} keepPreviousData />
+      );
+      await flushPromises();
+    });
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      requests[2]?.resolve(createResponse(3));
+      await flushPromises();
+    });
+    expect(latestResult?.data?.generated_at_ms).toBe(3);
+    expect(latestResult?.loading).toBe(false);
+
+    // Connection scope changes while paused still clear data immediately and stay idle until resumed.
+    connection.managementKey = 'rotated-key';
+    await act(async () => {
+      renderer?.update(
+        <Harness dataScopeKey="range:pause-test-3" fromMs={3} toMs={30_000} paused keepPreviousData />
+      );
+      await flushPromises();
+    });
+    expect(latestResult?.data).toBeNull();
+    expect(latestResult?.loading).toBe(false);
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('discards invalidated in-flight SWR responses without publishing stale data and automatically triggers a forced revalidation', async () => {
+    const requests = installDeferredAnalyticsMock();
+
+    await act(async () => {
+      renderer = create(<Harness dataScopeKey="range:inv-race" fromMs={1} toMs={10_000} />);
+      await flushPromises();
+    });
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(1);
+
+    // Invalidate SWR cache while request 0 is in flight.
+    invalidateSwr('monitoring-analytics');
+
+    await act(async () => {
+      requests[0]?.resolve(createResponse(111));
+      await flushPromises();
+    });
+    // Stale pre-invalidation response MUST NEVER become visible, and a fresh fetch must start automatically.
+    expect(latestResult?.data).toBeNull();
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      requests[1]?.resolve(createResponse(222));
+      await flushPromises();
+    });
+    expect(latestResult?.data?.generated_at_ms).toBe(222);
+    expect(latestResult?.loading).toBe(false);
+  });
+
+  it('synchronously gates data, error, lastRefreshedAt, dataStale, and isTransitioning on scope revocation and exposes Rhythm keepPreviousData transitions', async () => {
+    const requests = installDeferredAnalyticsMock();
+    const renders: UseMonitoringAnalyticsReturn[] = [];
+
+    await act(async () => {
+      renderer = create(
+        <Harness
+          dataScopeKey="range:rhythm-1"
+          securityScopeKey="key-a"
+          fromMs={1}
+          toMs={10_000}
+          keepPreviousData
+          onRender={(r) => renders.push(r)}
+        />
+      );
+      await flushPromises();
+    });
+    await act(async () => {
+      requests[0]?.resolve(createResponse(10));
+      await flushPromises();
+    });
+    expect(latestResult?.data?.generated_at_ms).toBe(10);
+    expect(latestResult?.dataStale).toBe(false);
+    expect(latestResult?.isTransitioning).toBe(false);
+
+    // Warm transition on same security scope keeps previous data with dataStale=true and isTransitioning=true.
+    await act(async () => {
+      renderer?.update(
+        <Harness
+          dataScopeKey="range:rhythm-2"
+          securityScopeKey="key-a"
+          fromMs={2}
+          toMs={20_000}
+          keepPreviousData
+          onRender={(r) => renders.push(r)}
+        />
+      );
+      await flushPromises();
+    });
+    expect(latestResult?.data?.generated_at_ms).toBe(10);
+    expect(latestResult?.dataStale).toBe(true);
+    expect(latestResult?.isTransitioning).toBe(true);
+
+    // If transition fails, dataStale stays true while stale snapshot remains visible and error is surfaced.
+    await act(async () => {
+      requests[1]?.reject(new Error('rhythm refresh failed'));
+      await flushPromises();
+    });
+    expect(latestResult?.data?.generated_at_ms).toBe(10);
+    expect(latestResult?.error).toBe('rhythm refresh failed');
+    expect(latestResult?.dataStale).toBe(true);
+    expect(latestResult?.isTransitioning).toBe(false);
+
+    // Revoking security scope synchronously clears data, error, lastRefreshedAt, dataStale, isTransitioning on the VERY FIRST render.
+    renders.length = 0;
+    await act(async () => {
+      renderer?.update(
+        <Harness
+          dataScopeKey="range:rhythm-2"
+          securityScopeKey="key-b"
+          fromMs={2}
+          toMs={20_000}
+          keepPreviousData
+          onRender={(r) => renders.push(r)}
+        />
+      );
+      await flushPromises();
+    });
+    expect(renders[0]?.data).toBeNull();
+    expect(renders[0]?.error).toBe('');
+    expect(renders[0]?.lastRefreshedAt).toBeNull();
+    expect(renders[0]?.dataStale).toBe(false);
+    expect(renders[0]?.isTransitioning).toBe(false);
+
+    // Load key-b, then revoke via enabled=false (fromMs=undefined): synchronously gates on first render.
+    await act(async () => {
+      requests[2]?.resolve(createResponse(20));
+      await flushPromises();
+    });
+    renders.length = 0;
+    await act(async () => {
+      renderer?.update(
+        <Harness
+          dataScopeKey="range:rhythm-2"
+          securityScopeKey="key-b"
+          fromMs={null}
+          toMs={null}
+          keepPreviousData
+          onRender={(r) => renders.push(r)}
+        />
+      );
+      await flushPromises();
+    });
+    expect(renders[0]?.data).toBeNull();
+    expect(renders[0]?.error).toBe('');
+    expect(renders[0]?.lastRefreshedAt).toBeNull();
+    expect(renders[0]?.dataStale).toBe(false);
+    expect(renders[0]?.isTransitioning).toBe(false);
   });
 });

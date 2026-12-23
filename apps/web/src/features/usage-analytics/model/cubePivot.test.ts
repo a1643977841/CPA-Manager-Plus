@@ -825,4 +825,85 @@ describe('cubePivot', () => {
     expect(callsOnly.cells.hash_unpriced.m1.heatIntensity).toBeCloseTo(36 / 64);
     expect(callsOnly.cells.hash_priced.m2.heatIntensity).toBeCloseTo(8 / 64);
   });
+
+  it('aligns weekly buckets to exact local ISO Monday across America/New_York 169h DST fall-back week with zero phantom Sunday 23:00 bucket', () => {
+    // 2026 US DST fall-back is Sunday 2026-11-01 02:00 EDT -> 01:00 EST.
+    // Mon 2026-10-26 00:00 EDT (UTC-4) -> Mon 2026-11-02 00:00 EST (UTC-5) is 169 hours!
+    // Mon 2026-11-09 00:00 EST (UTC-5) is 168 hours after 2026-11-02.
+    const monOct26Ny = Date.UTC(2026, 9, 26, 4, 0, 0);
+    const monNov02Ny = Date.UTC(2026, 10, 2, 5, 0, 0);
+    const monNov09Ny = Date.UTC(2026, 10, 9, 5, 0, 0);
+    const rangeEndNy = Date.UTC(2026, 10, 15, 5, 0, 0);
+
+    const dims = sampleCube().dims;
+    const rows = [
+      makeRow({ bucketMs: monOct26Ny, calls: 10, costUsd: 1.5, pricedCalls: 10 }),
+      makeRow({ bucketMs: monNov02Ny, calls: 20, costUsd: 3.0, pricedCalls: 20 }),
+      makeRow({ bucketMs: monNov09Ny, calls: 15, costUsd: 2.25, pricedCalls: 15 }),
+    ];
+    const comparison = [
+      { offset_index: 0, bucket_ms: 0, calls: 8, total_tokens: 800, cost_usd: 1.0, priced_calls: 8, avg_latency_ms: 100 },
+      { offset_index: 1, bucket_ms: 0, calls: 12, total_tokens: 1200, cost_usd: 2.0, priced_calls: 12, avg_latency_ms: 120 },
+      { offset_index: 2, bucket_ms: 0, calls: 5, total_tokens: 500, cost_usd: 0.75, priced_calls: 5, avg_latency_ms: 90 },
+    ];
+
+    const result = computeTrendSeries(rows, dims, 'cost', 'total', 6, comparison, {
+      granularity: 'week',
+      windowFromMs: monOct26Ny,
+      windowToMs: rangeEndNy,
+      timezone: 'America/New_York',
+    });
+
+    expect(result.buckets).toEqual([monOct26Ny, monNov02Ny, monNov09Ny]);
+    expect(result.bucketLabels).toEqual(['10/26', '11/02', '11/09']);
+    expect(result.series[0]?.values).toEqual([1.5, 3.0, 2.25]);
+    expect(result.comparisonValues).toEqual([1.0, 2.0, 0.75]);
+  });
+
+  it('anchors weekly buckets to local ISO Monday when current rows are empty and comparison rows exist', () => {
+    // Mid-week start: Wednesday 2026-10-28 12:00 EDT in America/New_York -> ISO Monday is 2026-10-26 00:00 EDT.
+    const wedOct28Ny = Date.UTC(2026, 9, 28, 16, 0, 0);
+    const sunNov08Ny = Date.UTC(2026, 10, 8, 17, 0, 0);
+    const monOct26Ny = Date.UTC(2026, 9, 26, 4, 0, 0);
+    const monNov02Ny = Date.UTC(2026, 10, 2, 5, 0, 0);
+
+    const comparison = [
+      { offset_index: 0, bucket_ms: 0, calls: 4, total_tokens: 400, cost_usd: 0.5, priced_calls: 4, avg_latency_ms: 110 },
+      { offset_index: 1, bucket_ms: 0, calls: 6, total_tokens: 600, cost_usd: 0.9, priced_calls: 6, avg_latency_ms: 130 },
+    ];
+
+    const result = computeTrendSeries([], sampleCube().dims, 'cost', 'total', 6, comparison, {
+      granularity: 'week',
+      windowFromMs: wedOct28Ny,
+      windowToMs: sunNov08Ny,
+      timezone: 'America/New_York',
+    });
+
+    expect(result.buckets).toEqual([monOct26Ny, monNov02Ny]);
+    expect(result.bucketLabels).toEqual(['10/26', '11/02']);
+    expect(result.comparisonValues).toEqual([0.5, 0.9]);
+  });
+
+  it('preserves null cost for unpriced comparison buckets while zero-filling absent additive buckets', () => {
+    const b0 = Date.UTC(2026, 5, 1, 0, 0, 0);
+    const b3 = b0 + 10_800_000;
+    const comparison = [
+      // Unpriced traffic: calls > 0, priced_calls === 0 -> MUST be null (never $0)
+      { offset_index: 0, bucket_ms: 0, calls: 4, total_tokens: 400, cost_usd: 0, priced_calls: 0, avg_latency_ms: 100 },
+      // offset_index 1 absent -> zero-filled 0 for additive cost series
+      // Priced zero-cost traffic: calls > 0, priced_calls > 0 -> preserves 0
+      { offset_index: 2, bucket_ms: 0, calls: 2, total_tokens: 200, cost_usd: 0, priced_calls: 2, avg_latency_ms: 90 },
+      // Priced positive cost -> preserves 1.25
+      { offset_index: 3, bucket_ms: 0, calls: 3, total_tokens: 300, cost_usd: 1.25, priced_calls: 3, avg_latency_ms: 80 },
+    ];
+
+    const result = computeTrendSeries([], sampleCube().dims, 'cost', 'total', 6, comparison, {
+      granularity: 'hour',
+      windowFromMs: b0,
+      windowToMs: b3 + 3_600_000,
+      timezone: 'UTC',
+    });
+
+    expect(result.comparisonValues).toEqual([null, 0, 0, 1.25]);
+  });
 });

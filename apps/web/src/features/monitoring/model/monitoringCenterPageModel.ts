@@ -144,9 +144,18 @@ const formatFullNumber = (value: number, locale?: string) => {
   }
 };
 
+const MONITORING_MIN_QUERY_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+const MONITORING_MAX_QUERY_TIMESTAMP_MS = Date.UTC(2100, 0, 1);
+
 const parseQueryTimestamp = (params: URLSearchParams, key: string) => {
-  const value = Number(params.get(key));
-  return Number.isFinite(value) && value > 0 ? value : null;
+  const raw = params.get(key)?.trim() ?? '';
+  if (!raw) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) &&
+    value >= MONITORING_MIN_QUERY_TIMESTAMP_MS &&
+    value <= MONITORING_MAX_QUERY_TIMESTAMP_MS
+    ? value
+    : null;
 };
 
 const MONITORING_DATA_TAB_SET = new Set<string>(MONITORING_DATA_TABS);
@@ -202,8 +211,10 @@ export const buildMonitoringInitialStateFromQuery = (
     cacheStatus ||
     headerTraceId
   );
+  const isAnalyticsDrilldown =
+    hasRange || params.get('source')?.trim().toLowerCase() === 'usage-analytics';
   const hasDrilldownScope = Boolean(
-    hasRange ||
+    isAnalyticsDrilldown ||
     model ||
     apiKeyHash ||
     apiKeyId ||
@@ -220,17 +231,21 @@ export const buildMonitoringInitialStateFromQuery = (
     timeRange: hasRange ? 'custom' : state.timeRange,
     customStartInput: hasRange ? formattedRangeStart : state.customStartInput,
     customEndInput: hasRange ? customEndInput : state.customEndInput,
-    selectedAccount: account || state.selectedAccount,
-    selectedModel: model || state.selectedModel,
-    selectedProvider: provider || state.selectedProvider,
-    selectedChannel: channel || state.selectedChannel,
-    selectedApiKeyHash: apiKeyHash || (apiKeyId ? 'all' : state.selectedApiKeyHash),
-    selectedHeaderTraceId: headerTraceId || state.selectedHeaderTraceId,
+    selectedAccount: account || (isAnalyticsDrilldown ? 'all' : state.selectedAccount),
+    selectedModel: model || (isAnalyticsDrilldown ? 'all' : state.selectedModel),
+    selectedProvider: provider || (isAnalyticsDrilldown ? 'all' : state.selectedProvider),
+    selectedChannel: channel || (isAnalyticsDrilldown ? 'all' : state.selectedChannel),
+    selectedApiKeyHash:
+      apiKeyHash || (apiKeyId || isAnalyticsDrilldown ? 'all' : state.selectedApiKeyHash),
+    selectedHeaderTraceId:
+      headerTraceId || (isAnalyticsDrilldown ? 'all' : state.selectedHeaderTraceId),
     selectedStatus:
       status === 'success' || status === 'failed' || status === 'all'
         ? status
-        : state.selectedStatus,
-    searchInput: searchQuery || state.searchInput,
+        : isAnalyticsDrilldown
+          ? 'all'
+          : state.selectedStatus,
+    searchInput: searchQuery || (isAnalyticsDrilldown ? '' : state.searchInput),
     activeDataTab: requestedTab ?? (hasDrilldownScope ? 'realtime' : state.activeDataTab),
   };
 };

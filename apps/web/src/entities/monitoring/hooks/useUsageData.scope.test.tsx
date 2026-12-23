@@ -86,23 +86,23 @@ describe('useUsageData model price scope', () => {
   let renderer: ReactTestRenderer | undefined;
   let latest: UseUsageDataReturn;
 
-  function Harness() {
-    const result = useUsageData({ loadUsageEvents: false });
+  function Harness({ paused = false }: { paused?: boolean }) {
+    const result = useUsageData({ loadUsageEvents: false, paused });
     useEffect(() => {
       latest = result;
     }, [result]);
     return null;
   }
 
-  const mount = async () => {
+  const mount = async (paused = false) => {
     await act(async () => {
-      renderer = create(<Harness />);
+      renderer = create(<Harness paused={paused} />);
       await Promise.resolve();
     });
   };
-  const rerender = async () => {
+  const rerender = async (paused = false) => {
     await act(async () => {
-      renderer!.update(<Harness />);
+      renderer!.update(<Harness paused={paused} />);
       await Promise.resolve();
     });
   };
@@ -518,5 +518,27 @@ describe('useUsageData model price scope', () => {
     });
     expect(latest.modelPricesLoading).toBe(false);
     expect(latest.modelPrices).toEqual({ 'b-model': price(2) });
+  });
+
+  it('suppresses automatic price and alias fetches while paused and resumes cleanly when unpaused', async () => {
+    mocks.getModelPrices.mockResolvedValue({ prices: { 'a-model': price(1) } });
+    mocks.getApiKeyAliases.mockResolvedValue({ items: [] });
+
+    await mount(true);
+    expect(mocks.getModelPrices).not.toHaveBeenCalled();
+    expect(mocks.getApiKeyAliases).not.toHaveBeenCalled();
+    expect(latest.modelPricesLoading).toBe(false);
+
+    // Config/availability change while paused still triggers zero background requests.
+    mocks.auth = { apiBase: 'https://gateway-b.test', managementKey: 'key-b' };
+    mocks.availability = availabilityFor('http://manager-b.local');
+    await rerender(true);
+    expect(mocks.getModelPrices).not.toHaveBeenCalled();
+    expect(mocks.getApiKeyAliases).not.toHaveBeenCalled();
+
+    // Unpausing fetches immediately.
+    await rerender(false);
+    expect(mocks.getModelPrices).toHaveBeenCalledTimes(1);
+    expect(mocks.getApiKeyAliases).toHaveBeenCalledTimes(1);
   });
 });

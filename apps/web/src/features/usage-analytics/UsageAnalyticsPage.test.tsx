@@ -523,6 +523,11 @@ const createUsageState = (
     error: '',
     clientsError: '',
     telemetryError: '',
+    cubeDataStale: false,
+    telemetryDataStale: false,
+    heatmapDataStale: false,
+    activeDataStale: false,
+    analyticsSecurityScopeKey: 'scope:default',
     enabled: true,
     unavailableReason: '',
     lastRefreshedAt: null,
@@ -672,6 +677,7 @@ const createUsageState = (
     selectedHeatmapDateKey: 'all',
     selectHeatmapDate: vi.fn(),
     heatmapDateLoading: false,
+    heatmapLoaded: true,
     heatmapDateLoaded: true,
     heatmapDateError: '',
     heatmapDateCoverage: null,
@@ -1218,5 +1224,378 @@ describe('UsageAnalyticsPage', () => {
         .findAllByType(Select)
         .some((s) => s.props.ariaLabel === 'usage_analytics.filter_cache_status')
     ).toBe(true);
+  });
+
+  it('shows height-matched skeletons on insights cold load and keeps real content when cube data is present', () => {
+    mocks.usageState = createUsageState({
+      loading: true,
+      cube: null,
+      error: '',
+      isTransitioning: false,
+    });
+    const renderer = renderPage();
+    expect(renderer.root.findByProps({ 'data-testid': 'insights-kpi-skeleton' })).toBeDefined();
+    expect(renderer.root.findByProps({ 'data-testid': 'insights-trend-skeleton' })).toBeDefined();
+    const rankingSkeleton = renderer.root.findByProps({
+      'data-testid': 'insights-ranking-skeleton',
+    });
+    expect(rankingSkeleton.findAllByProps({ 'data-skeleton-variant': 'list' })).toHaveLength(4);
+    expect(renderer.root.findByProps({ 'data-testid': 'insights-table-skeleton' })).toBeDefined();
+    expect(renderer.root.findAllByProps({ 'data-testid': 'headline-metric-tiles' })).toHaveLength(0);
+
+    const warmCube = {} as NonNullable<UseUsageAnalyticsReturn['cube']>;
+    mocks.usageState = createUsageState({
+      loading: true,
+      cube: warmCube,
+      error: '',
+      isTransitioning: false,
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'insights-kpi-skeleton' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-testid': 'headline-metric-tiles' })).toBeDefined();
+
+    mocks.usageState = createUsageState({
+      loading: true,
+      cube: warmCube,
+      error: '',
+      isTransitioning: true,
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'insights-kpi-skeleton' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-testid': 'headline-metric-tiles' })).toBeDefined();
+  });
+
+  it('shows height-matched skeletons on heatmap cold load and renders real heatmap once data exists', () => {
+    const emptySummary = {
+      ...createUsageState().summary,
+      requestCount: 0,
+      totalTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      failureCount: 0,
+    };
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      loading: true,
+      heatmapLoaded: false,
+      heatmap: [],
+      summary: emptySummary,
+      error: '',
+    });
+    const renderer = renderPage();
+    expect(renderer.root.findByProps({ 'data-testid': 'heatmap-kpi-skeleton' })).toBeDefined();
+    expect(renderer.root.findByProps({ 'data-testid': 'heatmap-chart-skeleton' })).toBeDefined();
+
+    // Even when an empty range has 0 requests, once heatmapLoaded is true warm revalidation must NOT flash skeletons.
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      loading: true,
+      heatmapLoaded: true,
+      heatmap: [],
+      summary: emptySummary,
+      error: '',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'heatmap-kpi-skeleton' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'heatmap-chart-skeleton' })).toHaveLength(0);
+    expect(getText(renderer.root)).toContain('usage_analytics.heatmap_title');
+  });
+
+  it('stacks page error and distinct telemetryError in one alertStack and deduplicates identical errors', () => {
+    mocks.usageState = createUsageState({
+      activeTab: 'performance',
+      error: 'monitoring meta failed',
+      telemetryError: 'telemetry failed',
+    });
+    const renderer = renderPage();
+    const alerts = renderer.root.findAllByProps({ role: 'alert' });
+    expect(alerts).toHaveLength(2);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'telemetry-error-banner' })
+    ).toHaveLength(1);
+    expect(getText(renderer.root)).toContain('monitoring meta failed');
+    expect(getText(renderer.root)).toContain('telemetry failed');
+
+    mocks.usageState = createUsageState({
+      activeTab: 'performance',
+      error: 'shared failure',
+      telemetryError: 'shared failure',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'telemetry-error-banner' })
+    ).toHaveLength(0);
+  });
+
+  it('closes EntityDetailDrawer on security scope change, tab switch, or cube revocation', () => {
+    const warmCube = {} as NonNullable<UseUsageAnalyticsReturn['cube']>;
+    mocks.usageState = createUsageState({
+      cube: warmCube,
+      analyticsSecurityScopeKey: 'scope:a',
+    });
+    const renderer = renderPage();
+
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    expect(renderer.root.findByProps({ 'data-testid': 'entity-detail-drawer' })).toBeDefined();
+
+    mocks.usageState = createUsageState({
+      cube: warmCube,
+      analyticsSecurityScopeKey: 'scope:b',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'entity-detail-drawer' })).toHaveLength(0);
+
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    expect(renderer.root.findByProps({ 'data-testid': 'entity-detail-drawer' })).toBeDefined();
+
+    mocks.usageState = createUsageState({
+      cube: warmCube,
+      analyticsSecurityScopeKey: 'scope:b',
+      activeTab: 'performance',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'entity-detail-drawer' })).toHaveLength(0);
+
+    mocks.usageState = createUsageState({
+      cube: warmCube,
+      analyticsSecurityScopeKey: 'scope:b',
+      activeTab: 'insights',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    expect(renderer.root.findByProps({ 'data-testid': 'entity-detail-drawer' })).toBeDefined();
+
+    mocks.usageState = createUsageState({
+      cube: null,
+      analyticsSecurityScopeKey: 'scope:b',
+      activeTab: 'insights',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'entity-detail-drawer' })).toHaveLength(0);
+  });
+
+  it('disables CSV export and blocks download when activeDataStale or isTransitioning', () => {
+    mocks.usageState = createUsageState({ activeDataStale: true });
+    const renderer = renderPage();
+    const exportBtn = renderer.root.findByProps({ 'data-testid': 'usage-analytics-export-csv' });
+    expect(exportBtn.props.disabled).toBe(true);
+    clickHostButton(exportBtn);
+    expect(mocks.downloadBlob).not.toHaveBeenCalled();
+
+    mocks.usageState = createUsageState({ isTransitioning: true });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    const transitioningBtn = renderer.root.findByProps({
+      'data-testid': 'usage-analytics-export-csv',
+    });
+    expect(transitioningBtn.props.disabled).toBe(true);
+    clickHostButton(transitioningBtn);
+    expect(mocks.downloadBlob).not.toHaveBeenCalled();
+  });
+
+  it('aligns skeleton heights and skips heatmap cold skeleton during transitions', () => {
+    mocks.usageState = createUsageState({
+      loading: true,
+      cube: null,
+      error: '',
+      isTransitioning: false,
+    });
+    const renderer = renderPage();
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'insights-trend-skeleton' }).props.style[
+        '--skeleton-chart-height'
+      ]
+    ).toBe('320px');
+
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      loading: true,
+      heatmapLoaded: false,
+      error: '',
+      isTransitioning: false,
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'heatmap-chart-skeleton' }).props.style[
+        '--skeleton-chart-height'
+      ]
+    ).toBe('380px');
+
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      loading: true,
+      heatmapLoaded: false,
+      error: '',
+      isTransitioning: true,
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'heatmap-chart-skeleton' })).toHaveLength(0);
+  });
+
+  it('renders heatmap sub-cent tooltip costs, unpriced em-dash, zero-traffic cells, beforeStorage dashes, and keyboard selector', () => {
+    const selectHeatmapCell = vi.fn();
+    const rangeStart = Date.UTC(2026, 5, 8, 9, 0, 0);
+    const bounds = { fromMs: rangeStart, toMs: rangeStart + 4 * HOUR_MS };
+    const rangeContext = buildUsageHeatmapRangeContext(bounds, 'en', 'UTC');
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      bounds,
+      heatmapMetric: 'estimatedCost',
+      heatmapRangeContext: rangeContext,
+      selectHeatmapCell,
+      heatmap: [
+        {
+          weekday: 1,
+          hour: 9,
+          requestCount: 4,
+          successCount: 4,
+          failureCount: 0,
+          totalTokens: 200,
+          estimatedCost: 0.002,
+          failureRate: 0,
+          pricedCalls: 4,
+        } as UsageHeatmapPoint,
+        {
+          weekday: 1,
+          hour: 10,
+          requestCount: 2,
+          successCount: 2,
+          failureCount: 0,
+          totalTokens: 100,
+          estimatedCost: 0,
+          failureRate: 0,
+          pricedCalls: 0,
+        } as UsageHeatmapPoint,
+        {
+          weekday: 1,
+          hour: 11,
+          requestCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          totalTokens: 0,
+          estimatedCost: 0,
+          failureRate: 0,
+          beforeStorage: true,
+        } as UsageHeatmapPoint,
+      ],
+    });
+
+    const renderer = renderPage();
+    const chart = renderer.root.findByType(EChartsView);
+    const formatter = chart.props.option.tooltip.formatter as (params: unknown) => string;
+    const seriesData = chart.props.option.series[0].data as Array<
+      number[] | { value: number[]; itemStyle?: { borderType?: string } }
+    >;
+    const subCentDatum = seriesData.find((d) => (Array.isArray(d) ? d[0] : d.value[0]) === 9)!;
+    const unpricedDatum = seriesData.find((d) => (Array.isArray(d) ? d[0] : d.value[0]) === 10)!;
+    const beforeDatum = seriesData.find((d) => (Array.isArray(d) ? d[0] : d.value[0]) === 11)!;
+    const zeroTrafficDatum = seriesData.find((d) => (Array.isArray(d) ? d[0] : d.value[0]) === 12)!;
+    expect(formatter({ value: Array.isArray(subCentDatum) ? subCentDatum : subCentDatum.value })).toContain(
+      '&lt;$0.01'
+    );
+    expect(formatter({ value: Array.isArray(unpricedDatum) ? unpricedDatum : unpricedDatum.value })).toContain(
+      '—'
+    );
+    expect(formatter({ value: Array.isArray(zeroTrafficDatum) ? zeroTrafficDatum : zeroTrafficDatum.value })).toContain(
+      'usage_analytics.heatmap_zero_traffic'
+    );
+    if (Array.isArray(beforeDatum)) {
+      throw new Error('Expected styled object datum for beforeStorage cell');
+    }
+    expect(beforeDatum.itemStyle?.borderType).toBe('dashed');
+    expect(formatter({ value: beforeDatum.value })).toContain(
+      'usage_analytics.heatmap_before_first_stored'
+    );
+    const keyboardBar = renderer.root.findByProps({ 'data-testid': 'heatmap-keyboard-controls' });
+    const slotSelect = keyboardBar.findByType(Select);
+    act(() => {
+      slotSelect.props.onChange('1-9');
+    });
+    expect(selectHeatmapCell).toHaveBeenCalledWith({ weekday: 1, hour: 9 });
+  });
+
+  it('renders CubeTrendChart for all-zero free traffic and keeps latency null gaps disconnected', () => {
+    mocks.usageState = createUsageState({
+      metric: 'cost',
+      trendSeries: {
+        metric: 'cost',
+        groupBy: 'total',
+        granularity: 'hour',
+        buckets: [BASE_MS, BASE_MS + HOUR_MS],
+        bucketLabels: ['09:00', '10:00'],
+        series: [
+          {
+            id: 'total',
+            label: 'Total',
+            filterValue: 'total',
+            isOther: false,
+            values: [0, 0],
+            callsByBucket: [3, 5],
+            tokensByBucket: [300, 500],
+            costByBucket: [0, 0],
+            pricedCallsByBucket: [3, 5],
+            totalValue: 0,
+          },
+        ],
+        comparisonValues: null,
+      },
+    });
+    const renderer = renderPage();
+    expect(renderer.root.findAllByType(EChartsView).length).toBeGreaterThanOrEqual(1);
+
+    mocks.usageState = createUsageState({
+      metric: 'latency',
+      compare: true,
+      trendSeries: {
+        metric: 'latency',
+        groupBy: 'total',
+        granularity: 'hour',
+        buckets: [BASE_MS, BASE_MS + HOUR_MS, BASE_MS + 2 * HOUR_MS],
+        bucketLabels: ['09:00', '10:00', '11:00'],
+        series: [
+          {
+            id: 'total',
+            label: 'Total',
+            filterValue: 'total',
+            isOther: false,
+            values: [120, null, 200],
+            callsByBucket: [1, 0, 2],
+            tokensByBucket: [10, 0, 20],
+            costByBucket: [0.1, null, 0.2],
+            pricedCallsByBucket: [1, 0, 2],
+            totalValue: 160,
+          },
+        ],
+        comparisonValues: [100, null, 180],
+      },
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    const latencyChart = renderer.root.findAllByType(EChartsView)[0];
+    expect(latencyChart.props.option.series[0].connectNulls).toBe(false);
+    expect(latencyChart.props.option.series[1].connectNulls).toBe(false);
   });
 });

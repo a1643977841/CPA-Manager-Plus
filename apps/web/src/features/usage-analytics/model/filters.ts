@@ -241,6 +241,10 @@ export const getNextUsageBucketStartMs = (
   return date.getTime();
 };
 
+const MIN_VALID_USAGE_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+const MAX_VALID_USAGE_TIMESTAMP_MS = Date.UTC(2100, 0, 1);
+const MAX_USAGE_RANGE_SPAN_MS = 400 * DAY_MS;
+
 export const getUsageRangeBounds = (
   filters: Pick<UsageAnalyticsFiltersState, 'timeRange' | 'customRange'>,
   nowMs: number
@@ -249,9 +253,12 @@ export const getUsageRangeBounds = (
     const range = filters.customRange;
     if (
       !range ||
-      !Number.isFinite(range.startMs) ||
-      !Number.isFinite(range.endMs) ||
-      range.startMs >= range.endMs
+      !Number.isSafeInteger(range.startMs) ||
+      !Number.isSafeInteger(range.endMs) ||
+      range.startMs < MIN_VALID_USAGE_TIMESTAMP_MS ||
+      range.endMs > MAX_VALID_USAGE_TIMESTAMP_MS ||
+      range.startMs >= range.endMs ||
+      range.endMs - range.startMs > MAX_USAGE_RANGE_SPAN_MS
     ) {
       return null;
     }
@@ -374,11 +381,33 @@ export const buildUsageAnalyticsCubeServerFilters = (
   filters: Partial<
     Pick<
       UsageAnalyticsFiltersState,
-      'authFile' | 'clientCategory' | 'minLatencyMs' | 'cacheStatus'
+      'apiKeyHash' | 'apiKeyHashes' | 'authFile' | 'clientCategory' | 'minLatencyMs' | 'cacheStatus'
     >
   >
 ): MonitoringAnalyticsFilters => {
   const payload: MonitoringAnalyticsFilters = {};
+  const hasSentinel =
+    filters.apiKeyHash === INVALID_API_KEY_HASH_SENTINEL ||
+    Boolean(filters.apiKeyHashes?.includes(INVALID_API_KEY_HASH_SENTINEL));
+  if (hasSentinel) {
+    payload.api_key_hashes = [INVALID_API_KEY_HASH_SENTINEL];
+  } else {
+    const extraApiKeyHashes = Array.isArray(filters.apiKeyHashes)
+      ? Array.from(
+          new Set(
+            filters.apiKeyHashes
+              .map((value) => getSelectableApiKeyHash(value))
+              .filter(Boolean)
+          )
+        )
+      : [];
+    const apiKeyHash = getSelectableApiKeyHash(filters.apiKeyHash);
+    if (extraApiKeyHashes.length > 0) {
+      payload.api_key_hashes = extraApiKeyHashes;
+    } else if (apiKeyHash) {
+      payload.api_key_hashes = [apiKeyHash];
+    }
+  }
   if (isActiveSelectValue(filters.authFile)) {
     payload.auth_files = [String(filters.authFile).trim()];
   }

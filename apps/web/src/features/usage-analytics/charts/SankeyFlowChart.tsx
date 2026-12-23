@@ -335,7 +335,7 @@ export function SankeyFlowChart({
         <svg
           className={styles.sankeySvg}
           viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
-          role="img"
+          role="group"
           aria-label={t('usage_analytics.sankey_title')}
         >
           <text x={COL_X[0]} y={14} className={styles.sankeyColumnTitle} textAnchor="end">

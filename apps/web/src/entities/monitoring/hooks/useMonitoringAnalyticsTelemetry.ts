@@ -115,5 +115,6 @@ export function useMonitoringAnalyticsTelemetry({
     paused,
     keepPreviousData,
     securityScopeKey,
+    swrCacheKeyPrefix: 'monitoring-analytics:telemetry',
   });
 }

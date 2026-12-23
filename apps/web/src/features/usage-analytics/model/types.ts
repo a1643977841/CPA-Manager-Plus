@@ -245,6 +245,9 @@ export type UsageHeatmapPoint = {
   totalTokens: number;
   estimatedCost: number;
   failureRate: number;
+  inRange?: boolean;
+  beforeStorage?: boolean;
+  pricedCalls?: number;
   modelContributors?: UsageHeatmapContributor[];
   apiKeyContributors?: UsageHeatmapContributor[];
   providerContributors?: UsageHeatmapContributor[];

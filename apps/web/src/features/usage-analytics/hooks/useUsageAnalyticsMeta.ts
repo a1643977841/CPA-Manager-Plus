@@ -7,6 +7,8 @@ import {
   useUsageData,
   type MonitoringChannelMeta,
 } from '@/entities/monitoring';
+import { useIsRouteActive } from '@/router/routeActivity';
+import { trackSwrActivity } from '@/services/cache/swrCache';
 import { useAuthStore, useConfigStore } from '@/stores';
 import type { AuthFileItem } from '@/types/authFile';
 import type { CredentialInfo } from '@/types/sourceInfo';
@@ -25,12 +27,14 @@ const EMPTY_USAGE_ANALYTICS_MONITORING_META: UsageAnalyticsMonitoringMeta = {
 };
 
 export function useUsageAnalyticsMeta(language?: string) {
+  const isRouteActive = useIsRouteActive();
   const config = useConfigStore((state) => state.config);
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const { apiKeyAliases, apiKeyAliasesLoaded, apiKeyAliasesError, loadApiKeyAliases } =
     useUsageData({
       loadUsageEvents: false,
+      paused: !isRouteActive,
     });
 
   const monitoringMetaScopeKey = useMemo(
@@ -54,24 +58,31 @@ export function useUsageAnalyticsMeta(language?: string) {
     monitoringMetaState.scope === monitoringMetaScopeKey ? monitoringMetaState.error : '';
   const monitoringMetaScopeRef = useRef(monitoringMetaScopeKey);
   const monitoringMetaRequestIdRef = useRef(0);
+  const inFlightMetaScopeRef = useRef('');
 
   useLayoutEffect(() => {
     monitoringMetaScopeRef.current = monitoringMetaScopeKey;
     monitoringMetaRequestIdRef.current += 1;
+    inFlightMetaScopeRef.current = '';
     return () => {
       monitoringMetaRequestIdRef.current += 1;
+      inFlightMetaScopeRef.current = '';
     };
   }, [monitoringMetaScopeKey]);
 
   const runMonitoringMetaLoad = useCallback(async () => {
+    const requestScope = monitoringMetaScopeKey;
+    if (inFlightMetaScopeRef.current === requestScope) {
+      return;
+    }
+    inFlightMetaScopeRef.current = requestScope;
     const requestId = monitoringMetaRequestIdRef.current + 1;
     monitoringMetaRequestIdRef.current = requestId;
-    const requestScope = monitoringMetaScopeKey;
     const isCurrentRequest = () =>
       monitoringMetaRequestIdRef.current === requestId &&
       monitoringMetaScopeRef.current === requestScope;
     try {
-      const payload = await loadMonitoringMetaPayload(config);
+      const payload = await trackSwrActivity(loadMonitoringMetaPayload(config));
       if (!isCurrentRequest()) return;
       setMonitoringMetaState((current) => {
         const base =
@@ -92,6 +103,13 @@ export function useUsageAnalyticsMeta(language?: string) {
         meta: current.scope === requestScope ? current.meta : EMPTY_USAGE_ANALYTICS_MONITORING_META,
         error: error instanceof Error ? error.message : String(error),
       }));
+    } finally {
+      if (
+        inFlightMetaScopeRef.current === requestScope &&
+        monitoringMetaRequestIdRef.current === requestId
+      ) {
+        inFlightMetaScopeRef.current = '';
+      }
     }
   }, [config, monitoringMetaScopeKey]);
 
@@ -100,10 +118,11 @@ export function useUsageAnalyticsMeta(language?: string) {
   }, [runMonitoringMetaLoad]);
 
   useEffect(() => {
+    if (!isRouteActive) return;
     void (async () => {
       await runMonitoringMetaLoad();
     })();
-  }, [runMonitoringMetaLoad]);
+  }, [isRouteActive, runMonitoringMetaLoad]);
 
   const apiKeyDisplayMap = useMemo(
     () => buildApiKeyDisplayMap(config?.apiKeys || [], apiKeyAliases || [], language),

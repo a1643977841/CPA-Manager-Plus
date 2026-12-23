@@ -4,7 +4,7 @@ import type {
   MonitoringAnalyticsResponse,
 } from '@/services/api/usageService';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
-import type { UsageRankRow, UsageTimelinePoint } from './usageAnalyticsModel';
+import type { UsageRankRow, UsageSummaryMetrics, UsageTimelinePoint } from './usageAnalyticsModel';
 import {
   analyzeUsageBucket,
   adaptUsageAnalyticsData,
@@ -59,6 +59,7 @@ import {
   UNAVAILABLE_COST_DISPLAY,
   USAGE_ANALYTICS_DEFAULT_FILTERS,
 } from './usageAnalyticsModel';
+import { buildUsageHeatmapSummaryCards } from './model/presentation';
 
 const NOW_MS = Date.UTC(2026, 5, 4, 12, 0, 0);
 const HOUR_MS = 60 * 60 * 1000;
@@ -3904,5 +3905,181 @@ describe('usage analytics CSV export', () => {
     expect(csv?.content).toContain('—');
     expect(csv?.content).not.toContain('fail_body');
     expect(csv?.content).not.toContain('user_agent');
+  });
+});
+
+describe('usage analytics bounds, cube server key filters, and rhythm cell parity', () => {
+  it('guards buildUsageHeatmapRangeContext and getUsageRangeBounds against out-of-range and oversized spans', () => {
+    for (const bounds of [
+      { fromMs: 1e17, toMs: 1e17 + 3_600_000 },
+      { fromMs: Number.MAX_SAFE_INTEGER - 3_600_000, toMs: Number.MAX_SAFE_INTEGER },
+      { fromMs: Date.UTC(2025, 0, 1), toMs: Date.UTC(2025, 0, 1) + 401 * 86_400_000 },
+      { fromMs: Number.NaN, toMs: Date.UTC(2026, 0, 1) },
+    ]) {
+      const ctx = buildUsageHeatmapRangeContext(bounds, 'en-US', 'UTC');
+      expect(ctx.dayCount).toBe(0);
+      expect(ctx.sampleWindowCount).toBe(0);
+      expect(ctx.cellSamples).toEqual({});
+      expect(
+        getUsageRangeBounds(
+          {
+            timeRange: 'custom',
+            customRange: { startMs: bounds.fromMs, endMs: bounds.toMs },
+          },
+          NOW_MS
+        )
+      ).toBeNull();
+    }
+  });
+
+  it('forwards apiKeyHash and apiKeyHashes in buildUsageAnalyticsCubeServerFilters', () => {
+    expect(
+      buildUsageAnalyticsCubeServerFilters({
+        apiKeyHash: 'hash_prod',
+        authFile: 'auth.json',
+      })
+    ).toEqual({
+      api_key_hashes: ['hash_prod'],
+      auth_files: ['auth.json'],
+    });
+
+    expect(
+      buildUsageAnalyticsCubeServerFilters({
+        apiKeyHash: 'all',
+        apiKeyHashes: ['hash_a', 'hash_b', 'hash_a'],
+      })
+    ).toEqual({
+      api_key_hashes: ['hash_a', 'hash_b'],
+    });
+
+    expect(
+      buildUsageAnalyticsCubeServerFilters({
+        apiKeyHash: 'all',
+      })
+    ).toEqual({});
+  });
+
+  it('formats Rhythm sub-cent cost KPI as <$0.01 while preserving $0.00 and unavailable em-dash', () => {
+    const t = (key: string) => key;
+    const baseSummary: UsageSummaryMetrics = {
+      requestCount: 12,
+      totalTokens: 1200,
+      inputTokens: 800,
+      outputTokens: 400,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      estimatedCost: 0.002,
+      averageCostPerCall: 0.00016,
+      successRate: 1,
+      failureCount: 0,
+      averageLatencyMs: 120,
+      p95LatencyMs: 240,
+      p95TtftMs: 90,
+      rpm30m: 0,
+      tpm30m: 0,
+    };
+    const subCent = buildUsageHeatmapSummaryCards({
+      locale: 'en-US',
+      pricingUnavailable: false,
+      summary: baseSummary,
+      t: t as unknown as Parameters<typeof buildUsageHeatmapSummaryCards>[0]['t'],
+    });
+    expect(subCent.find((c) => c.icon === 'cost')?.value).toBe('<$0.01');
+
+    const zero = buildUsageHeatmapSummaryCards({
+      locale: 'en-US',
+      pricingUnavailable: false,
+      summary: { ...baseSummary, estimatedCost: 0 },
+      t: t as unknown as Parameters<typeof buildUsageHeatmapSummaryCards>[0]['t'],
+    });
+    expect(zero.find((c) => c.icon === 'cost')?.value).toBe('$0.00');
+
+    const unavailable = buildUsageHeatmapSummaryCards({
+      locale: 'en-US',
+      pricingUnavailable: true,
+      summary: baseSummary,
+      t: t as unknown as Parameters<typeof buildUsageHeatmapSummaryCards>[0]['t'],
+    });
+    expect(unavailable.find((c) => c.icon === 'cost')?.value).toBe(UNAVAILABLE_COST_DISPLAY);
+  });
+
+  it('emits sampled in-range zero-traffic heatmap cells with beforeStorage/inRange/pricedCalls metadata while leaving out-of-range slots absent', () => {
+    // 3-hour UTC window on Monday 2026-06-01 00:00..03:00 (weekday 1, hours 0, 1, 2).
+    const rangeStart = Date.UTC(2026, 5, 1, 0, 0, 0);
+    const rangeEnd = Date.UTC(2026, 5, 1, 3, 0, 0);
+    const firstStoredMs = Date.UTC(2026, 5, 1, 1, 0, 0); // hour 0 is before storage; hour 1 & 2 are stored
+    const rangeContext = buildUsageHeatmapRangeContext(
+      { fromMs: rangeStart, toMs: rangeEnd },
+      'en-US',
+      'UTC'
+    );
+
+    const points = buildUsageHeatmap(
+      [
+        {
+          weekday: 1,
+          hour: 2,
+          calls: 10,
+          success: 10,
+          failure: 0,
+          tokens: 1000,
+          cost: 0.5,
+          failure_rate: 0,
+          priced_calls: 10,
+        },
+      ],
+      undefined,
+      { rangeContext, firstStoredMs }
+    );
+
+    // Exactly the 3 in-range hours exist; out-of-range slots (e.g. weekday 1 hour 3, weekday 2) are absent.
+    expect(points.map((p) => `${p.weekday}-${p.hour}`)).toEqual(['1-0', '1-1', '1-2']);
+    expect(points[0]).toMatchObject({
+      weekday: 1,
+      hour: 0,
+      requestCount: 0,
+      inRange: true,
+      beforeStorage: true,
+      pricedCalls: 0,
+    });
+    expect(points[1]).toMatchObject({
+      weekday: 1,
+      hour: 1,
+      requestCount: 0,
+      inRange: true,
+      beforeStorage: false,
+      pricedCalls: 0,
+    });
+    expect(points[2]).toMatchObject({
+      weekday: 1,
+      hour: 2,
+      requestCount: 10,
+      inRange: true,
+      beforeStorage: false,
+      pricedCalls: 10,
+    });
+
+    const chartData = buildUsageHeatmapChartData(points, 'requestCount', 'absolute');
+    expect(chartData).toHaveLength(3);
+
+    // Selecting an empty in-range cell succeeds while highlights remain traffic-only.
+    const emptyDetail = buildUsageHeatmapCellDetail(points, { weekday: 1, hour: 1 }, 'requestCount');
+    expect(emptyDetail?.point).toMatchObject({
+      weekday: 1,
+      hour: 1,
+      requestCount: 0,
+      inRange: true,
+      beforeStorage: false,
+    });
+    expect(emptyDetail?.totalCells).toBe(1);
+
+    const highlights = buildUsageHeatmapHighlights(points);
+    expect(highlights.requestPeaks).toHaveLength(1);
+    expect(highlights.requestPeaks[0]).toMatchObject({
+      id: 'requestCount-1-2',
+      value: 10,
+      point: { weekday: 1, hour: 2, requestCount: 10 },
+    });
   });
 });

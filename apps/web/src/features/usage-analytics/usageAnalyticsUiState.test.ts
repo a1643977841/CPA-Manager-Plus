@@ -17,6 +17,9 @@ import {
   type UsageAnalyticsDisplayState,
 } from './usageAnalyticsUiState';
 
+const SAMPLE_START_MS = Date.UTC(2026, 5, 1, 0, 0, 0);
+const SAMPLE_END_MS = Date.UTC(2026, 5, 1, 1, 0, 0);
+
 const defaultDisplay: UsageAnalyticsDisplayState = {
   metric: 'cost',
   groupBy: 'total',
@@ -79,7 +82,7 @@ describe('usageAnalyticsUiState', () => {
   it('normalizes persisted filters including credential and clientCategory while stripping removed fields', () => {
     const filters = normalizeUsageAnalyticsFilters({
       timeRange: 'custom',
-      customRange: { startMs: 1_000, endMs: 2_000 },
+      customRange: { startMs: SAMPLE_START_MS, endMs: SAMPLE_END_MS },
       granularity: 'day',
       model: ' gpt-4o ',
       apiKeyHash: ' hash ',
@@ -100,7 +103,7 @@ describe('usageAnalyticsUiState', () => {
     expect(filters).toEqual({
       ...USAGE_ANALYTICS_DEFAULT_FILTERS,
       timeRange: 'custom',
-      customRange: { startMs: 1_000, endMs: 2_000 },
+      customRange: { startMs: SAMPLE_START_MS, endMs: SAMPLE_END_MS },
       granularity: 'day',
       model: 'gpt-4o',
       apiKeyHash: 'hash',
@@ -226,7 +229,7 @@ describe('usageAnalyticsUiState', () => {
   });
 
   it('persists and reads filters via localStorage', () => {
-    const customRange = { startMs: 1_000, endMs: 2_000 };
+    const customRange = { startMs: SAMPLE_START_MS, endMs: SAMPLE_END_MS };
     writeUsageAnalyticsUiState({
       filters: {
         ...USAGE_ANALYTICS_DEFAULT_FILTERS,
@@ -322,7 +325,7 @@ describe('usageAnalyticsUiState', () => {
   it('builds canonical ui state and focusHint from legacy and canonical query parameters', () => {
     const state = buildUsageAnalyticsUiStateFromSearchParams(
       new URLSearchParams(
-        'tab=apiKeys&time_range=custom&from_ms=1000&to_ms=2000&granularity=day&model=gpt-4o&api_key_hash=ABC&provider=OpenAI&auth_file=auth.json&credential=auth-idx-1&client_category=ide&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit&api_key_keyword=key&metric=tokens&group_by=model&compare=1&anatomy_scope=net'
+        `tab=apiKeys&time_range=custom&from_ms=${SAMPLE_START_MS}&to_ms=${SAMPLE_END_MS}&granularity=day&model=gpt-4o&api_key_hash=ABC&provider=OpenAI&auth_file=auth.json&credential=auth-idx-1&client_category=ide&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit&api_key_keyword=key&metric=tokens&group_by=model&compare=1&anatomy_scope=net`
       )
     );
 
@@ -332,7 +335,7 @@ describe('usageAnalyticsUiState', () => {
       filters: {
         ...USAGE_ANALYTICS_DEFAULT_FILTERS,
         timeRange: 'custom',
-        customRange: { startMs: 1_000, endMs: 2_000 },
+        customRange: { startMs: SAMPLE_START_MS, endMs: SAMPLE_END_MS },
         granularity: 'day',
         model: 'gpt-4o',
         apiKeyHash: 'ABC',
@@ -356,13 +359,16 @@ describe('usageAnalyticsUiState', () => {
     });
   });
 
-  it('preserves fallback display preferences when building state from query parameters', () => {
+  it('resets URL-owned display params to fixed defaults while preserving non-URL fallback preferences on deep-link URLs', () => {
     const fallback = {
       ...getDefaultUsageAnalyticsUiState(),
       display: {
         ...defaultDisplay,
         metric: 'tokens' as const,
+        groupBy: 'model' as const,
+        compare: true,
         advancedOpen: true,
+        keyComparisonView: 'matrix' as const,
       },
     };
     const state = buildUsageAnalyticsUiStateFromSearchParams(
@@ -371,7 +377,11 @@ describe('usageAnalyticsUiState', () => {
     );
 
     expect(state.filters.model).toBe('gpt-4o');
-    expect(state.display).toEqual(fallback.display);
+    expect(state.display).toEqual({
+      ...defaultDisplay,
+      advancedOpen: true,
+      keyComparisonView: 'matrix',
+    });
   });
 
   it('serializes URL-backed display params while keeping advancedOpen and keyComparisonView out of URL', () => {
@@ -403,7 +413,7 @@ describe('usageAnalyticsUiState', () => {
       filters: {
         ...USAGE_ANALYTICS_DEFAULT_FILTERS,
         timeRange: 'custom',
-        customRange: { startMs: 1_000, endMs: 2_000 },
+        customRange: { startMs: SAMPLE_START_MS, endMs: SAMPLE_END_MS },
         granularity: 'day',
         model: 'gpt-4o',
         apiKeyHash: 'ABC',
@@ -421,8 +431,8 @@ describe('usageAnalyticsUiState', () => {
 
     expect(params.get('tab')).toBe('rhythm');
     expect(params.get('time_range')).toBe('custom');
-    expect(params.get('from_ms')).toBe('1000');
-    expect(params.get('to_ms')).toBe('2000');
+    expect(params.get('from_ms')).toBe(String(SAMPLE_START_MS));
+    expect(params.get('to_ms')).toBe(String(SAMPLE_END_MS));
     expect(params.get('granularity')).toBe('day');
     expect(params.get('model')).toBe('gpt-4o');
     expect(params.get('api_key_hash')).toBe('ABC');
@@ -462,20 +472,20 @@ describe('usageAnalyticsUiState', () => {
   it('preserves explicit custom URL range bounds and explicit from/to without a time_range', () => {
     const nowMs = 1_800_000_000_000;
     const explicit = buildUsageAnalyticsUiStateFromSearchParams(
-      new URLSearchParams('time_range=custom&from_ms=1000&to_ms=2000'),
+      new URLSearchParams(`time_range=custom&from_ms=${SAMPLE_START_MS}&to_ms=${SAMPLE_END_MS}`),
       undefined,
       nowMs
     );
     expect(explicit.filters.timeRange).toBe('custom');
-    expect(explicit.filters.customRange).toEqual({ startMs: 1000, endMs: 2000 });
+    expect(explicit.filters.customRange).toEqual({ startMs: SAMPLE_START_MS, endMs: SAMPLE_END_MS });
 
     const withoutRange = buildUsageAnalyticsUiStateFromSearchParams(
-      new URLSearchParams('from_ms=1000&to_ms=2000'),
+      new URLSearchParams(`from_ms=${SAMPLE_START_MS}&to_ms=${SAMPLE_END_MS}`),
       undefined,
       nowMs
     );
     expect(withoutRange.filters.timeRange).toBe('custom');
-    expect(withoutRange.filters.customRange).toEqual({ startMs: 1000, endMs: 2000 });
+    expect(withoutRange.filters.customRange).toEqual({ startMs: SAMPLE_START_MS, endMs: SAMPLE_END_MS });
 
     const customWithoutBounds = buildUsageAnalyticsUiStateFromSearchParams(
       new URLSearchParams('time_range=custom'),
@@ -499,12 +509,12 @@ describe('usageAnalyticsUiState', () => {
       filters: {
         ...USAGE_ANALYTICS_DEFAULT_FILTERS,
         timeRange: 'custom',
-        customRange: { startMs: 1_000, endMs: 2_000 },
+        customRange: { startMs: SAMPLE_START_MS, endMs: SAMPLE_END_MS },
       },
     });
     expect(custom.get('time_range')).toBe('custom');
-    expect(custom.get('from_ms')).toBe('1000');
-    expect(custom.get('to_ms')).toBe('2000');
+    expect(custom.get('from_ms')).toBe(String(SAMPLE_START_MS));
+    expect(custom.get('to_ms')).toBe(String(SAMPLE_END_MS));
   });
 
   it('degrades safely when window.localStorage getter throws SecurityError', () => {
@@ -584,5 +594,93 @@ describe('usageAnalyticsUiState', () => {
     });
     expect(defaultsParams.has('perf_dim')).toBe(false);
     expect(defaultsParams.has('perf_view')).toBe(false);
+  });
+
+  it('rejects out-of-range and oversized custom timestamps in URL and storage normalization', () => {
+    const oversizedFrom = Date.UTC(2025, 0, 1);
+    const oversizedTo = oversizedFrom + 401 * 86_400_000;
+
+    for (const query of [
+      'time_range=custom&from_ms=1000&to_ms=2000',
+      'time_range=custom&from_ms=100000000000000000&to_ms=100000000003600000',
+      `time_range=custom&from_ms=${Number.MAX_SAFE_INTEGER - 1000}&to_ms=${Number.MAX_SAFE_INTEGER}`,
+      `time_range=custom&from_ms=${oversizedFrom}&to_ms=${oversizedTo}`,
+      `time_range=custom&from_ms=${SAMPLE_END_MS}&to_ms=${SAMPLE_START_MS}`,
+    ]) {
+      const parsed = buildUsageAnalyticsUiStateFromSearchParams(new URLSearchParams(query));
+      expect(parsed.filters.timeRange).toBe('today');
+      expect(parsed.filters.customRange).toBeNull();
+    }
+
+    const normalizedInvalidStorage = normalizeUsageAnalyticsFilters({
+      timeRange: 'custom',
+      customRange: { startMs: 1e17, endMs: 1e17 + 3_600_000 },
+    });
+    expect(normalizedInvalidStorage.timeRange).toBe('today');
+    expect(normalizedInvalidStorage.customRange).toBeNull();
+
+    const normalizedOversizedStorage = normalizeUsageAnalyticsFilters({
+      timeRange: 'custom',
+      customRange: { startMs: oversizedFrom, endMs: oversizedTo },
+    });
+    expect(normalizedOversizedStorage.timeRange).toBe('today');
+    expect(normalizedOversizedStorage.customRange).toBeNull();
+  });
+
+  it('isolates shared deep-linked URLs from conflicting persisted UI state while restoring fallback on bare URLs', () => {
+    const conflictingFallback = {
+      activeTab: 'rhythm' as const,
+      filters: {
+        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+        timeRange: 'this_month' as const,
+        granularity: 'day' as const,
+        provider: 'anthropic',
+        status: 'failed' as const,
+        clientCategory: 'ide',
+        credential: 'cred-1',
+        authFile: 'auth.json',
+        searchQuery: 'persisted-query',
+      },
+      display: {
+        ...defaultDisplay,
+        metric: 'tokens' as const,
+        groupBy: 'provider' as const,
+        compare: true,
+        anatomyScope: 'net' as const,
+        tpsMode: 'include_ttft' as const,
+        perfDimension: 'provider' as const,
+        perfView: 'scatter' as const,
+        advancedOpen: true,
+        heatmapMetric: 'estimatedCost' as const,
+      },
+    };
+
+    // Shared URL with any analytics param decodes omitted URL-owned fields against fixed defaults.
+    const shared = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('model=gpt-4o'),
+      conflictingFallback
+    );
+    expect(shared.activeTab).toBe('insights');
+    expect(shared.filters).toEqual({
+      ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+      model: 'gpt-4o',
+    });
+    expect(shared.display).toEqual({
+      ...defaultDisplay,
+      advancedOpen: true,
+      heatmapMetric: 'estimatedCost',
+    });
+
+    // Bare URL restores the persisted fallback cleanly.
+    const bare = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams(''),
+      conflictingFallback
+    );
+    expect(bare.activeTab).toBe('rhythm');
+    expect(bare.filters.timeRange).toBe('this_month');
+    expect(bare.filters.provider).toBe('anthropic');
+    expect(bare.filters.status).toBe('failed');
+    expect(bare.display.metric).toBe('tokens');
+    expect(bare.display.compare).toBe(true);
   });
 });

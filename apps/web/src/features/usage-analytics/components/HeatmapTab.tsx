@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { IconInfo, IconX } from '@/components/ui/icons';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import { ChartCardSkeleton, MetricSummaryGridSkeleton } from '@/components/ui/Skeleton';
 import { UsageHeatmapChart } from '../charts/UsageHeatmapChart';
 import { heatmapMetricOptions, heatmapScaleOptions } from '../model/displayHelpers';
 import { buildUsageHeatmapSummaryCards } from '../model/presentation';
@@ -77,6 +78,30 @@ export function HeatmapTab({
       })),
     [t]
   );
+
+  const isInitialLoading = Boolean(
+    usage.loading && !usage.heatmapLoaded && !usage.error && !usage.isTransitioning
+  );
+
+  if (isInitialLoading) {
+    const loadingLabel = t('common.loading');
+    return (
+      <div className={styles.tabContent}>
+        <MetricSummaryGridSkeleton
+          count={4}
+          columns={4}
+          label={loadingLabel}
+          testId="heatmap-kpi-skeleton"
+        />
+        <ChartCardSkeleton
+          variant="matrix"
+          height={380}
+          label={loadingLabel}
+          testId="heatmap-chart-skeleton"
+        />
+      </div>
+    );
+  }
 
   return (
     <>
