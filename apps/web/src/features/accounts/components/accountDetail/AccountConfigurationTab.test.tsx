@@ -3,6 +3,7 @@ import { describe, expect, it, vi, type Mock } from 'vitest';
 import { Input } from '@/components/ui/Input';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
+import { DrawerEmptyBox } from '@/components/common/WorkspaceDrawer';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
 import type { AccountRow } from '@/features/accounts/model/accountRows';
 import type { UseAuthFileConfigurationEditorResult } from '@/features/authFiles/hooks/useAuthFileConfigurationEditor';
@@ -24,7 +25,8 @@ vi.mock('react-i18next', async (importOriginal) => {
   return {
     ...actual,
     useTranslation: () => ({
-      t: (key: string) => key,
+      t: (key: string, options?: { count?: number }) =>
+        key === 'oauth_model_alias.model_count' ? `${key}:${options?.count}` : key,
     }),
   };
 });
@@ -123,14 +125,15 @@ const makeEditor = (
 const renderTab = (
   row: AccountRow,
   editor: UseAuthFileConfigurationEditorResult,
-  onCopyText = vi.fn()
+  onCopyText = vi.fn(),
+  disableControls = false
 ): ReactTestRenderer => {
   let renderer!: ReactTestRenderer;
   act(() => {
     renderer = create(
       <AccountConfigurationTab
         row={row}
-        disableControls={false}
+        disableControls={disableControls}
         editor={editor}
         onCopyText={onCopyText}
       />
@@ -625,6 +628,19 @@ describe('AccountConfigurationTab', () => {
       mockAuthState.serverVersion = null;
     }
   });
+  it('shows the alias empty state and an add action', () => {
+    const renderer = renderTab(makeRow(), makeEditor('codex'));
+    const emptyBox = renderer.root
+      .findAllByType(DrawerEmptyBox)
+      .find((node) => node.props.children === 'accounts.config_model_aliases_empty');
+    expect(emptyBox).toBeDefined();
+    expect(readText(renderer.toJSON())).not.toContain('oauth_model_alias.model_count');
+    const addButton = renderer.root
+      .findAllByType('button')
+      .find((button) => button.props['aria-label'] === 'accounts.config_model_alias_add');
+    expect(addButton?.props.disabled).toBe(false);
+  });
+
   it('displays, adds, edits, and removes per-credential model aliases', () => {
     const draft = makeDraft({
       modelAliases: [
@@ -633,6 +649,8 @@ describe('AccountConfigurationTab', () => {
     });
     const editor = makeEditor('codex', draft);
     const renderer = renderTab(makeRow('codex'), editor);
+    expect(readText(renderer.toJSON())).toContain('oauth_model_alias.model_count:1');
+    expect(renderer.root.findAllByProps({ 'data-model-alias-row': 0 })).toHaveLength(1);
 
     const nameInputs = renderer.root
       .findAllByType(Input)
@@ -643,7 +661,13 @@ describe('AccountConfigurationTab', () => {
       .findAllByType(Input)
       .filter((input) => String(input.props.label ?? '').startsWith('accounts.config_model_alias_alias_label'));
     expect(aliasInputs[0].props.value).toBe('gpt-5');
+    const displayNameInput = renderer.root.findAllByType(Input).find(
+      (input) => input.props.label === 'accounts.config_model_alias_display_name_label'
+    );
+    expect(displayNameInput?.props.value).toBe('GPT-5');
     const checkboxes = renderer.root.findAllByType(SelectionCheckbox);
+    expect(checkboxes).toHaveLength(2);
+    expect(checkboxes[1].props.checked).toBe(true);
     expect(checkboxes[0].props.checked).toBe(true);
     act(() => checkboxes[0].props.onChange(false));
     expect(editor.updateField).toHaveBeenCalledWith('modelAliases', [
@@ -679,6 +703,43 @@ describe('AccountConfigurationTab', () => {
     act(() => removeButton!.props.onClick());
     expect(editor.updateField).toHaveBeenLastCalledWith('modelAliases', []);
   });
+
+  it.each(['read-only', 'disconnected', 'administratively disabled'] as const)(
+    'preserves alias control availability when %s',
+    (condition) => {
+      const editor = makeEditor(
+        'codex',
+        makeDraft({
+          modelAliases: [
+            { name: 'source', alias: 'alias', displayName: 'Display', fork: false, forceMapping: false },
+          ],
+        })
+      );
+      editor.sharedSourceReadOnly = condition === 'read-only';
+      const renderer = renderTab(
+        makeRow('codex', { disabled: condition === 'administratively disabled' }),
+        editor,
+        vi.fn(),
+        condition === 'disconnected'
+      );
+      const disabled = condition !== 'administratively disabled';
+      const inputs = renderer.root.findAllByType(Input).filter((input) =>
+        String(input.props.label ?? '').startsWith('accounts.config_model_alias_')
+      );
+      expect(inputs).toHaveLength(3);
+      expect(inputs.every((input) => input.props.disabled === disabled)).toBe(true);
+      const checkboxes = renderer.root.findAllByType(SelectionCheckbox);
+      expect(checkboxes).toHaveLength(2);
+      expect(checkboxes.every((checkbox) => checkbox.props.disabled === disabled)).toBe(true);
+      for (const label of ['accounts.config_model_alias_add', 'auth_files.model_alias_remove 1']) {
+        const button = renderer.root
+          .findAllByType('button')
+          .find((node) => node.props['aria-label'] === label);
+        expect(button).toBeDefined();
+        expect(button?.props.disabled).toBe(disabled);
+      }
+    }
+  );
 
 
   it('assigns distinct stable row keys to newly added model aliases', () => {
