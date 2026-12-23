@@ -582,9 +582,15 @@ if (args[0] === 'stop' || args[0] === 'start') {
   out(c.id);
 }
 if (args[0] === 'exec') {
-  const c = container(args[1]);
+  let execIdx = 1;
+  let execUser = '';
+  if (args[execIdx] === '--user' || args[execIdx] === '-u') {
+    execUser = args[execIdx + 1] || '';
+    execIdx += 2;
+  }
+  const c = container(args[execIdx]);
   if (!c || !c.running) refuse('Target container is not running');
-  const cmd = args.slice(2);
+  const cmd = args.slice(execIdx + 1);
   if (cmd[0] === 'wget') {
     if (cmd.includes('--spider')) refuse('HEAD/spider probe rejected; use GET');
     const url = cmd.at(-1);
@@ -626,10 +632,18 @@ if (args[0] === 'exec') {
     save(); exit(1);
   }
   if (cmd[0] === '/usr/local/bin/cpamp' && cmd[1] === 'upgrade' && cmd[2] === 'status') {
+    if (execUser !== '10002:10002') throw new Error('Expected --user 10002:10002 for upgrade status, got ' + (execUser || '<none>'));
     if (cmd[cmd.indexOf('--db-path') + 1] !== '/data/usage.sqlite') throw new Error('Unexpected status --db-path');
+    if (Array.isArray(s.statusFailureSequence) && s.statusFailureSequence.length > 0) {
+      const next = s.statusFailureSequence.length > 1 ? s.statusFailureSequence.shift() : s.statusFailureSequence[0];
+      save(); exit(next.code ?? 2, next.stdout || '', next.stderr || '');
+    }
     if (s.statusTransientFailures && s.statusTransientFailures > 0) {
       s.statusTransientFailures -= 1;
-      save(); exit(2);
+      save(); exit(2, '', s.statusFailureStderr || '');
+    }
+    if (s.statusAlwaysFailStderr) {
+      save(); exit(2, '', s.statusAlwaysFailStderr);
     }
     if (!s.operationStage) {
       out(cmd.includes('--json') ? JSON.stringify({ recorded: false }) : 'no upgrade operation recorded');
@@ -648,8 +662,9 @@ if (args[0] === 'exec') {
     out('stage: ' + s.operationStage + '\ndomains done: source_copy');
   }
   if (cmd[0] === '/usr/local/bin/cpamp' && cmd[1] === 'access' && cmd[2] === 'show') {
+    if (execUser !== '10002:10002') throw new Error('Expected --user 10002:10002 for access show, got ' + (execUser || '<none>'));
     if (cmd[cmd.indexOf('--db-path') + 1] !== '/data/usage.sqlite') throw new Error('Unexpected access show --db-path');
-    if (s.accessShowFails) refuse('Cannot read access configuration');
+    if (s.accessShowFails) refuse(typeof s.accessShowFails === 'string' ? s.accessShowFails : 'Cannot read access configuration');
     if (s.committedExternalCpaUrl) {
       out('Console control path: ' + (s.committedControlPath || '/cpamp') + '\nConfigured External CPA base (direct): ' + s.committedExternalCpaUrl);
     }
@@ -1715,6 +1730,111 @@ test('Readiness polls through startup delay, fails closed without auto-rollback 
   // /health 200 without stage: complete in upgrade status is refused.
   const forgedHealth = fixture(t, { forgedHealthOnly: true });
   assert.notEqual(forgedHealth.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
+});
+
+test('Diagnostic stderr is reported and bounded for upgrade status and access show failures', t => {
+  const hugeStderr = 'status-err-' + 'x'.repeat(5000) + '-tail-marker\n';
+  const failing = fixture(t, { forgedHealthOnly: true });
+  failing.change(s => { s.statusAlwaysFailStderr = hugeStderr; });
+  const failRes = failing.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(failRes.status, 0);
+  const expectedTruncated = 'status-err-' + 'x'.repeat(400 - 'status-err-'.length) + '...';
+  assert.ok(
+    failRes.stderr.includes(`Last upgrade status stderr (exit 2) in container ${targetID}: ${expectedTruncated}\n`),
+    `expected exact 400-char truncated stderr, got:\n${failRes.stderr}`
+  );
+  assert.equal(failRes.stderr.includes('tail-marker'), false);
+
+  // Control characters and whitespace are sanitized in captured diagnostic stderr.
+  const ctrlFx = fixture(t, { forgedHealthOnly: true });
+  ctrlFx.change(s => {
+    s.statusAlwaysFailStderr = '  \x1b[31merr\x07\x0b\x0c\x1fline1\r\n\t  line2\x7f  \n';
+  });
+  const ctrlRes = ctrlFx.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(ctrlRes.status, 0);
+  assert.ok(
+    ctrlRes.stderr.includes(`Last upgrade status stderr (exit 2) in container ${targetID}: [31merrline1 line2\n`),
+    `expected sanitized stderr line, got:\n${ctrlRes.stderr}`
+  );
+  assert.equal(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(ctrlRes.stderr), false);
+
+  // Direct unit check of trim_diagnostic_stderr covering NUL bytes, control chars, and >400-char truncation.
+  const scriptSrc = readFileSync(script, 'utf8');
+  const trimFnMatch = scriptSrc.match(/^trim_diagnostic_stderr\(\) \{[\s\S]*?^\}/m);
+  assert.ok(trimFnMatch, 'trim_diagnostic_stderr definition should exist in upgrade-cpamp-v2.sh');
+  const trimDir = mkdtempSync(join(tmpdir(), 'cpamp-trim-diag-'));
+  t.after(() => rmSync(trimDir, { recursive: true, force: true }));
+  const ctrlFile = join(trimDir, 'ctrl.err');
+  writeFileSync(ctrlFile, Buffer.from('  \x1b[31merr\x00\x07\x0b\x0c\x1fline1\r\n\t  line2\x7f  \n'));
+  const trimCtrl = spawnSync('/bin/bash', ['-c', `${trimFnMatch[0]}\ntrim_diagnostic_stderr "$1"`, '_', ctrlFile], { encoding: 'utf8' });
+  assert.equal(trimCtrl.status, 0, trimCtrl.stderr);
+  assert.equal(trimCtrl.stdout, '[31merrline1 line2');
+  const longFile = join(trimDir, 'long.err');
+  writeFileSync(longFile, 'p'.repeat(450) + '\n');
+  const trimLong = spawnSync('/bin/bash', ['-c', `${trimFnMatch[0]}\ntrim_diagnostic_stderr "$1"`, '_', longFile], { encoding: 'utf8' });
+  assert.equal(trimLong.status, 0, trimLong.stderr);
+  assert.equal(trimLong.stdout, 'p'.repeat(400) + '...');
+
+  // A subsequent exit-0 status poll clears stale stderr from an earlier transient failure.
+  const cleared = fixture(t, { forgedHealthOnly: true });
+  cleared.change(s => {
+    s.statusTransientFailures = 1;
+    s.statusFailureStderr = 'stale-transient-status-err\n';
+  });
+  const clearedRes = cleared.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(clearedRes.status, 0);
+  assert.equal(clearedRes.stderr.includes('stale-transient-status-err'), false);
+
+  // A later failing poll with empty stderr clears stale stderr from an earlier failing poll
+  // instead of mispairing the newer exit code with the earlier stderr.
+  const emptyAfterErr = fixture(t, { forgedHealthOnly: true });
+  emptyAfterErr.change(s => {
+    s.statusFailureSequence = [
+      { code: 2, stderr: 'earlier-poll-stderr\n' },
+      { code: 3, stderr: '' },
+    ];
+  });
+  const emptyAfterErrRes = emptyAfterErr.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(emptyAfterErrRes.status, 0);
+  assert.equal(emptyAfterErrRes.stderr.includes('earlier-poll-stderr'), false);
+  assert.match(emptyAfterErrRes.stderr, new RegExp(`Last upgrade status exited with status 3 in container ${targetID} \\(no stderr output\\)`));
+
+  // When mktemp fails during diagnostic capture, stderr goes directly to FD 2 and the
+  // timeout summary omits the misleading "(no stderr output)" suffix.
+  const realMktemp = spawnSync('/bin/sh', ['-c', 'command -v mktemp'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(realMktemp, 'mktemp executable should exist on PATH');
+  const mktempFallback = fixture(t, { forgedHealthOnly: true });
+  writeFileSync(
+    join(mktempFallback.root, 'executables', 'mktemp'),
+    `#!/bin/sh\nif [ "$#" -eq 0 ]; then exit 1; fi\nexec '${realMktemp.replace(/'/g, "'\\''")}' "$@"\n`,
+    { mode: 0o700 }
+  );
+  mktempFallback.change(s => {
+    s.statusFailureSequence = [{ code: 4, stderr: 'direct-fd2-stderr\n' }];
+  });
+  const mktempFallbackRes = mktempFallback.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(mktempFallbackRes.status, 0);
+  assert.ok(mktempFallbackRes.stderr.includes('direct-fd2-stderr'), `expected direct FD 2 stderr, got:\n${mktempFallbackRes.stderr}`);
+  assert.ok(
+    mktempFallbackRes.stderr.includes(`Last upgrade status exited with status 4 in container ${targetID}\n`),
+    `expected timeout summary without "(no stderr output)", got:\n${mktempFallbackRes.stderr}`
+  );
+  assert.equal(mktempFallbackRes.stderr.includes('(no stderr output)'), false);
+
+  // Handoff deployed check propagates upgrade status stderr.
+  const handoffFx = fixture(t);
+  handoffFx.change(s => { s.allowSingleBindMode = true; s.composeID = '9'.repeat(64); });
+  const hostDir = join(handoffFx.root, 'v2-data');
+  mkdirSync(hostDir, { mode: 0o755 });
+  succeeded(handoffFx.invoke(['--target-data-dir', hostDir, '--confirm', '--authorize-cpa-stop-import'], true));
+  handoffFx.change(s => {
+    s.operationStage = 'complete';
+    s.committedControlPath = '/cpamp-ops';
+    s.statusAlwaysFailStderr = 'handoff-db-unreadable\n';
+  });
+  const handoffFail = handoffFx.invoke(['--handoff-compose', '--confirm']);
+  assert.notEqual(handoffFail.status, 0);
+  assert.match(handoffFail.stderr, /Failed to inspect upgrade status before Compose handoff \(exit 2\): handoff-db-unreadable/);
 });
 
 test('Validated --public-origin and CPAMP_PUBLIC_ORIGIN bind target env, manifest and URLs; malformed origins fail before effects', t => {
@@ -3580,6 +3700,9 @@ test('Checkpointed Compose handoff resumes and rolls back cleanly from every bou
       const result = fx.invoke(['--handoff-compose', '--confirm']);
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /Cannot verify CPA/);
+      if (fault.accessShowFails) {
+        assert.match(result.stderr, /access show failed in container .*: Cannot read access configuration/);
+      }
       assert.equal(fx.get().containers.target.running, true);
       fx.change(s => { delete s.accessShowFails; delete s.committedExternalCpaUrl; });
     }
