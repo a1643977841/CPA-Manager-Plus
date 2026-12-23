@@ -20,6 +20,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/coverageincomplete"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
@@ -4209,5 +4210,100 @@ func TestRepositoryDeleteBatchScaleLinearTenThousandRows(t *testing.T) {
 	}
 	if _, locked, err := repo.MaintenanceLock(ctx); err != nil || locked {
 		t.Fatalf("maintenance lock after 10k completion: locked=%v err=%v, want false/nil", locked, err)
+	}
+}
+
+func TestRepositoryDeferredHistoricalBackfillGate(t *testing.T) {
+	ctx := context.Background()
+	db := openArchiveTestDB(t)
+	if _, err := usageevent.New(db).InsertBatch(ctx, archiveTestEvents()); err != nil {
+		t.Fatalf("insert usage events: %v", err)
+	}
+
+	repo := New(db)
+	backfillRepo := upgradebackfill.New(db)
+
+	seedPendingBackfill := func(status model.UpgradeBackfillStatus) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin backfill seed tx: %v", err)
+		}
+		rec := model.UpgradeHistoricalBackfill{
+			Status:               status,
+			SourcePath:           "/legacy/usage.sqlite",
+			SourceDBSHA256:       strings.Repeat("a", 64),
+			SourceFingerprint:    strings.Repeat("b", 64),
+			HotWindowMS:          7 * 24 * 60 * 60 * 1000,
+			HotCutoffTimestampMS: 1_500,
+			SourceMinEventID:     1,
+			SourceMaxEventID:     2,
+			TotalSourceEvents:    2,
+			HotCopiedEvents:      1,
+			UpdatedAtMS:          5_000,
+		}
+		if status == model.UpgradeBackfillStatusCompleted {
+			completedAt := int64(6_000)
+			verifiedAt := int64(5_900)
+			rec.CompletedAtMS = &completedAt
+			rec.VerifiedAtMS = &verifiedAt
+		}
+		if err := backfillRepo.InitTx(ctx, tx, rec); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("InitTx: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit backfill seed: %v", err)
+		}
+	}
+
+	// Non-completed backfill statuses block CreateRun and CreateRetentionRun.
+	for _, status := range []model.UpgradeBackfillStatus{
+		model.UpgradeBackfillStatusPending,
+		model.UpgradeBackfillStatusRunning,
+		model.UpgradeBackfillStatusPaused,
+		model.UpgradeBackfillStatusVerifying,
+		model.UpgradeBackfillStatusFailed,
+	} {
+		seedPendingBackfill(status)
+		if _, err := repo.CreateRun(ctx, "manual-blocked", 2_500, 10_000); !errors.Is(err, ErrHistoricalBackfillPending) {
+			t.Fatalf("CreateRun(%s) = %v, want ErrHistoricalBackfillPending", status, err)
+		}
+		if _, err := repo.CreateRetentionRun(ctx, "retention-blocked", 2_500, 10_000); !errors.Is(err, ErrHistoricalBackfillPending) {
+			t.Fatalf("CreateRetentionRun(%s) = %v, want ErrHistoricalBackfillPending", status, err)
+		}
+	}
+
+	// Completing backfill lifts the gate so a run can be created.
+	seedPendingBackfill(model.UpgradeBackfillStatusCompleted)
+	run, err := repo.CreateRun(ctx, "manual-allowed", 2_500, 10_000)
+	if err != nil {
+		t.Fatalf("CreateRun after backfill completion: %v", err)
+	}
+
+	// Re-introducing a pending backfill blocks stage transition / resume / recovery / delete entry points.
+	seedPendingBackfill(model.UpgradeBackfillStatusRunning)
+	if _, _, err := repo.RequestStage(ctx, run.ID, StatusArchiving, 10_001); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("RequestStage while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+	if err := repo.RecoverRequestedStages(ctx); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("RecoverRequestedStages while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+	if _, err := repo.BeginArchive(ctx, run.ID, 10_002); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("BeginArchive while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+	if _, err := repo.BeginVerification(ctx, run.ID, 10_003); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("BeginVerification while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+	if _, err := repo.BeginDelete(ctx, run.ID, 10_004); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("BeginDelete while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+	if _, err := repo.DeleteBatch(ctx, run.ID, 100, 10_005, archiveTestFileVerifier); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("DeleteBatch while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+
+	// Once completed again, BeginArchive proceeds cleanly.
+	seedPendingBackfill(model.UpgradeBackfillStatusCompleted)
+	if _, err := repo.BeginArchive(ctx, run.ID, 10_010); err != nil {
+		t.Fatalf("BeginArchive after backfill completion: %v", err)
 	}
 }

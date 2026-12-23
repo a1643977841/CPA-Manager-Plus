@@ -22,7 +22,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -107,9 +109,12 @@ var refusalCodes = []upgradeservice.UpgradeErrorCode{
 	upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceLockUnavailable),
 	upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceAlreadyV2),
 	upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceVersionUndeclared),
+	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDeferredSourceWALNonEmpty),
+	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDeferredArchivePresent),
+	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDeferredMigrationInProgress),
+	upgradeservice.UpgradeErrorCode(upgradeservice.CodeHistoryModeBackupConflict),
 	upgradeservice.UpgradeErrorV2Running,
 	upgradeservice.UpgradeErrorTargetLocked,
-	// The recorded copy-in or the reconciliation is a decision about what the
 	// store holds and which days it can never complete again.
 	upgradeservice.UpgradeErrorReconcileMismatch,
 	upgradeservice.UpgradeErrorReconcileTargetIncomplete,
@@ -246,10 +251,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 func writeUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage: cpamp upgrade <subcommand>")
 	_, _ = fmt.Fprintln(w, "  worker [--check | --restart-parent]    serve the authenticated Linux upgrade Unix socket")
-	_, _ = fmt.Fprintln(w, "  preflight --legacy <dir> [--cpa-dir <dir>] [--source-version <vX.Y.Z>] [--target-dir DIR] [--scratch-dir DIR] [--json]")
+	_, _ = fmt.Fprintln(w, "  preflight --legacy <dir> [--cpa-dir <dir>] [--source-version <vX.Y.Z>] [--target-dir DIR] [--history-mode full|deferred] [--hot-window 7d] [--scratch-dir DIR] [--json]")
 	_, _ = fmt.Fprintln(w, "                                      inspect a stopped 1.x source; writes nothing")
 	_, _ = fmt.Fprintln(w, "                                      --target-dir is required when the Manager database path cannot be derived")
-	_, _ = fmt.Fprintln(w, "  run --legacy <dir> [--cpa-dir <dir>] [--source-version <vX.Y.Z>] [--target <dir>] [--bundle <dir>] [--scratch-dir DIR] [--json]")
+	_, _ = fmt.Fprintln(w, "  run --legacy <dir> [--cpa-dir <dir>] [--source-version <vX.Y.Z>] [--target <dir>] [--bundle <dir>] [--history-mode full|deferred] [--hot-window 7d] [--scratch-dir DIR] [--json]")
 	_, _ = fmt.Fprintln(w, "                                      back up and copy a stopped 1.x source into the v2 data root")
 	_, _ = fmt.Fprintln(w, "  reconcile --legacy <dir> [--cpa-dir <dir>] [--source-version <vX.Y.Z>] [--target <dir>] [--bundle <dir>] [--scratch-dir DIR] [--json]")
 	_, _ = fmt.Fprintln(w, "            [--acknowledge <YYYY-MM-DD>]... [--acknowledge-parity-gaps]")
@@ -289,12 +294,27 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	bundle := flags.String("bundle", "", "backup destination when placed outside <target-dir>/upgrade-backup")
 	backup := flags.String("backup", "", "alias for --bundle")
 	scratchDir := flags.String("scratch-dir", "", "directory for the transient snapshot copy; defaults to the OS temporary directory")
+	historyModeFlag := flags.String("history-mode", string(model.UpgradeHistoryModeFull), "history copy mode: full (default) or deferred")
+	hotWindowFlag := flags.String("hot-window", "7d", "recent window copied synchronously in deferred mode (e.g. 7d, 24h, 0d, 0s)")
 	asJSON := flags.Bool("json", false, "print the report as JSON")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || strings.TrimSpace(*legacy) == "" {
 		return fmt.Errorf("%w: --legacy <dir> is required and no positional arguments are accepted", ErrUsage)
+	}
+	historyMode, err := parseHistoryModeFlag(*historyModeFlag)
+	if err != nil {
+		return err
+	}
+	hotWindowExplicit := flagWasSet(flags, "hot-window")
+	if hotWindowExplicit && historyMode == model.UpgradeHistoryModeFull {
+		return fmt.Errorf("%w: --hot-window is only valid with --history-mode=%s",
+			ErrUsage, model.UpgradeHistoryModeDeferred)
+	}
+	hotWindow, hotWindowSet, err := parseHotWindowFlag(*hotWindowFlag, hotWindowExplicit)
+	if err != nil {
+		return err
 	}
 	bundleDir, err := resolveOptionalBundleFlag(*bundle, *backup)
 	if err != nil {
@@ -319,6 +339,9 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		BundleDir:       bundleDir,
 		ScratchDir:      *scratchDir,
 		AvailableBytes:  availableBytesForCLI,
+		HistoryMode:     historyMode,
+		HotWindow:       hotWindow,
+		HotWindowSet:    hotWindowSet,
 	})
 	if err != nil {
 		return err
@@ -373,7 +396,8 @@ type statusOutput struct {
 	// Reason is the typed explanation an admission attaches to a stage that
 	// restricts the surface, so the console can show why the normal surfaces are
 	// closed instead of reading a generic stage.
-	Reason string `json:"reason,omitempty"`
+	Reason             string                              `json:"reason,omitempty"`
+	HistoricalBackfill *model.HistoricalBackfillStatusView `json:"historicalBackfill,omitempty"`
 }
 
 func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -437,15 +461,23 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	// than as raw SQL or a malformed row. Retry covers open -> read -> close so
 	// an immutable direct-open change detected on Close is retried cleanly.
 	var (
-		operation model.UpgradeOperation
-		found     bool
-		readErr   error
+		operation     model.UpgradeOperation
+		found         bool
+		backfill      model.UpgradeHistoricalBackfill
+		backfillFound bool
+		readErr       error
 	)
 	err = withStatusSnapshot(ctx, path, *scratchDir, func(snapshot *upgradeservice.Snapshot) error {
 		operation = model.UpgradeOperation{}
 		found = false
+		backfill = model.UpgradeHistoricalBackfill{}
+		backfillFound = false
 		readErr = nil
 		operation, found, readErr = upgradeservice.ReadRecordFrom(ctx, snapshot.DB())
+		if readErr != nil {
+			return readErr
+		}
+		backfill, backfillFound, readErr = upgradeservice.ReadBackfillFrom(ctx, snapshot.DB())
 		return readErr
 	})
 	if err != nil {
@@ -471,6 +503,10 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		// The same derivation the startup admission uses, so the console reason
 		// and the log reason can never disagree about one row.
 		output.Reason = string(legacypreflight.ReasonForStage(operation.Stage))
+	}
+	if backfillFound {
+		view := backfill.ToStatusView()
+		output.HistoricalBackfill = &view
 	}
 	if *asJSON {
 		return json.NewEncoder(stdout).Encode(output)
@@ -515,24 +551,33 @@ func runMigrate(ctx context.Context, args []string, stdout, stderr io.Writer) (e
 func writeStatusSummary(w io.Writer, output statusOutput) {
 	if !output.Recorded || output.Operation == nil {
 		_, _ = fmt.Fprintln(w, "no upgrade operation recorded")
-		return
+	} else {
+		operation := output.Operation
+		_, _ = fmt.Fprintf(w, "stage: %s\n", operation.Stage)
+		if output.Reason != "" {
+			_, _ = fmt.Fprintf(w, "reason: %s\n", output.Reason)
+		}
+		_, _ = fmt.Fprintf(w, "domains done: %s\n", strings.Join(operation.DomainsDone, ","))
+		if operation.SourceKind != "" {
+			_, _ = fmt.Fprintf(w, "source kind: %s\n", operation.SourceKind)
+		}
+		if operation.SourceVersion != "" {
+			_, _ = fmt.Fprintf(w, "source version: %s\n", operation.SourceVersion)
+		}
+		if operation.ErrorCode != "" {
+			_, _ = fmt.Fprintf(w, "error: %s\n", operation.ErrorCode)
+		}
+		_, _ = fmt.Fprintf(w, "updated at ms: %d\n", operation.UpdatedAtMS)
 	}
-	operation := output.Operation
-	_, _ = fmt.Fprintf(w, "stage: %s\n", operation.Stage)
-	if output.Reason != "" {
-		_, _ = fmt.Fprintf(w, "reason: %s\n", output.Reason)
+	if output.HistoricalBackfill != nil {
+		bf := output.HistoricalBackfill
+		_, _ = fmt.Fprintf(w, "historical backfill: %s (%d/%d, %.1f%%)\n",
+			bf.Status, bf.CopiedEvents, bf.TotalEvents, bf.Percent)
+		_, _ = fmt.Fprintf(w, "historical backfill hot cutoff ms: %d\n", bf.HotCutoffTimestampMS)
+		if bf.LastError != "" {
+			_, _ = fmt.Fprintf(w, "historical backfill error: %s\n", bf.LastError)
+		}
 	}
-	_, _ = fmt.Fprintf(w, "domains done: %s\n", strings.Join(operation.DomainsDone, ","))
-	if operation.SourceKind != "" {
-		_, _ = fmt.Fprintf(w, "source kind: %s\n", operation.SourceKind)
-	}
-	if operation.SourceVersion != "" {
-		_, _ = fmt.Fprintf(w, "source version: %s\n", operation.SourceVersion)
-	}
-	if operation.ErrorCode != "" {
-		_, _ = fmt.Fprintf(w, "error: %s\n", operation.ErrorCode)
-	}
-	_, _ = fmt.Fprintf(w, "updated at ms: %d\n", operation.UpdatedAtMS)
 }
 
 // runCopyIn backs up a stopped 1.x source and copies it into the v2 data root.
@@ -549,12 +594,27 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 	bundle := flags.String("bundle", "", "backup destination; defaults to <target>/upgrade-backup")
 	backup := flags.String("backup", "", "alias for --bundle: backup destination")
 	scratchDir := flags.String("scratch-dir", "", "directory for the transient preflight snapshot; defaults to the OS temporary directory")
+	historyModeFlag := flags.String("history-mode", string(model.UpgradeHistoryModeFull), "history copy mode: full (default) or deferred")
+	hotWindowFlag := flags.String("hot-window", "7d", "recent window copied synchronously in deferred mode (e.g. 7d, 24h, 0d, 0s)")
 	asJSON := flags.Bool("json", false, "print the preflight report and the copy-in result as JSON")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || strings.TrimSpace(*legacy) == "" {
 		return fmt.Errorf("%w: --legacy <dir> is required and no positional arguments are accepted", ErrUsage)
+	}
+	historyMode, err := parseHistoryModeFlag(*historyModeFlag)
+	if err != nil {
+		return err
+	}
+	hotWindowExplicit := flagWasSet(flags, "hot-window")
+	if hotWindowExplicit && historyMode == model.UpgradeHistoryModeFull {
+		return fmt.Errorf("%w: --hot-window is only valid with --history-mode=%s",
+			ErrUsage, model.UpgradeHistoryModeDeferred)
+	}
+	hotWindow, hotWindowSet, err := parseHotWindowFlag(*hotWindowFlag, hotWindowExplicit)
+	if err != nil {
+		return err
 	}
 	targetRoot, err := resolveTargetRoot(*target)
 	if err != nil {
@@ -603,6 +663,9 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 		BundleDir:       bundleDir,
 		ScratchDir:      *scratchDir,
 		AvailableBytes:  availableBytesForCLI,
+		HistoryMode:     historyMode,
+		HotWindow:       hotWindow,
+		HotWindowSet:    hotWindowSet,
 	})
 	if err != nil {
 		return refuseTyped(stderr, err)
@@ -650,6 +713,9 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 		BundleDir:       bundleDir,
 		ScratchDir:      *scratchDir,
 		Lock:            lock,
+		HistoryMode:     historyMode,
+		HotWindow:       hotWindow,
+		HotWindowSet:    hotWindowSet,
 	})
 	if err != nil {
 		return refuseTyped(stderr, err)
@@ -783,6 +849,10 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err := upgradeservice.RequireActionStageWithBackup(ctx, upgradeservice.TargetDatabasePath(targetRoot), *scratchDir, legacyRoot, bundleDir, "reconcile", nil); err != nil {
 		return fail(err)
 	}
+	reconcileHistoryMode, err := reconcilePreflightHistoryMode(ctx, targetRoot, *scratchDir)
+	if err != nil {
+		return fail(err)
+	}
 	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
 		LegacyRoot:           legacyRoot,
 		CPADir:               strings.TrimSpace(*cpaDir),
@@ -791,6 +861,7 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		BundleDir:            bundleDir,
 		ScratchDir:           *scratchDir,
 		AvailableBytes:       availableBytesForCLI,
+		HistoryMode:          reconcileHistoryMode,
 		ReconcileTargetReady: true,
 	})
 	if err != nil {
@@ -1143,4 +1214,77 @@ func targetRootFromFlagArgs(args []string) string {
 		return ""
 	}
 	return root
+}
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+func parseHistoryModeFlag(raw string) (model.UpgradeHistoryMode, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" || trimmed == string(model.UpgradeHistoryModeFull) {
+		return model.UpgradeHistoryModeFull, nil
+	}
+	if trimmed == string(model.UpgradeHistoryModeDeferred) {
+		return model.UpgradeHistoryModeDeferred, nil
+	}
+	return "", fmt.Errorf("%w: --history-mode must be %q or %q (got %q)",
+		ErrUsage, model.UpgradeHistoryModeFull, model.UpgradeHistoryModeDeferred, raw)
+}
+
+// parseHotWindowFlag parses Go duration syntax (e.g. "0s", "24h", "168h") and
+// day-suffix shorthand ("0d", "7d", "30d"). When explicitlySet is false, it
+// leaves HotWindowSet=false so the upgrade service applies DefaultDeferredHotWindow.
+func parseHotWindowFlag(raw string, explicitlySet bool) (time.Duration, bool, error) {
+	if !explicitlySet {
+		return 0, false, nil
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return 0, false, fmt.Errorf("%w: --hot-window must not be empty", ErrUsage)
+	}
+	if strings.HasSuffix(trimmed, "d") {
+		daysStr := strings.TrimSuffix(trimmed, "d")
+		days, err := strconv.ParseInt(daysStr, 10, 64)
+		if err != nil || days < 0 {
+			return 0, false, fmt.Errorf("%w: invalid --hot-window %q", ErrUsage, raw)
+		}
+		const maxDurationDays = int64((1<<63 - 1) / int64(24*time.Hour))
+		if days > maxDurationDays {
+			return 0, false, fmt.Errorf("%w: --hot-window %q overflows duration", ErrUsage, raw)
+		}
+		return time.Duration(days) * 24 * time.Hour, true, nil
+	}
+	duration, err := time.ParseDuration(trimmed)
+	if err != nil || duration < 0 {
+		return 0, false, fmt.Errorf("%w: invalid --hot-window %q", ErrUsage, raw)
+	}
+	return duration, true, nil
+}
+
+func reconcilePreflightHistoryMode(ctx context.Context, targetRoot, scratchDir string) (model.UpgradeHistoryMode, error) {
+	targetDBPath := upgradeservice.TargetDatabasePath(targetRoot)
+	if _, err := os.Lstat(targetDBPath); err != nil {
+		if os.IsNotExist(err) {
+			return model.UpgradeHistoryModeFull, nil
+		}
+		return "", err
+	}
+	_, found, err := upgradeservice.ReadBackfillFromSnapshot(ctx, targetDBPath, scratchDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return model.UpgradeHistoryModeFull, nil
+		}
+		return "", err
+	}
+	if found {
+		return model.UpgradeHistoryModeDeferred, nil
+	}
+	return model.UpgradeHistoryModeFull, nil
 }

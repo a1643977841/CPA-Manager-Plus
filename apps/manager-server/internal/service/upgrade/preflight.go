@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/setting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
@@ -37,6 +38,7 @@ const (
 	CheckDisk              = "disk"
 	CheckCPAClassification = "cpa_classification"
 	CheckParity            = "parity"
+	CheckHistoryMode       = "history_mode"
 )
 
 // Check statuses. Only StatusBlocked contributes to Report.Blocked.
@@ -96,6 +98,31 @@ const (
 	// environment key would override the copied key. The default data root is
 	// refused; an explicit --target states the layout.
 	CodeTargetLayoutMismatch = "upgrade_target_layout_mismatch"
+	// CodeDeferredSourceWALNonEmpty means a deferred-mode source carries a
+	// non-empty WAL or rollback journal, which must be checkpointed before
+	// deferred cutover (or handled via --history-mode=full).
+	CodeDeferredSourceWALNonEmpty = "upgrade_deferred_source_wal_non_empty"
+	// CodeDeferredArchivePresent means the v1 source contains usage archive rows
+	// (usage_archive_runs, usage_archive_segments, usage_archive_event_refs, or
+	// usage_archive_deleted_coverage_daily), which require --history-mode=full.
+	CodeDeferredArchivePresent = "upgrade_deferred_archive_present"
+	// CodeDeferredMigrationInProgress means usage_cache_accounting_v2 is in
+	// applying or clearing state on the stopped v1 source.
+	CodeDeferredMigrationInProgress = "upgrade_deferred_migration_in_progress"
+	// CodeHistoryModeBackupConflict means an existing backup directory contains
+	// a manifest format belonging to the other history mode (manifest.json vs
+	// thin-reference-manifest.json) or both manifests together.
+	CodeHistoryModeBackupConflict = "upgrade_history_mode_backup_conflict"
+)
+
+const (
+	// DefaultDeferredHotWindow is the default recent window copied synchronously
+	// during a deferred upgrade cutover when HotWindow is unset.
+	DefaultDeferredHotWindow = 7 * 24 * time.Hour
+	// DeferredModeSuggestionBytes is the source size threshold (512 MiB) above
+	// which full-mode preflight emits a non-blocking informational check
+	// suggesting --history-mode=deferred.
+	DeferredModeSuggestionBytes int64 = 512 * 1024 * 1024
 )
 
 // parityInspectionFailedDetail is the fixed report text for a parity check that
@@ -186,6 +213,15 @@ type Options struct {
 	// sourceBytes on TargetDir, so Preflight's disk check only requires 0.2x
 	// WAL/mark headroom on TargetDir while verifying 1.0x sourceBytes on scratch.
 	ReconcileTargetReady bool
+	// HistoryMode selects synchronous full copy-in ("full", default) or
+	// deferred historical backfill ("deferred").
+	HistoryMode model.UpgradeHistoryMode
+	// HotWindow sets the recent window copied synchronously during a deferred
+	// upgrade cutover. When zero and HotWindowSet is false, deferred mode uses
+	// DefaultDeferredHotWindow (7d). Set HotWindowSet=true with HotWindow=0 to
+	// request a pure cold backfill (0d hot window).
+	HotWindow    time.Duration
+	HotWindowSet bool
 	// checkpoint is a package-private synchronous test seam. Production never
 	// sets it; every returned error aborts the copy-in at that phase.
 	checkpoint func(phase string) error
@@ -214,6 +250,25 @@ func (o Options) observed(event string) {
 	if o.observe != nil {
 		o.observe(event)
 	}
+}
+
+func (o Options) effectiveHistoryMode() (model.UpgradeHistoryMode, error) {
+	mode := o.HistoryMode.Effective()
+	if !mode.Valid() {
+		return "", fmt.Errorf("%w: unsupported history mode %q (expected %q or %q)",
+			ErrUsage, o.HistoryMode, model.UpgradeHistoryModeFull, model.UpgradeHistoryModeDeferred)
+	}
+	return mode, nil
+}
+
+func (o Options) effectiveHotWindow() (time.Duration, error) {
+	if o.HotWindow < 0 {
+		return 0, fmt.Errorf("%w: hot window must not be negative (got %s)", ErrUsage, o.HotWindow)
+	}
+	if o.HotWindow == 0 && !o.HotWindowSet {
+		return DefaultDeferredHotWindow, nil
+	}
+	return o.HotWindow, nil
 }
 
 // Check is one preflight observation. Detail is free text for the operator and
@@ -288,6 +343,14 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 	// rule to an empty list that accepts everything.
 	if _, err := newVersionLadder(pinnedSourceVersion()); err != nil {
 		return Report{}, fmt.Errorf("upgrade preflight: %w", err)
+	}
+	historyMode, err := options.effectiveHistoryMode()
+	if err != nil {
+		return Report{}, err
+	}
+	hotWindow, err := options.effectiveHotWindow()
+	if err != nil {
+		return Report{}, err
 	}
 	report := Report{
 		SourceKind:    SourceKindUnknown,
@@ -596,6 +659,17 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		report.Checks = append(report.Checks, Check{
 			Name: CheckParity, Status: StatusSkipped, Detail: "source database was not readable",
 		})
+	} else if historyMode == model.UpgradeHistoryModeDeferred {
+		report.ParityGaps = ParityGaps{
+			Applicable:    false,
+			Reason:        "deferred history mode requires empty archive tables and skips archived-source parity gap detection",
+			AffectedDates: []string{},
+		}
+		report.Checks = append(report.Checks, Check{
+			Name:   CheckParity,
+			Status: StatusNotApplicable,
+			Detail: "parity not applicable: " + report.ParityGaps.Reason,
+		})
 	} else {
 		options.observed(observationParity)
 		gaps, parityErr := detectParityGaps(ctx, snapshot.DB(), schema)
@@ -633,6 +707,48 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		}
 	}
 
+	// 7. History mode compatibility and deferred-mode fail-closed guards.
+	// In full mode on smaller sources with no backup-format conflict, this check
+	// is omitted so the 6-check full-mode report shape stays unchanged.
+	effectiveBundleForMode := bundleDir
+	if effectiveBundleForMode == "" && targetDir != "" {
+		effectiveBundleForMode = DefaultBundleDirectory(targetDir)
+	}
+	var snapshotDB *sql.DB
+	if readable && snapshot != nil {
+		snapshotDB = snapshot.DB()
+	}
+	if modeCheck, modeCodes, includeModeCheck, modeErr := evaluateHistoryModePreflight(
+		ctx,
+		historyMode,
+		hotWindow,
+		databasePath,
+		effectiveBundleForMode,
+		fenced,
+		databaseMissing,
+		readable,
+		fingerprintErr == nil,
+		before.Bytes,
+		snapshotDB,
+		schema,
+	); modeErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Report{}, ctxErr
+		}
+		report.Checks = append(report.Checks, Check{
+			Name:   CheckHistoryMode,
+			Status: StatusBlocked,
+			Code:   CodeSourceUnreadable,
+			Detail: fmt.Sprintf("history mode inspection failed: %v", modeErr),
+		})
+		block(CodeSourceUnreadable)
+	} else if includeModeCheck {
+		report.Checks = append(report.Checks, modeCheck)
+		for _, code := range modeCodes {
+			block(code)
+		}
+	}
+
 	if closeErr := closeSnapshot(); closeErr != nil && afterFingerprintErr == nil {
 		if errors.Is(closeErr, ErrSourceChanged) {
 			for i := range report.Checks {
@@ -649,6 +765,12 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 					report.Checks[i].Status = StatusSkipped
 					report.Checks[i].Code = ""
 					report.Checks[i].Detail = "source database was not readable"
+				case CheckHistoryMode:
+					if historyMode == model.UpgradeHistoryModeDeferred && report.Checks[i].Status == StatusPass {
+						report.Checks[i].Status = StatusSkipped
+						report.Checks[i].Code = ""
+						report.Checks[i].Detail = "source database was not readable"
+					}
 				}
 			}
 			report.ParityGaps = ParityGaps{}
@@ -1305,4 +1427,246 @@ func rootCause(err error) string {
 		text = text[index+2:]
 	}
 	return text
+}
+
+// deferredArchiveEmptyTables lists every usage archive table that must contain
+// zero rows before a deferred cutover is admitted.
+var deferredArchiveEmptyTables = []string{
+	"usage_archive_runs",
+	"usage_archive_segments",
+	"usage_archive_event_refs",
+	"usage_archive_deleted_coverage_daily",
+}
+
+func evaluateHistoryModePreflight(
+	ctx context.Context,
+	mode model.UpgradeHistoryMode,
+	hotWindow time.Duration,
+	databasePath string,
+	bundleDir string,
+	fenced bool,
+	databaseMissing bool,
+	readable bool,
+	fingerprintOK bool,
+	sourceBytes int64,
+	sourceDB *sql.DB,
+	schema sourceSchema,
+) (Check, []string, bool, error) {
+	var (
+		blockedCodes []string
+		reasons      []string
+	)
+	addBlock := func(code, detail string) {
+		if code != "" {
+			found := false
+			for _, existing := range blockedCodes {
+				if existing == code {
+					found = true
+					break
+				}
+			}
+			if !found {
+				blockedCodes = append(blockedCodes, code)
+			}
+		}
+		if strings.TrimSpace(detail) != "" {
+			reasons = append(reasons, detail)
+		}
+	}
+
+	if strings.TrimSpace(bundleDir) != "" {
+		if code, detail, err := checkBundleModeCompatibility(bundleDir, mode); err != nil {
+			return Check{}, nil, false, err
+		} else if code != "" {
+			addBlock(code, detail)
+		}
+	}
+
+	if mode == model.UpgradeHistoryModeFull {
+		if len(blockedCodes) > 0 {
+			return Check{
+				Name:   CheckHistoryMode,
+				Status: StatusBlocked,
+				Code:   blockedCodes[0],
+				Detail: strings.Join(reasons, "; "),
+			}, blockedCodes, true, nil
+		}
+		if fenced && fingerprintOK && sourceBytes >= DeferredModeSuggestionBytes {
+			return Check{
+				Name:   CheckHistoryMode,
+				Status: StatusPass,
+				Detail: fmt.Sprintf("historyMode=full; sourceBytes=%d (>= %d): consider --history-mode=deferred for faster cutover with background historical backfill",
+					sourceBytes, DeferredModeSuggestionBytes),
+			}, nil, true, nil
+		}
+		return Check{}, nil, false, nil
+	}
+
+	// Deferred mode fail-closed guards.
+	if fenced && !databaseMissing {
+		if code, detail, err := checkDeferredSourceWALClean(databasePath); err != nil {
+			return Check{}, nil, false, err
+		} else if code != "" {
+			addBlock(code, detail)
+		}
+	}
+	if readable && sourceDB != nil {
+		if code, detail, err := checkDeferredArchiveEmpty(ctx, sourceDB, schema); err != nil {
+			return Check{}, nil, false, err
+		} else if code != "" {
+			addBlock(code, detail)
+		}
+		if code, detail, err := checkDeferredDataMigrationSafe(ctx, sourceDB, schema); err != nil {
+			return Check{}, nil, false, err
+		} else if code != "" {
+			addBlock(code, detail)
+		}
+	}
+
+	if len(blockedCodes) > 0 {
+		return Check{
+			Name:   CheckHistoryMode,
+			Status: StatusBlocked,
+			Code:   blockedCodes[0],
+			Detail: strings.Join(reasons, "; "),
+		}, blockedCodes, true, nil
+	}
+	if !readable {
+		return Check{
+			Name:   CheckHistoryMode,
+			Status: StatusSkipped,
+			Detail: "source database was not readable",
+		}, nil, true, nil
+	}
+	return Check{
+		Name:   CheckHistoryMode,
+		Status: StatusPass,
+		Detail: fmt.Sprintf("historyMode=deferred; hotWindow=%s; source WAL clean, archive tables empty, data migration safe", hotWindow),
+	}, nil, true, nil
+}
+
+// checkDeferredSourceWALClean enforces that a stopped v1 database has neither
+// a non-empty -wal nor a non-empty -journal sidecar before deferred cutover.
+func checkDeferredSourceWALClean(databasePath string) (string, string, error) {
+	for _, suffix := range []string{"-wal", "-journal"} {
+		sidecarPath := databasePath + suffix
+		info, err := os.Lstat(sidecarPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return CodeDeferredSourceWALNonEmpty,
+				fmt.Sprintf("could not inspect %s%s (%v); start and cleanly stop the 1.x Manager to checkpoint usage.sqlite, or run with --history-mode=full",
+					databaseFileName, suffix, err),
+				nil
+		}
+		if !info.Mode().IsRegular() {
+			return CodeDeferredSourceWALNonEmpty,
+				fmt.Sprintf("%s%s must be a regular file or absent for deferred mode; start and cleanly stop the 1.x Manager to checkpoint usage.sqlite, or run with --history-mode=full",
+					databaseFileName, suffix),
+				nil
+		}
+		if info.Size() > 0 {
+			return CodeDeferredSourceWALNonEmpty,
+				fmt.Sprintf("%s%s is non-empty (%d bytes); start and cleanly stop the 1.x Manager to checkpoint usage.sqlite before deferred cutover, or run with --history-mode=full",
+					databaseFileName, suffix, info.Size()),
+				nil
+		}
+	}
+	return "", "", nil
+}
+
+// checkDeferredArchiveEmpty refuses deferred mode when any usage archive table
+// holds rows, preserving archived-deleted rollups and archive FK integrity via
+// --history-mode=full instead.
+func checkDeferredArchiveEmpty(ctx context.Context, db *sql.DB, schema sourceSchema) (string, string, error) {
+	var nonEmpty []string
+	for _, table := range deferredArchiveEmptyTables {
+		if !schema.tables[table] {
+			continue
+		}
+		var count int64
+		if err := db.QueryRowContext(ctx, `select count(*) from `+table).Scan(&count); err != nil {
+			return "", "", fmt.Errorf("count %s: %w", table, err)
+		}
+		if count > 0 {
+			nonEmpty = append(nonEmpty, fmt.Sprintf("%s=%d", table, count))
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return "", "", nil
+	}
+	return CodeDeferredArchivePresent,
+		fmt.Sprintf("deferred mode requires empty usage archive tables, found rows in %s; run with --history-mode=full instead",
+			strings.Join(nonEmpty, ", ")),
+		nil
+}
+
+// checkDeferredDataMigrationSafe refuses deferred mode when
+// usage_cache_accounting_v2 is currently mid-apply or mid-clear.
+func checkDeferredDataMigrationSafe(ctx context.Context, db *sql.DB, schema sourceSchema) (string, string, error) {
+	if !schema.tables["usage_data_migrations"] {
+		return "", "", nil
+	}
+	var status string
+	err := db.QueryRowContext(ctx, `select status from usage_data_migrations where name = ?`, "usage_cache_accounting_v2").Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("read usage_cache_accounting_v2 migration state: %w", err)
+	}
+	normalized := strings.ToLower(strings.TrimSpace(status))
+	if normalized == "applying" || normalized == "clearing" {
+		return CodeDeferredMigrationInProgress,
+			fmt.Sprintf("usage_cache_accounting_v2 is in %q state on the 1.x source; let 1.x finish the migration or run with --history-mode=full", normalized),
+			nil
+	}
+	return "", "", nil
+}
+
+// checkBundleModeCompatibility prevents mixing full maintenancebundle backups
+// (manifest.json) and deferred thin reference backups
+// (thin-reference-manifest.json) in the same bundle directory.
+func checkBundleModeCompatibility(bundleDir string, mode model.UpgradeHistoryMode) (string, string, error) {
+	bundleDir = strings.TrimSpace(bundleDir)
+	if bundleDir == "" {
+		return "", "", nil
+	}
+	dirInfo, err := os.Lstat(bundleDir)
+	if os.IsNotExist(err) {
+		return "", "", nil
+	}
+	if err != nil {
+		return CodeHistoryModeBackupConflict, fmt.Sprintf("could not inspect backup directory: %v", err), nil
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return CodeHistoryModeBackupConflict, "backup path must be a real directory", nil
+	}
+	_, fullErr := os.Lstat(filepath.Join(bundleDir, fullBundleManifestFilename))
+	if fullErr != nil && !os.IsNotExist(fullErr) {
+		return CodeHistoryModeBackupConflict, fmt.Sprintf("could not inspect full backup manifest: %v", fullErr), nil
+	}
+	_, thinErr := os.Lstat(filepath.Join(bundleDir, ThinReferenceManifestFilename))
+	if thinErr != nil && !os.IsNotExist(thinErr) {
+		return CodeHistoryModeBackupConflict, fmt.Sprintf("could not inspect thin backup manifest: %v", thinErr), nil
+	}
+	hasFull := fullErr == nil
+	hasThin := thinErr == nil
+	switch {
+	case hasFull && hasThin:
+		return CodeHistoryModeBackupConflict,
+			"backup directory contains both manifest.json and thin-reference-manifest.json; choose a clean --bundle directory",
+			nil
+	case mode == model.UpgradeHistoryModeDeferred && hasFull:
+		return CodeHistoryModeBackupConflict,
+			"existing backup directory contains a full backup (manifest.json) which cannot be mixed with --history-mode=deferred; choose a separate --bundle directory or run with --history-mode=full",
+			nil
+	case mode == model.UpgradeHistoryModeFull && hasThin:
+		return CodeHistoryModeBackupConflict,
+			"existing backup directory contains a deferred thin backup (thin-reference-manifest.json) which cannot be mixed with --history-mode=full; choose a separate --bundle directory or run with --history-mode=deferred",
+			nil
+	default:
+		return "", "", nil
+	}
 }

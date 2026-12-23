@@ -223,6 +223,10 @@ var exitCodeContract = []struct {
 	{name: "source lock unavailable", code: upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceLockUnavailable), want: 1},
 	{name: "source already v2", code: upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceAlreadyV2), want: 1},
 	{name: "source version undeclared", code: upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceVersionUndeclared), want: 1},
+	{name: "deferred source wal non-empty", code: upgradeservice.UpgradeErrorCode(upgradeservice.CodeDeferredSourceWALNonEmpty), want: 1},
+	{name: "deferred archive present", code: upgradeservice.UpgradeErrorCode(upgradeservice.CodeDeferredArchivePresent), want: 1},
+	{name: "deferred migration in progress", code: upgradeservice.UpgradeErrorCode(upgradeservice.CodeDeferredMigrationInProgress), want: 1},
+	{name: "history mode backup conflict", code: upgradeservice.UpgradeErrorCode(upgradeservice.CodeHistoryModeBackupConflict), want: 1},
 	{name: "v2 root running", code: upgradeservice.UpgradeErrorV2Running, want: 1},
 	{name: "target locked", code: upgradeservice.UpgradeErrorTargetLocked, want: 1},
 	{name: "reconcile mismatch", code: upgradeservice.UpgradeErrorReconcileMismatch, want: 1},
@@ -2336,5 +2340,276 @@ func TestStatusUsesLiveReadOnlyAgainstLockedWALWriter(t *testing.T) {
 	entries, err := os.ReadDir(scratchDir)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("scratchDir retained entries: %v err=%v", entries, err)
+	}
+}
+
+func TestParseHistoryModeAndHotWindowFlags(t *testing.T) {
+	if mode, err := parseHistoryModeFlag(""); err != nil || mode != model.UpgradeHistoryModeFull {
+		t.Fatalf("empty mode = (%q, %v), want full", mode, err)
+	}
+	if mode, err := parseHistoryModeFlag("deferred"); err != nil || mode != model.UpgradeHistoryModeDeferred {
+		t.Fatalf("deferred mode = (%q, %v), want deferred", mode, err)
+	}
+	if _, err := parseHistoryModeFlag("invalid"); !errors.Is(err, ErrUsage) {
+		t.Fatalf("invalid mode err = %v, want ErrUsage", err)
+	}
+
+	if d, set, err := parseHotWindowFlag("7d", false); err != nil || set || d != 0 {
+		t.Fatalf("unset hot-window = (%v, %t, %v), want (0, false, nil)", d, set, err)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{raw: "0d", want: 0},
+		{raw: "0s", want: 0},
+		{raw: "7d", want: 7 * 24 * time.Hour},
+		{raw: "30d", want: 30 * 24 * time.Hour},
+		{raw: "24h", want: 24 * time.Hour},
+	} {
+		got, set, err := parseHotWindowFlag(tc.raw, true)
+		if err != nil || !set || got != tc.want {
+			t.Fatalf("parseHotWindowFlag(%q) = (%v, %t, %v), want (%v, true, nil)", tc.raw, got, set, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "-1d", "-5s", "bogus", "999999999d"} {
+		if _, _, err := parseHotWindowFlag(bad, true); !errors.Is(err, ErrUsage) {
+			t.Fatalf("parseHotWindowFlag(%q) err = %v, want ErrUsage", bad, err)
+		}
+	}
+}
+
+func TestDeferredUpgradeCLIPreflightRunReconcileAndStatus(t *testing.T) {
+	// Build a clean stopped 1.14.10 source with both cold and hot events (no archive rows).
+	rawSource := t.TempDir()
+	sourceRoot, err := filepath.EvalSymlinks(rawSource)
+	if err != nil {
+		t.Fatalf("eval source symlinks: %v", err)
+	}
+	dbPath := filepath.Join(sourceRoot, "usage.sqlite")
+	db, err := sqliterepo.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open source fixture: %v", err)
+	}
+	coldTS := time.Date(2026, time.March, 1, 10, 0, 0, 0, time.UTC)
+	hotTS := time.Date(2026, time.March, 20, 12, 0, 0, 0, time.UTC)
+	for _, ev := range []struct {
+		hash string
+		ts   time.Time
+	}{
+		{"cli-cold-1", coldTS},
+		{"cli-hot-1", hotTS},
+	} {
+		if _, err := db.Exec(`insert into usage_events (event_hash, timestamp_ms, timestamp, model, requested_model, total_tokens, created_at_ms)
+			values (?, ?, ?, 'gpt-5', 'gpt-5', 100, ?)`,
+			ev.hash, ev.ts.UnixMilli(), ev.ts.Format(time.RFC3339), ev.ts.UnixMilli()); err != nil {
+			_ = db.Close()
+			t.Fatalf("seed event: %v", err)
+		}
+	}
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("source conn: %v", err)
+	}
+	_, _ = conn.ExecContext(context.Background(), `pragma foreign_keys = off`)
+	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `usage\_coverage\_incomplete\_days`} {
+		rows, qErr := conn.QueryContext(context.Background(), `select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
+		if qErr != nil {
+			t.Fatalf("list v2 tables: %v", qErr)
+		}
+		var names []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				t.Fatalf("scan table: %v", err)
+			}
+			names = append(names, name)
+		}
+		_ = rows.Close()
+		for _, name := range names {
+			if _, err := conn.ExecContext(context.Background(), `drop table `+name); err != nil {
+				t.Fatalf("drop %s: %v", name, err)
+			}
+		}
+	}
+	_, _ = conn.ExecContext(context.Background(), `pragma wal_checkpoint(truncate)`)
+	_ = conn.Close()
+	if err := db.Close(); err != nil {
+		t.Fatalf("close source fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceRoot, "data.key"), []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
+		t.Fatalf("write data.key: %v", err)
+	}
+	if err := os.WriteFile(dbPath+".manager.lock", nil, 0o600); err != nil {
+		t.Fatalf("write lock file: %v", err)
+	}
+
+	rawTarget := t.TempDir()
+	targetRoot, err := filepath.EvalSymlinks(rawTarget)
+	if err != nil {
+		t.Fatalf("eval target symlinks: %v", err)
+	}
+	rawBundle := t.TempDir()
+	bundleDir, err := filepath.EvalSymlinks(rawBundle)
+	if err != nil {
+		t.Fatalf("eval bundle symlinks: %v", err)
+	}
+	bundleDir = filepath.Join(bundleDir, "bundle")
+
+	// 1. cpamp upgrade preflight --history-mode=deferred --hot-window=7d --json
+	code, stdoutStr, stderrStr := run(t, "preflight",
+		"--legacy", sourceRoot,
+		"--target-dir", targetRoot,
+		"--bundle", bundleDir,
+		"--history-mode", "deferred",
+		"--hot-window", "7d",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("deferred preflight exit=%d want 0; stdout=%s stderr=%s", code, stdoutStr, stderrStr)
+	}
+	var preReport upgradeservice.Report
+	if err := json.Unmarshal([]byte(stdoutStr), &preReport); err != nil {
+		t.Fatalf("decode preflight: %v", err)
+	}
+	if !preReport.Ready {
+		t.Fatalf("expected ready deferred preflight, got %+v", preReport)
+	}
+
+	// 2. cpamp upgrade run --history-mode=deferred --hot-window=7d --json
+	code, stdoutStr, stderrStr = run(t, "run",
+		"--legacy", sourceRoot,
+		"--target", targetRoot,
+		"--bundle", bundleDir,
+		"--history-mode", "deferred",
+		"--hot-window", "7d",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("deferred run exit=%d want 0; stdout=%s stderr=%s", code, stdoutStr, stderrStr)
+	}
+
+	// 3. cpamp upgrade reconcile succeeds cleanly on the deferred target without requiring --history-mode.
+	code, stdoutStr, stderrStr = run(t, "reconcile",
+		"--legacy", sourceRoot,
+		"--target", targetRoot,
+		"--bundle", bundleDir,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("deferred reconcile exit=%d want 0; stdout=%s stderr=%s", code, stdoutStr, stderrStr)
+	}
+
+	// 4. cpamp upgrade status --json includes historicalBackfill projection.
+	targetDBPath := upgradeservice.TargetDatabasePath(targetRoot)
+	code, stdoutStr, stderrStr = run(t, "status", "--json", "--db-path", targetDBPath)
+	if code != 0 {
+		t.Fatalf("status --json exit=%d want 0; stderr=%s", code, stderrStr)
+	}
+	var st statusOutput
+	if err := json.Unmarshal([]byte(stdoutStr), &st); err != nil {
+		t.Fatalf("decode status: %v; stdout=%s", err, stdoutStr)
+	}
+	if !st.Recorded || st.HistoricalBackfill == nil {
+		t.Fatalf("status = %+v, want recorded operation with historicalBackfill", st)
+	}
+	if st.HistoricalBackfill.Status != model.UpgradeBackfillStatusPending ||
+		st.HistoricalBackfill.TotalEvents != 2 ||
+		st.HistoricalBackfill.CopiedEvents != 1 ||
+		st.HistoricalBackfill.HotCutoffTimestampMS <= 0 {
+		t.Fatalf("historicalBackfill = %+v", st.HistoricalBackfill)
+	}
+
+	// 5. cpamp upgrade status (human text) renders historical backfill lines.
+	code, textOut, stderrStr := run(t, "status", "--db-path", targetDBPath)
+	if code != 0 {
+		t.Fatalf("status text exit=%d want 0; stderr=%s", code, stderrStr)
+	}
+	if !strings.Contains(textOut, "historical backfill: pending (1/2, 50.0%)") ||
+		!strings.Contains(textOut, "historical backfill hot cutoff ms:") {
+		t.Fatalf("status text missing historical backfill summary:\n%s", textOut)
+	}
+}
+
+func TestCLIRejectsHotWindowWithFullHistoryMode(t *testing.T) {
+	root := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "preflight implicit full with hot-window",
+			args: []string{"preflight", "--legacy", root, "--target-dir", root, "--hot-window", "7d"},
+		},
+		{
+			name: "preflight explicit full with hot-window",
+			args: []string{"preflight", "--legacy", root, "--target-dir", root, "--history-mode", "full", "--hot-window", "24h"},
+		},
+		{
+			name: "run implicit full with hot-window",
+			args: []string{"run", "--legacy", root, "--target", root, "--hot-window", "7d"},
+		},
+		{
+			name: "run explicit full with hot-window",
+			args: []string{"run", "--legacy", root, "--target", root, "--history-mode", "full", "--hot-window", "24h"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			err := Run(context.Background(), tc.args, &stdout, &stderr)
+			if !errors.Is(err, ErrUsage) {
+				t.Fatalf("Run(%v) err = %v, want ErrUsage", tc.args, err)
+			}
+		})
+	}
+}
+
+func TestReconcilePreflightHistoryModeDistinguishesMissingFromReadErrors(t *testing.T) {
+	ctx := context.Background()
+
+	missingRoot := t.TempDir()
+	mode, err := reconcilePreflightHistoryMode(ctx, missingRoot, "")
+	if err != nil || mode != model.UpgradeHistoryModeFull {
+		t.Fatalf("missing target db = (%q, %v), want (full, nil)", mode, err)
+	}
+
+	// A symlinked target database is a snapshot/read error and must not silently fall back to full.
+	brokenRoot := t.TempDir()
+	realDB := filepath.Join(t.TempDir(), "other.sqlite")
+	if err := os.WriteFile(realDB, []byte("not-a-db"), 0o600); err != nil {
+		t.Fatalf("write dummy db: %v", err)
+	}
+	if err := os.Symlink(realDB, upgradeservice.TargetDatabasePath(brokenRoot)); err != nil {
+		t.Fatalf("symlink target db: %v", err)
+	}
+	if mode, err := reconcilePreflightHistoryMode(ctx, brokenRoot, ""); err == nil {
+		t.Fatalf("symlinked target db returned (%q, nil), want error", mode)
+	}
+}
+
+func TestWriteStatusSummaryRendersHistoricalBackfillWithoutOperation(t *testing.T) {
+	var out bytes.Buffer
+	writeStatusSummary(&out, statusOutput{
+		Recorded: false,
+		HistoricalBackfill: &model.HistoricalBackfillStatusView{
+			Status:               model.UpgradeBackfillStatusPaused,
+			HotCutoffTimestampMS: 1773360000000,
+			TotalEvents:          100,
+			CopiedEvents:         40,
+			Percent:              40.0,
+			LastError:            "source temporarily unavailable",
+		},
+	})
+	got := out.String()
+	for _, want := range []string{
+		"no upgrade operation recorded",
+		"historical backfill: paused (40/100, 40.0%)",
+		"historical backfill hot cutoff ms: 1773360000000",
+		"historical backfill error: source temporarily unavailable",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("writeStatusSummary output missing %q:\n%s", want, got)
+		}
 	}
 }
