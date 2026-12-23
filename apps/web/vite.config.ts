@@ -81,6 +81,10 @@ export default defineConfig(({ mode }) => {
                 find: /^(?:@\/fullweb\/publicApi|\.\/publicApi|.*\/fullweb\/publicApi(?:\.ts)?)$/,
                 replacement: path.resolve(__dirname, './src/panel/unsupportedPublicApi.ts'),
               },
+              {
+                find: /^(?:@\/features\/usage-analytics\/UsageAnalyticsPage|.*\/features\/usage-analytics\/UsageAnalyticsPage(?:\.tsx)?)$/,
+                replacement: path.resolve(__dirname, './src/panel/unsupportedUsageAnalyticsPage.tsx'),
+              },
             ]
           : []),
         {

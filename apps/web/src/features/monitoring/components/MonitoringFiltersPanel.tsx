@@ -4,7 +4,13 @@ import { MobileFilterSheet } from '@/components/common/MobileFilterSheet';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Select, type SelectOption } from '@/components/ui/Select';
-import { IconRefreshCw, IconSearch, IconSlidersHorizontal, IconTimer } from '@/components/ui/icons';
+import {
+  IconRefreshCw,
+  IconSearch,
+  IconSlidersHorizontal,
+  IconTimer,
+  IconX,
+} from '@/components/ui/icons';
 import { UsageTimeRangeControl } from '@/components/usage/UsageTimeRangeControl';
 import type {
   UsageTimeRangeBounds,
@@ -12,6 +18,13 @@ import type {
 } from '@/components/usage/timeRangePresets';
 import type { MonitoringCustomTimeRange } from '@/features/monitoring/model/types';
 import styles from '../MonitoringCenterPage.module.scss';
+
+export type MonitoringActiveDrilldownChip = {
+  key: string;
+  label: string;
+  value: string;
+  onClear?: () => void;
+};
 
 type MonitoringFiltersPanelProps = {
   timeRange: UsageVisibleTimeRange;
@@ -33,6 +46,7 @@ type MonitoringFiltersPanelProps = {
   combinedError: string | null;
   usageStatisticsEnabled: boolean;
   overallLoading: boolean;
+  activeDrilldownFilters?: ReadonlyArray<MonitoringActiveDrilldownChip>;
   t: TFunction;
   onTimeRangeChange: (value: UsageVisibleTimeRange) => void;
   onCustomRangeApply: (range: UsageTimeRangeBounds) => void;
@@ -83,6 +97,7 @@ export function MonitoringFiltersPanel({
   combinedError,
   usageStatisticsEnabled,
   overallLoading,
+  activeDrilldownFilters = [],
   t,
   onTimeRangeChange,
   onCustomRangeApply,
@@ -124,6 +139,9 @@ export function MonitoringFiltersPanel({
     activeFilterChips.push(findOptionLabel(apiKeyOptions, selectedApiKeyHash));
   }
   if (selectedStatus !== 'all') activeFilterChips.push(findOptionLabel(statusOptions, selectedStatus));
+  activeDrilldownFilters.forEach((chip) => {
+    activeFilterChips.push(`${chip.label}: ${chip.value}`);
+  });
 
   const activeMobileFilterCount = activeFilterChips.length;
   const mobileFilterSummary =
@@ -288,6 +306,27 @@ export function MonitoringFiltersPanel({
       <div className={styles.filterBar}>
         <div className={styles.filterGrid}>{renderScopeSelects()}</div>
       </div>
+      {activeDrilldownFilters.length > 0 ? (
+        <div className={styles.drilldownChipRow}>
+          {activeDrilldownFilters.map((chip) => (
+            <span key={chip.key} className={styles.filterChip} data-drilldown-key={chip.key}>
+              <span>
+                {chip.label}: {chip.value}
+              </span>
+              {chip.onClear ? (
+                <button
+                  type="button"
+                  className={styles.drilldownChipClear}
+                  onClick={chip.onClear}
+                  aria-label={`${clearFiltersLabel}: ${chip.label}`}
+                >
+                  <IconX size={12} />
+                </button>
+              ) : null}
+            </span>
+          ))}
+        </div>
+      ) : null}
       <MobileFilterSheet
         open={mobileFiltersOpen}
         title={filtersButtonLabel}

@@ -214,18 +214,22 @@ vi.mock('@/features/monitoring/hooks/useMonitoringData', async () => {
   };
 });
 
-vi.mock('@/features/monitoring/hooks/useUsageData', () => ({
-  useUsageData: () => ({
-    loading: false,
-    error: '',
-    modelPrices: {},
-    apiKeyAliases: {},
-    loadApiKeyAliases: vi.fn(async () => undefined),
-    exportUsage: vi.fn(),
-    importUsage: vi.fn(),
-    cancelUsageImport: vi.fn(),
-  }),
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    useUsageData: () => ({
+      loading: false,
+      error: '',
+      modelPrices: {},
+      apiKeyAliases: {},
+      loadApiKeyAliases: vi.fn(async () => undefined),
+      exportUsage: vi.fn(),
+      importUsage: vi.fn(),
+      cancelUsageImport: vi.fn(),
+    }),
+  };
+});
 
 vi.mock('@/features/monitoring/hooks/useHeaderSnapshotsLoader', () => ({
   useHeaderSnapshotsLoader: () => mocks.loadHeaderSnapshots,

@@ -69,6 +69,9 @@ const (
 	usageMonitoringProjectionLegacy           = "usage_monitoring_event_projection_v1_legacy_recovery"
 	usageDashboardHourlySourceLegacy          = "usage_dashboard_hourly_rollups_legacy_source_recovery"
 	usagePricingHourlySourceLegacy            = "usage_pricing_hourly_rollups_v1_legacy_source_recovery"
+	usageAnalyticsCubeTable                   = "usage_analytics_hourly_cube_v1"
+	usageAnalyticsCubeState                   = "usage_analytics_cube_state"
+	usageAnalyticsCubeSourceLegacy            = "usage_analytics_hourly_cube_v1_legacy_source_recovery"
 	usageCacheChangesSourceLegacy             = "usage_cache_accounting_v2_changes_legacy_source_recovery"
 	usageAccountModelSourceLegacy             = "usage_account_model_rollups_legacy_source_recovery"
 	usagePricingAccountSourceLegacy           = "usage_pricing_account_rollups_v1_legacy_source_recovery"
@@ -505,6 +508,12 @@ func Migrate(db *sql.DB) error {
 	if err := ensureUsageDataMigrationColumns(db); err != nil {
 		return err
 	}
+	if err := ensureUsageAnalyticsCubeStateColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUsageAnalyticsCubeColumns(db); err != nil {
+		return err
+	}
 	if err := resetDamagedUsageMonitoringDerivations(db, monitoringSnapshot); err != nil {
 		return err
 	}
@@ -564,6 +573,8 @@ func Migrate(db *sql.DB) error {
 			failed integer not null default 0,
 			fail_status_code integer,
 			fail_summary text,
+			fail_code text,
+			client_category text,
 			response_metadata_json text,
 			header_quota_recover_at_ms integer,
 			header_quota_used_percent real,
@@ -662,6 +673,72 @@ func Migrate(db *sql.DB) error {
 			backfill_last_event_id, coverage_event_id, target_event_id,
 			processed_events, updated_at_ms
 		) values ('pricing_v1', 1, '', 'pending', 0, 0, 0, 0, 0)`,
+		`create table if not exists usage_analytics_hourly_cube_v1 (
+			structure_revision text not null,
+			bucket_ms integer not null,
+			analytics_model text not null,
+			billing_model text not null,
+			pricing_model text not null,
+			context_threshold_tokens integer not null,
+			service_tier text not null,
+			provider text not null,
+			api_key_hash text not null,
+			auth_file_snapshot text not null,
+			failed integer not null,
+			calls integer not null default 0,
+			input_tokens integer not null default 0,
+			output_tokens integer not null default 0,
+			reasoning_tokens integer not null default 0,
+			cached_tokens integer not null default 0,
+			cache_read_tokens integer not null default 0,
+			cache_creation_tokens integer not null default 0,
+			normalized_uncached_input_tokens integer not null default 0,
+			normalized_total_input_tokens integer not null default 0,
+			normalized_cache_read_tokens integer not null default 0,
+			normalized_cache_creation_tokens integer not null default 0,
+			long_input_tokens integer not null default 0,
+			long_output_tokens integer not null default 0,
+			long_cached_tokens integer not null default 0,
+			long_cache_read_tokens integer not null default 0,
+			long_cache_creation_tokens integer not null default 0,
+			total_tokens integer not null default 0,
+			latency_sum_ms integer not null default 0,
+			latency_samples integer not null default 0,
+			ttft_sum_ms integer not null default 0,
+			ttft_samples integer not null default 0,
+			stream_calls integer not null default 0,
+			stream_output_tokens integer not null default 0,
+			stream_reasoning_tokens integer not null default 0,
+			stream_decode_ms_sum integer not null default 0,
+			updated_at_ms integer not null,
+			primary key (
+				structure_revision, bucket_ms, analytics_model, billing_model, pricing_model,
+				context_threshold_tokens, service_tier, provider, api_key_hash, auth_file_snapshot, failed
+			)
+		)`,
+		`create table if not exists usage_analytics_cube_state (
+			rollup_name text primary key,
+			schema_version integer not null,
+			structure_revision text not null default '',
+			status text not null,
+			backfill_last_event_id integer not null default 0,
+			coverage_event_id integer not null default 0,
+			target_event_id integer not null default 0,
+			processed_events integer not null default 0,
+			min_bucket_ms integer,
+			max_bucket_ms integer,
+			last_run_started_at_ms integer,
+			updated_at_ms integer not null default 0,
+			finished_at_ms integer,
+			last_error text,
+			baseline_floor_event_id integer not null default 0,
+			historical_banding_partial integer not null default 0
+		)`,
+		`insert or ignore into usage_analytics_cube_state (
+			rollup_name, schema_version, structure_revision, status,
+			backfill_last_event_id, coverage_event_id, target_event_id,
+			processed_events, updated_at_ms
+		) values ('cube_v1', 1, '', 'pending', 0, 0, 0, 0, 0)`,
 		`create table if not exists usage_monitoring_account_daily_rollups_v1 (
 			structure_revision text not null,
 			bucket_ms integer not null,
@@ -782,6 +859,7 @@ func Migrate(db *sql.DB) error {
 			requested_model text not null default '',
 			analytics_model text not null,
 			resolved_model text not null,
+			response_model text not null default '',
 			auth_index text not null,
 			source text not null,
 			source_hash text not null,
@@ -795,6 +873,8 @@ func Migrate(db *sql.DB) error {
 			reasoning_effort text not null,
 			service_tier text not null,
 			failed integer not null,
+			fail_code text not null default '',
+			client_category text not null default '',
 			latency_ms integer,
 			input_tokens integer not null,
 			output_tokens integer not null,
@@ -1624,6 +1704,12 @@ func Migrate(db *sql.DB) error {
 		return err
 	}
 	if err := ensureUsageHourlyAggregateRevisionColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUsageAnalyticsCubeStateColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUsageAnalyticsCubeColumns(db); err != nil {
 		return err
 	}
 	if err := ensureUsageHourlyAggregateSchemaVersion(db, usageHourlyAggregateSnapshot, monitoringSnapshot.sourceTableMissing()); err != nil {
@@ -2472,6 +2558,8 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 		"usage_rollup_checkpoints",
 		"usage_rollup_rebuild_state",
 		"usage_pricing_rollup_state",
+		usageAnalyticsCubeTable,
+		usageAnalyticsCubeState,
 		"usage_data_migrations",
 		derivedDeferredIndexesTable,
 	}
@@ -2522,6 +2610,7 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 		"usage_pricing_hourly_rollups_v1":   usagePricingHourlySourceLegacy,
 		usagePricingAccountRollupsTable:     usagePricingAccountSourceLegacy,
 		"usage_cache_accounting_v2_changes": usageCacheChangesSourceLegacy,
+		usageAnalyticsCubeTable:             usageAnalyticsCubeSourceLegacy,
 	} {
 		if present[tableName] {
 			if err := parkDerivedTable(tx, tableName, legacyName); err != nil {
@@ -2532,7 +2621,7 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 	statements := make([]string, 0, len(existingTables))
 	if present["usage_rollup_checkpoints"] {
 		statements = append(statements, `delete from usage_rollup_checkpoints
-			where name in ('account_history', 'dashboard_hourly')`)
+			where name in ('account_history', 'dashboard_hourly', 'event_classification_v1')`)
 	}
 	if present["usage_rollup_rebuild_state"] {
 		statements = append(statements, `delete from usage_rollup_rebuild_state
@@ -2546,6 +2635,17 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 			last_run_started_at_ms = null, updated_at_ms = 0,
 			finished_at_ms = null, last_error = null
 			where rollup_name = 'pricing_v1'`)
+	}
+	if present[usageAnalyticsCubeState] {
+		statements = append(statements, `update usage_analytics_cube_state set
+			structure_revision = '',
+			status = 'ready', backfill_last_event_id = 0, coverage_event_id = 0,
+			target_event_id = 0, processed_events = 0,
+			baseline_floor_event_id = 0, historical_banding_partial = 0,
+			min_bucket_ms = null, max_bucket_ms = null,
+			last_run_started_at_ms = null, updated_at_ms = 0,
+			finished_at_ms = null, last_error = null
+			where rollup_name = 'cube_v1'`)
 	}
 	if present["usage_data_migrations"] {
 		statements = append(statements, `update usage_data_migrations set
@@ -2606,6 +2706,9 @@ func ensureUsageMonitoringProjectionIdentity(db *sql.DB) error {
 	hasRequestedModel := false
 	hasAnalyticsModel := false
 	hasAuthAccountID := false
+	hasResponseModel := false
+	hasFailCode := false
+	hasClientCategory := false
 	for rows.Next() {
 		var cid int
 		var name, columnType string
@@ -2626,6 +2729,15 @@ func ensureUsageMonitoringProjectionIdentity(db *sql.DB) error {
 		}
 		if name == "auth_account_id_snapshot" {
 			hasAuthAccountID = true
+		}
+		if name == "response_model" {
+			hasResponseModel = true
+		}
+		if name == "fail_code" {
+			hasFailCode = true
+		}
+		if name == "client_category" {
+			hasClientCategory = true
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -2678,6 +2790,21 @@ func ensureUsageMonitoringProjectionIdentity(db *sql.DB) error {
 	if !hasAnalyticsModel {
 		if _, err := tx.Exec(`alter table ` + usageprojection.EventTable + ` add column analytics_model text not null default ''`); err != nil {
 			return fmt.Errorf("add usage monitoring projection analytics model: %w", err)
+		}
+	}
+	if !hasResponseModel {
+		if _, err := tx.Exec(`alter table ` + usageprojection.EventTable + ` add column response_model text not null default ''`); err != nil {
+			return fmt.Errorf("add usage monitoring projection response model: %w", err)
+		}
+	}
+	if !hasFailCode {
+		if _, err := tx.Exec(`alter table ` + usageprojection.EventTable + ` add column fail_code text not null default ''`); err != nil {
+			return fmt.Errorf("add usage monitoring projection fail code: %w", err)
+		}
+	}
+	if !hasClientCategory {
+		if _, err := tx.Exec(`alter table ` + usageprojection.EventTable + ` add column client_category text not null default ''`); err != nil {
+			return fmt.Errorf("add usage monitoring projection client category: %w", err)
 		}
 	}
 	if !hasAuthAccountID {
@@ -3439,6 +3566,96 @@ func ensureUsageDataMigrationColumns(db *sql.DB) error {
 	return nil
 }
 
+func ensureUsageAnalyticsCubeStateColumns(db *sql.DB) error {
+	rows, err := db.Query(`pragma table_info(usage_analytics_cube_state)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]struct{}{}
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull int
+		var defaultValue any
+		var pk int
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	for _, column := range []string{
+		"baseline_floor_event_id integer not null default 0",
+		"historical_banding_partial integer not null default 0",
+	} {
+		name := strings.Fields(column)[0]
+		if _, ok := existing[name]; ok {
+			continue
+		}
+		if _, err := db.Exec(`alter table usage_analytics_cube_state add column ` + column); err != nil {
+			return fmt.Errorf("add %s.%s: %w", usageAnalyticsCubeState, name, err)
+		}
+	}
+	return nil
+}
+
+func ensureUsageAnalyticsCubeColumns(db *sql.DB) error {
+	rows, err := db.Query(`pragma table_info(usage_analytics_hourly_cube_v1)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]struct{}{}
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull int
+		var defaultValue any
+		var pk int
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	for _, column := range []string{
+		"long_input_tokens integer not null default 0",
+		"long_output_tokens integer not null default 0",
+		"long_cached_tokens integer not null default 0",
+		"long_cache_read_tokens integer not null default 0",
+		"long_cache_creation_tokens integer not null default 0",
+		"stream_reasoning_tokens integer not null default 0",
+	} {
+		name := strings.Fields(column)[0]
+		if _, ok := existing[name]; ok {
+			continue
+		}
+		if _, err := db.Exec(`alter table usage_analytics_hourly_cube_v1 add column ` + column); err != nil {
+			return fmt.Errorf("add %s.%s: %w", usageAnalyticsCubeTable, name, err)
+		}
+	}
+	return nil
+}
+
 func ensureCredentialDeleteOwnershipColumn(db *sql.DB) error {
 	rows, err := db.Query(`pragma table_info(gateway_credential_delete_intents)`)
 	if err != nil {
@@ -4188,6 +4405,8 @@ func ensureUsageEventSnapshotColumns(db *sql.DB) error {
 		{name: "access_token_sha256", definition: "text"},
 		{name: "generate", definition: "integer"},
 		{name: "stream", definition: "integer"},
+		{name: "fail_code", definition: "text"},
+		{name: "client_category", definition: "text"},
 	}
 	for _, column := range columns {
 		if _, ok := existing[column.name]; ok {

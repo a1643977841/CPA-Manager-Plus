@@ -22,11 +22,13 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagecube"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagepricing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagerollup"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
 func TestRepositoryArchiveVerifyResumeAndBoundedDelete(t *testing.T) {
@@ -41,6 +43,8 @@ func TestRepositoryArchiveVerifyResumeAndBoundedDelete(t *testing.T) {
 	events[0].AccessTokenSHA256 = "archive-access-token-sha256"
 	events[0].Generate = &generate
 	events[0].Stream = &stream
+	events[0].FailCode = "rate_limit_exceeded"
+	events[0].ClientCategory = "cursor"
 	inserted, err := usageevent.New(db).InsertBatch(ctx, events)
 	if err != nil {
 		t.Fatalf("insert usage events: %v", err)
@@ -102,6 +106,8 @@ func TestRepositoryArchiveVerifyResumeAndBoundedDelete(t *testing.T) {
 		"x_forwarded_for":     events[0].XForwardedFor,
 		"user_agent":          events[0].UserAgent,
 		"response_model":      events[0].ResponseModel,
+		"fail_code":           events[0].FailCode,
+		"client_category":     events[0].ClientCategory,
 		"session_id":          events[0].SessionID,
 		"parent_session_id":   events[0].ParentSessionID,
 		"access_token_sha256": events[0].AccessTokenSHA256,
@@ -128,6 +134,8 @@ func TestRepositoryArchiveVerifyResumeAndBoundedDelete(t *testing.T) {
 		restored[0].XForwardedFor != events[0].XForwardedFor ||
 		restored[0].UserAgent != events[0].UserAgent ||
 		restored[0].ResponseModel != events[0].ResponseModel ||
+		restored[0].FailCode != events[0].FailCode ||
+		restored[0].ClientCategory != events[0].ClientCategory ||
 		restored[0].SessionID != events[0].SessionID ||
 		restored[0].ParentSessionID != events[0].ParentSessionID ||
 		restored[0].AccessTokenSHA256 != events[0].AccessTokenSHA256 ||
@@ -1878,6 +1886,52 @@ func TestRepositoryDeleteRequiresEveryCurrentDerivedCoverageGate(t *testing.T) {
 			},
 		},
 		{
+			name: "analytics cube schema",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) func() {
+				archiveTestExec(t, db, `update usage_analytics_cube_state set schema_version = 99
+					where rollup_name = ?`, usagecube.RollupName)
+				return func() {
+					archiveTestExec(t, db, `update usage_analytics_cube_state set schema_version = ?
+						where rollup_name = ?`, usagecube.SchemaVersion, usagecube.RollupName)
+				}
+			},
+		},
+		{
+			name: "analytics cube revision",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) func() {
+				revision := archiveTestString(t, db, `select structure_revision
+					from usage_analytics_cube_state where rollup_name = ?`, usagecube.RollupName)
+				archiveTestExec(t, db, `update usage_analytics_cube_state set structure_revision = 'stale'
+					where rollup_name = ?`, usagecube.RollupName)
+				return func() {
+					archiveTestExec(t, db, `update usage_analytics_cube_state set structure_revision = ?
+						where rollup_name = ?`, revision, usagecube.RollupName)
+				}
+			},
+		},
+		{
+			name: "analytics cube status",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) func() {
+				archiveTestExec(t, db, `update usage_analytics_cube_state set status = 'rebuilding'
+					where rollup_name = ?`, usagecube.RollupName)
+				return func() {
+					archiveTestExec(t, db, `update usage_analytics_cube_state set status = 'ready'
+						where rollup_name = ?`, usagecube.RollupName)
+				}
+			},
+		},
+		{
+			name: "analytics cube coverage",
+			mutate: func(t *testing.T, db *sql.DB, run Run) func() {
+				archiveTestExec(t, db, `update usage_analytics_cube_state set coverage_event_id = ?
+					where rollup_name = ?`, run.TargetEventID-1, usagecube.RollupName)
+				return func() {
+					archiveTestExec(t, db, `update usage_analytics_cube_state set coverage_event_id = ?
+						where rollup_name = ?`, run.TargetEventID, usagecube.RollupName)
+				}
+			},
+		},
+		{
 			name: "monitoring stats revision",
 			mutate: func(t *testing.T, db *sql.DB, _ Run) func() {
 				revision := archiveTestString(t, db, `select structure_revision
@@ -2301,6 +2355,19 @@ func catchUpDeleteReadiness(t *testing.T, ctx context.Context, db *sql.DB, nowMS
 		}
 		if attempt == 9 {
 			t.Fatal("pricing catch-up remained pending")
+		}
+	}
+	cube := usagecube.New(db)
+	for attempt := range 10 {
+		result, err := cube.CatchUp(ctx, 100, nowMS+50+int64(attempt))
+		if err != nil {
+			t.Fatalf("catch up analytics cube: %v", err)
+		}
+		if !result.Pending {
+			break
+		}
+		if attempt == 9 {
+			t.Fatal("analytics cube catch-up remained pending")
 		}
 	}
 
@@ -4143,6 +4210,7 @@ func TestRepositoryDeleteBatchScaleLinearTenThousandRows(t *testing.T) {
 	for _, stmt := range []string{
 		`update usage_hourly_aggregate_state set coverage_event_id = ? where aggregate_name = '` + usageaggregate.AggregateName + `'`,
 		`update usage_pricing_rollup_state set coverage_event_id = ? where rollup_name = '` + usagepricing.RollupName + `'`,
+		`update usage_analytics_cube_state set coverage_event_id = ? where rollup_name = '` + usagecube.RollupName + `'`,
 		`update usage_monitoring_rollup_state set coverage_event_id = ?`,
 		`update usage_rollup_checkpoints set last_event_id = ? where name = '` + usagerollup.AccountHistoryCheckpointName + `'`,
 		`update usage_data_migrations set status = '` + datamigration.StatusCompleted + `', last_event_id = ?, target_event_id = ? where name = '` + datamigration.UsageCacheAccountingMigrationName + `'`,
@@ -4210,6 +4278,211 @@ func TestRepositoryDeleteBatchScaleLinearTenThousandRows(t *testing.T) {
 	}
 	if _, locked, err := repo.MaintenanceLock(ctx); err != nil || locked {
 		t.Fatalf("maintenance lock after 10k completion: locked=%v err=%v, want false/nil", locked, err)
+	}
+}
+
+func TestUpgradedArchivedDBAndStateBMigratedCubeAllowSubsequentArchiveDeletion(t *testing.T) {
+	ctx := context.Background()
+	db := openArchiveTestDB(t)
+	nowMS := int64(1_800_000_000_000)
+	hourMS := int64(3_600_000)
+	bucketMS := nowMS - (nowMS % hourMS)
+	catchUpHourlyAggregate(t, ctx, db, nowMS-3000)
+	catchUpDeleteReadiness(t, ctx, db, nowMS-2500)
+	archiveTestExec(t, db, `update usage_analytics_cube_state set structure_revision = '', status = 'pending', backfill_last_event_id = 0, coverage_event_id = 0, target_event_id = 0, processed_events = 0, baseline_floor_event_id = 0, historical_banding_partial = 0 where rollup_name = '`+usagecube.RollupName+`'`)
+
+	hourlyRev := usageidentity.HourlyCoreStructureRevision
+
+	// Mark cache accounting migration completed and pre-existing archive run-0 as already deleted
+	// while cube state is still uninitialized (structure_revision = '').
+	archiveTestExec(t, db, `update usage_data_migrations set status = '`+datamigration.StatusCompleted+`', last_event_id = 1, target_event_id = 1 where name = '`+datamigration.UsageCacheAccountingMigrationName+`'`)
+	archiveTestExec(t, db, `insert into usage_archive_runs (
+		id, schema_version, format, status, cutoff_timestamp_ms, target_event_id, event_count, deleted_event_count, last_deleted_event_id, created_at_ms, updated_at_ms
+	) values ('run-pre-upgrade', 1, 'jsonl.gz', 'completed', ?, 1, 1, 1, 1, ?, ?)`, bucketMS-hourMS, nowMS-2000, nowMS-1000)
+	archiveTestExec(t, db, `insert into usage_archive_segments (
+		run_id, sequence, status, file_name, first_event_id, last_event_id,
+		min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+		content_sha256, event_hash_digest, created_at_ms
+	) values ('run-pre-upgrade', 1, 'verified', 'seg-pre.jsonl.gz', 1, 1, ?, ?, 1, 10, 10, 'sha', 'digest', ?)`,
+		bucketMS-hourMS, bucketMS-hourMS, nowMS-2000)
+	ev1Hash := fmt.Sprintf("%064x", 1)
+	archiveTestExec(t, db, `insert into usage_event_identity_ledger (
+		event_hash, raw_event_id, timestamp_ms, bucket_ms,
+		aggregate_schema_version, aggregate_structure_revision,
+		first_seen_at_ms, updated_at_ms
+	) values (?, null, ?, ?, ?, ?, ?, ?)`,
+		ev1Hash, bucketMS-hourMS, bucketMS-hourMS, usageaggregate.SchemaVersion, hourlyRev, nowMS-2000, nowMS-1000)
+	archiveTestExec(t, db, `insert into usage_archive_event_refs (
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+	) values (?, 'run-pre-upgrade', 1, 1, ?, ?, ?)`,
+		ev1Hash, bucketMS-hourMS, nowMS-2000, nowMS-1000)
+
+	// Insert live event 2 eligible for a new archive run.
+	ev2Hash := fmt.Sprintf("%064x", 2)
+	archiveTestExec(t, db, `insert into usage_events (
+		id, event_hash, timestamp_ms, timestamp, model, provider,
+		input_tokens, output_tokens, total_tokens, failed, client_category, created_at_ms
+	) values (2, ?, ?, '2027-01-15T08:00:05Z', 'gpt-4o', 'openai', 100, 20, 120, 0, 'claude-code', ?)`,
+		ev2Hash, bucketMS+5000, bucketMS+5000)
+
+	// Catch up usagecube on upgraded pre-cube archived DB.
+	cubeRepo := usagecube.New(db)
+	if _, err := cubeRepo.CatchUp(ctx, 100, nowMS); err != nil {
+		t.Fatalf("cube CatchUp on upgraded archived DB: %v", err)
+	}
+	cubeRes, err := cubeRepo.QueryRange(ctx, usagecube.Filter{FromMS: bucketMS, ToMS: bucketMS + hourMS, IncludeFailed: true})
+	if err != nil {
+		t.Fatalf("cube QueryRange: %v", err)
+	}
+	if !cubeRes.Coverage.Ready || !cubeRes.Coverage.PreCubeDeletedHistory || cubeRes.Coverage.BaselineFloorEventID != 1 {
+		t.Fatalf("cube coverage = %#v, want Ready=true PreCubeDeletedHistory=true BaselineFloorEventID=1", cubeRes.Coverage)
+	}
+
+	// Catch up other derived states through event 2 and create a verified archive run for event 2.
+	pricingRev, err := usagepricing.StructureRevision(ctx, db)
+	if err != nil {
+		t.Fatalf("pricing StructureRevision: %v", err)
+	}
+	projRev := usageidentity.MonitoringProjectionStructureRevision()
+	archiveTestExec(t, db, `update usage_hourly_aggregate_state set structure_revision = ?, status = 'ready', coverage_event_id = 2, target_event_id = 2 where aggregate_name = '`+usageaggregate.AggregateName+`'`, hourlyRev)
+	archiveTestExec(t, db, `update usage_pricing_rollup_state set structure_revision = ?, status = 'ready', coverage_event_id = 2, target_event_id = 2 where rollup_name = '`+usagepricing.RollupName+`'`, pricingRev)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set status = 'ready', coverage_event_id = 2, target_event_id = 2`)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set structure_revision = ? where rollup_name = 'stats_v1'`, pricingRev)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set structure_revision = ? where rollup_name = 'projection_v1'`, projRev)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set structure_revision = '1' where rollup_name = 'codex_legacy_identity_v1'`)
+	archiveTestExec(t, db, `insert into usage_rollup_checkpoints (name, last_event_id, updated_at_ms) values ('`+usagerollup.AccountHistoryCheckpointName+`', 2, ?) on conflict(name) do update set last_event_id = 2`, nowMS)
+	archiveTestExec(t, db, `update usage_data_migrations set status = '`+datamigration.StatusCompleted+`', last_event_id = 2, target_event_id = 2 where name = '`+datamigration.UsageCacheAccountingMigrationName+`'`)
+	archiveTestExec(t, db, `update gateway_usage_identity_projection_state set status = 'ready', last_processed_event_id = 2, target_event_id = 2, processed_events = 2 where state_name = 'canonical_identity_v1'`)
+	archiveTestExec(t, db, `insert into usage_event_identity_ledger (
+		event_hash, raw_event_id, timestamp_ms, bucket_ms,
+		aggregate_schema_version, aggregate_structure_revision,
+		first_seen_at_ms, updated_at_ms
+	) values (?, 2, ?, ?, ?, ?, ?, ?)`,
+		ev2Hash, bucketMS+5000, bucketMS, usageaggregate.SchemaVersion, hourlyRev, nowMS, nowMS)
+	archiveTestExec(t, db, `insert into usage_monitoring_event_projection_v1 (
+		event_id, timestamp_ms, search_text, account_key, provider, executor_type,
+		model, requested_model, analytics_model, resolved_model, auth_index,
+		source, source_hash, api_key_hash, account_snapshot, auth_label_snapshot,
+		auth_file_snapshot, auth_provider_snapshot, auth_account_id_snapshot,
+		auth_project_id_snapshot, reasoning_effort, service_tier, failed,
+		input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_tokens,
+		cache_read_tokens, cache_creation_tokens, normalized_total_input_tokens,
+		total_tokens, header_quota_plan_type, header_error_kind, header_error_code,
+		header_trace_id, updated_at_ms
+	) values (2, ?, '', '', 'openai', '', 'gpt-4o', '', 'gpt-4o', '', '', '', '', '', '', '', '', '', '', '', '', '', 0, 100, 20, 0, 0, 0, 0, 0, 100, 120, '', '', '', '', ?)`, bucketMS+5000, nowMS)
+	archiveTestExec(t, db, `insert into gateway_usage_identity_projection_v1 (
+		usage_event_id, event_hash, request_id, evidence_timestamp_ms,
+		api_key_state, api_key_id, api_key_source_hash,
+		credential_state, credential_id, credential_source_auth_id,
+		schema_version, projected_at_ms
+	) values (2, ?, '', ?, 'unknown', null, '', 'unknown', null, '', 1, ?)`, ev2Hash, bucketMS+5000, nowMS)
+	archiveTestExec(t, db, `insert into usage_archive_runs (
+		id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+		event_count, estimated_bytes, last_archived_event_id, archived_event_count,
+		archived_uncompressed_bytes, archived_compressed_bytes, archive_digest,
+		manifest_file, manifest_sha256, created_at_ms, updated_at_ms, started_at_ms,
+		archived_at_ms, verified_at_ms
+	) values ('run-post-upgrade', ?, ?, ?, ?, ?, 2, 1, 10, 2, 1, 10, 10, 'digest2', 'run-post-upgrade/manifest.json', 'manifest-sha2', ?, ?, ?, ?, ?)`,
+		RunModeManual, SchemaVersion, FormatGzipJSONLV1, StatusVerified, bucketMS+hourMS, nowMS, nowMS, nowMS, nowMS, nowMS)
+	archiveTestExec(t, db, `insert into usage_archive_segments (
+		run_id, sequence, status, file_name, first_event_id, last_event_id,
+		min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+		content_sha256, event_hash_digest, created_at_ms, verified_at_ms
+	) values ('run-post-upgrade', 1, ?, 'run-post-upgrade/segment-000001.jsonl.gz', 2, 2, ?, ?, 1, 10, 10, 'sha2', 'digest2', ?, ?)`,
+		SegmentStatusVerified, bucketMS+5000, bucketMS+5000, nowMS, nowMS)
+	archiveTestExec(t, db, `insert into usage_archive_event_refs (
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms
+	) values (?, 'run-post-upgrade', 1, 2, ?, ?)`, ev2Hash, bucketMS+5000, nowMS)
+
+	repo := New(db)
+	if _, err := repo.BeginDelete(ctx, "run-post-upgrade", nowMS+10); err != nil {
+		t.Fatalf("BeginDelete on upgraded DB failed: %v", err)
+	}
+	delRes, err := repo.DeleteBatch(ctx, "run-post-upgrade", 10, nowMS+20, archiveTestFileVerifier)
+	if err != nil || !delRes.Completed || delRes.Run.DeletedEventCount != 1 {
+		t.Fatalf("DeleteBatch on upgraded DB = %+v, err=%v", delRes, err)
+	}
+
+	// Now simulate a State B used price-tier change after raw deletion, migrate cube,
+	// and verify a subsequent archive deletion for event 3 also succeeds.
+	archiveTestExec(t, db, `insert into model_prices (model, prompt_per_1m, completion_per_1m, cache_per_1m, updated_at_ms) values ('gpt-4o', 1, 2, 0.5, ?)`, nowMS+30)
+	archiveTestExec(t, db, `insert into model_price_context_tiers (model, threshold_tokens, prompt_per_1m, completion_per_1m, cache_per_1m) values ('gpt-4o', 50, 2, 4, 0.5)`)
+	ev3Hash := fmt.Sprintf("%064x", 3)
+	archiveTestExec(t, db, `insert into usage_events (
+		id, event_hash, timestamp_ms, timestamp, model, provider,
+		input_tokens, output_tokens, total_tokens, failed, client_category, created_at_ms
+	) values (3, ?, ?, '2027-01-15T08:00:10Z', 'gpt-4o', 'openai', 100, 20, 120, 0, 'claude-code', ?)`,
+		ev3Hash, bucketMS+10_000, bucketMS+10_000)
+	if _, err := cubeRepo.CatchUp(ctx, 100, nowMS+40); err != nil {
+		t.Fatalf("cube CatchUp after State B price change: %v", err)
+	}
+	afterB, err := cubeRepo.QueryRange(ctx, usagecube.Filter{FromMS: bucketMS, ToMS: bucketMS + hourMS, IncludeFailed: true})
+	if err != nil {
+		t.Fatalf("cube QueryRange after State B: %v", err)
+	}
+	if !afterB.Coverage.Ready || !afterB.Coverage.HistoricalBandingPartial {
+		t.Fatalf("cube coverage after State B = %#v, want Ready=true HistoricalBandingPartial=true", afterB.Coverage)
+	}
+	newPricingRev, err := usagepricing.StructureRevision(ctx, db)
+	if err != nil {
+		t.Fatalf("new pricing StructureRevision: %v", err)
+	}
+	newProjRev := usageidentity.MonitoringProjectionStructureRevision()
+	archiveTestExec(t, db, `update usage_hourly_aggregate_state set coverage_event_id = 3, target_event_id = 3 where aggregate_name = '`+usageaggregate.AggregateName+`'`)
+	archiveTestExec(t, db, `update usage_pricing_rollup_state set structure_revision = ?, status = 'ready', coverage_event_id = 3, target_event_id = 3 where rollup_name = '`+usagepricing.RollupName+`'`, newPricingRev)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set status = 'ready', coverage_event_id = 3, target_event_id = 3`)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set structure_revision = ? where rollup_name = 'stats_v1'`, newPricingRev)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set structure_revision = ? where rollup_name = 'projection_v1'`, newProjRev)
+	archiveTestExec(t, db, `update usage_rollup_checkpoints set last_event_id = 3 where name = '`+usagerollup.AccountHistoryCheckpointName+`'`)
+	archiveTestExec(t, db, `update usage_data_migrations set last_event_id = 3, target_event_id = 3 where name = '`+datamigration.UsageCacheAccountingMigrationName+`'`)
+	archiveTestExec(t, db, `update gateway_usage_identity_projection_state set last_processed_event_id = 3, target_event_id = 3, processed_events = 3 where state_name = 'canonical_identity_v1'`)
+	archiveTestExec(t, db, `insert into usage_event_identity_ledger (
+		event_hash, raw_event_id, timestamp_ms, bucket_ms,
+		aggregate_schema_version, aggregate_structure_revision,
+		first_seen_at_ms, updated_at_ms
+	) values (?, 3, ?, ?, ?, ?, ?, ?)`,
+		ev3Hash, bucketMS+10_000, bucketMS, usageaggregate.SchemaVersion, hourlyRev, nowMS+40, nowMS+40)
+	archiveTestExec(t, db, `insert into usage_monitoring_event_projection_v1 (
+		event_id, timestamp_ms, search_text, account_key, provider, executor_type,
+		model, requested_model, analytics_model, resolved_model, auth_index,
+		source, source_hash, api_key_hash, account_snapshot, auth_label_snapshot,
+		auth_file_snapshot, auth_provider_snapshot, auth_account_id_snapshot,
+		auth_project_id_snapshot, reasoning_effort, service_tier, failed,
+		input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_tokens,
+		cache_read_tokens, cache_creation_tokens, normalized_total_input_tokens,
+		total_tokens, header_quota_plan_type, header_error_kind, header_error_code,
+		header_trace_id, updated_at_ms
+	) values (3, ?, '', '', 'openai', '', 'gpt-4o', '', 'gpt-4o', '', '', '', '', '', '', '', '', '', '', '', '', '', 0, 100, 20, 0, 0, 0, 0, 0, 100, 120, '', '', '', '', ?)`, bucketMS+10_000, nowMS+40)
+	archiveTestExec(t, db, `insert into gateway_usage_identity_projection_v1 (
+		usage_event_id, event_hash, request_id, evidence_timestamp_ms,
+		api_key_state, api_key_id, api_key_source_hash,
+		credential_state, credential_id, credential_source_auth_id,
+		schema_version, projected_at_ms
+	) values (3, ?, '', ?, 'unknown', null, '', 'unknown', null, '', 1, ?)`, ev3Hash, bucketMS+10_000, nowMS+40)
+	archiveTestExec(t, db, `insert into usage_archive_runs (
+		id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+		event_count, estimated_bytes, last_archived_event_id, archived_event_count,
+		archived_uncompressed_bytes, archived_compressed_bytes, archive_digest,
+		manifest_file, manifest_sha256, created_at_ms, updated_at_ms, started_at_ms,
+		archived_at_ms, verified_at_ms
+	) values ('run-post-state-b', ?, ?, ?, ?, ?, 3, 1, 10, 3, 1, 10, 10, 'digest3', 'run-post-state-b/manifest.json', 'manifest-sha3', ?, ?, ?, ?, ?)`,
+		RunModeManual, SchemaVersion, FormatGzipJSONLV1, StatusVerified, bucketMS+hourMS, nowMS+40, nowMS+40, nowMS+40, nowMS+40, nowMS+40)
+	archiveTestExec(t, db, `insert into usage_archive_segments (
+		run_id, sequence, status, file_name, first_event_id, last_event_id,
+		min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+		content_sha256, event_hash_digest, created_at_ms, verified_at_ms
+	) values ('run-post-state-b', 1, ?, 'run-post-state-b/segment-000001.jsonl.gz', 3, 3, ?, ?, 1, 10, 10, 'sha3', 'digest3', ?, ?)`,
+		SegmentStatusVerified, bucketMS+10_000, bucketMS+10_000, nowMS+40, nowMS+40)
+	archiveTestExec(t, db, `insert into usage_archive_event_refs (
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms
+	) values (?, 'run-post-state-b', 1, 3, ?, ?)`, ev3Hash, bucketMS+10_000, nowMS+40)
+
+	if _, err := repo.BeginDelete(ctx, "run-post-state-b", nowMS+50); err != nil {
+		t.Fatalf("BeginDelete after State B cube migration failed: %v", err)
+	}
+	delRes2, err := repo.DeleteBatch(ctx, "run-post-state-b", 10, nowMS+60, archiveTestFileVerifier)
+	if err != nil || !delRes2.Completed || delRes2.Run.DeletedEventCount != 1 {
+		t.Fatalf("DeleteBatch after State B cube migration = %+v, err=%v", delRes2, err)
 	}
 }
 

@@ -28,6 +28,7 @@ import (
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagearchive"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagecube"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagepricing"
@@ -131,6 +132,13 @@ type UsagePricingCatchUpResult = usagepricing.CatchUpResult
 type UsagePricingHourlyFilter = usagepricing.HourlyFilter
 type UsagePricingHourlyRow = usagepricing.HourlyRow
 type UsagePricingAccountRow = usagepricing.AccountRow
+type UsageAnalyticsCubeState = usagecube.State
+type UsageAnalyticsCubeCatchUpResult = usagecube.CatchUpResult
+type UsageAnalyticsCubeFilter = usagecube.Filter
+type UsageAnalyticsCubeRow = usagecube.Row
+type UsageAnalyticsCubeCoverage = usagecube.Coverage
+type UsageAnalyticsCubeRangeResult = usagecube.RangeResult
+type UsageClassificationBackfillResult = usageevent.ClassificationBackfillResult
 type UsageMonitoringState = usagemonitoring.State
 type UsageMonitoringCatchUpResult = usagemonitoring.CatchUpResult
 type UsageArchivePreview = usagearchive.Preview
@@ -187,6 +195,7 @@ type Store struct {
 	QuotaSnapshots      quotasnapshot.Repository
 	UsageAggregates     usageaggregate.Repository
 	UsagePricing        usagepricing.Repository
+	UsageCube           usagecube.Repository
 	UsageMonitoring     usagemonitoring.Repository
 	UsageRollups        usagerollup.Repository
 	Identities          identitystoreports.Repository
@@ -223,6 +232,7 @@ func New(db *sql.DB, protector ...*security.Protector) *Store {
 		QuotaSnapshots:      quotasnapshot.New(db),
 		UsageAggregates:     usageaggregate.New(db),
 		UsagePricing:        usagepricing.New(db),
+		UsageCube:           usagecube.New(db),
 		UsageMonitoring:     usagemonitoring.New(db),
 		UsageRollups:        usagerollup.New(db),
 		Identities:          adaptersqliteidentity.New(db),
@@ -679,6 +689,28 @@ func (s *Store) CatchUpUsagePricing(ctx context.Context, limit int, nowMS int64)
 func (s *Store) RecordUsagePricingFailure(ctx context.Context, rollupErr error, nowMS int64) error {
 	return s.UsagePricing.RecordFailure(ctx, rollupErr, nowMS)
 }
+func (s *Store) CatchUpUsageAnalyticsCube(ctx context.Context, limit int, nowMS int64) (UsageAnalyticsCubeCatchUpResult, error) {
+	ready, err := s.UsageCacheAccountingMigrationReady(ctx)
+	if err != nil {
+		return UsageAnalyticsCubeCatchUpResult{}, err
+	}
+	if !ready {
+		return UsageAnalyticsCubeCatchUpResult{Pending: true}, nil
+	}
+	return s.UsageCube.CatchUp(ctx, limit, nowMS)
+}
+
+func (s *Store) RecordUsageAnalyticsCubeFailure(ctx context.Context, cubeErr error, nowMS int64) error {
+	return s.UsageCube.RecordFailure(ctx, cubeErr, nowMS)
+}
+
+func (s *Store) UsageAnalyticsCubeState(ctx context.Context) (UsageAnalyticsCubeState, error) {
+	return s.UsageCube.State(ctx)
+}
+
+func (s *Store) QueryUsageAnalyticsCubeRange(ctx context.Context, filter UsageAnalyticsCubeFilter) (UsageAnalyticsCubeRangeResult, error) {
+	return s.UsageCube.QueryRange(ctx, filter)
+}
 
 func (s *Store) CatchUpIdentityProjection(ctx context.Context, limit int, nowMS int64) (identityprojectionports.CatchUpResult, error) {
 	if s == nil || s.IdentityProjections == nil {
@@ -1086,6 +1118,9 @@ func (s *Store) BackfillUsageResponseMetadata(ctx context.Context, batchLimit in
 
 func (s *Store) UsageResponseMetadataBackfillPending(ctx context.Context) (bool, error) {
 	return s.UsageEvents.ResponseMetadataBackfillPending(ctx)
+}
+func (s *Store) BackfillUsageClassification(ctx context.Context, batchLimit int) (UsageClassificationBackfillResult, error) {
+	return s.UsageEvents.BackfillClassification(ctx, batchLimit)
 }
 
 func (s *Store) Counts(ctx context.Context) (events int64, deadLetters int64, err error) {

@@ -99,19 +99,23 @@ vi.mock('@/features/model-price-attention', async (importOriginal) => {
     useModelPriceAttention: () => mocks.attention,
   };
 });
-vi.mock('@/features/monitoring/hooks/useUsageData', () => ({
-  useUsageData: () => ({
-    loading: mocks.usage.loading,
-    modelPrices: mocks.prices,
-    modelPricesLoaded: mocks.usage.modelPricesLoaded,
-    modelPricesLoading: mocks.usage.modelPricesLoading,
-    modelPricesScopeKey: mocks.usage.modelPricesScopeKey,
-    reloadModelPrices: mocks.reload,
-    setModelPrices: mocks.save,
-    syncModelPrices: mocks.sync,
-    usageServiceAvailable: true,
-  }),
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    useUsageData: () => ({
+      loading: mocks.usage.loading,
+      modelPrices: mocks.prices,
+      modelPricesLoaded: mocks.usage.modelPricesLoaded,
+      modelPricesLoading: mocks.usage.modelPricesLoading,
+      modelPricesScopeKey: mocks.usage.modelPricesScopeKey,
+      reloadModelPrices: mocks.reload,
+      setModelPrices: mocks.save,
+      syncModelPrices: mocks.sync,
+      usageServiceAvailable: true,
+    }),
+  };
+});
 
 // Synthetic published-price shape; this exercises the real edit/save consumer,
 // not historical database migration or upgrade qualification.

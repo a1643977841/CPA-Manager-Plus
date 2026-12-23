@@ -91,10 +91,12 @@ export interface UsageImportOptions {
 
 export interface UseUsageDataOptions {
   loadUsageEvents?: boolean;
+  paused?: boolean;
 }
 
 export function useUsageData({
   loadUsageEvents = true,
+  paused = false,
 }: UseUsageDataOptions = {}): UseUsageDataReturn {
   const managementKey = useAuthStore((state) => state.managementKey);
   const apiBase = useAuthStore((state) => state.apiBase);
@@ -162,7 +164,9 @@ export function useUsageData({
   );
   const priceSaveQueueRef = useRef<{ scope: string; tail: Promise<void> } | null>(null);
   // The mount effect always starts a price read when uncached, so the first render is loading.
-  const [modelPricesLoading, setModelPricesLoading] = useState(() => !initialPricesSnapshot);
+  const [modelPricesLoading, setModelPricesLoading] = useState(
+    () => !paused && !initialPricesSnapshot
+  );
 
   // Another connection's prices must not survive a scope switch, and any
   // in-flight read/migration/write for the old scope becomes stale.
@@ -189,7 +193,7 @@ export function useUsageData({
         confirmedModelPricesRef.current = {};
         modelPricesRef.current = {};
         setModelPricesState({});
-        setModelPricesLoading(true);
+        setModelPricesLoading(!paused);
       }
     }
     return () => {
@@ -470,6 +474,9 @@ export function useUsageData({
   }, [loadUsageEvents, managementKey, usageEventsServiceBase]);
 
   useEffect(() => {
+    if (paused) {
+      return;
+    }
     const pricesSnapshot = !availabilityChecking
       ? readSwrSnapshot<Record<string, ModelPrice>>(swrScopeKey, MODEL_PRICES_SWR_QUERY_KEY)
       : null;
@@ -502,6 +509,7 @@ export function useUsageData({
     loadApiKeyAliases,
     loadModelPricesFromStorage,
     loadUsage,
+    paused,
     swrScopeKey,
   ]);
 

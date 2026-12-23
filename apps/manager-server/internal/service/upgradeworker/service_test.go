@@ -103,33 +103,10 @@ func newLegacySourceAndCopiedTarget(t *testing.T, withParityGap bool) (sourceRoo
 		_ = db.Close()
 		t.Fatalf("disable foreign keys: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `usage\_coverage\_incomplete\_days`} {
-		rows, err := conn.QueryContext(context.Background(),
-			`select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
-		if err != nil {
-			_ = conn.Close()
-			_ = db.Close()
-			t.Fatalf("query v2 tables: %v", err)
-		}
-		var names []string
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				_ = rows.Close()
-				_ = conn.Close()
-				_ = db.Close()
-				t.Fatalf("scan table: %v", err)
-			}
-			names = append(names, name)
-		}
-		_ = rows.Close()
-		for _, name := range names {
-			if _, err := conn.ExecContext(context.Background(), `drop table `+name); err != nil {
-				_ = conn.Close()
-				_ = db.Close()
-				t.Fatalf("drop table %s: %v", name, err)
-			}
-		}
+	if err := stripV2SchemaForLegacyFixture(context.Background(), conn); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatalf("strip v2-only fixture schema: %v", err)
 	}
 	if _, err := conn.ExecContext(context.Background(), `pragma user_version = 0`); err != nil {
 		_ = conn.Close()
@@ -169,6 +146,52 @@ func newLegacySourceAndCopiedTarget(t *testing.T, withParityGap bool) (sourceRoo
 		t.Fatalf("copy in target: %v", err)
 	}
 	return sourceRoot, targetRoot, bundleDir
+}
+
+func stripV2SchemaForLegacyFixture(ctx context.Context, conn *sql.Conn) error {
+	for _, pattern := range []string{
+		`gateway\_%`,
+		`fresh\_%`,
+		`upgrade\_%`,
+		`usage\_coverage\_incomplete\_days`,
+		`usage\_analytics\_cube\_state`,
+		`usage\_analytics\_hourly\_cube\_v1`,
+	} {
+		rows, err := conn.QueryContext(ctx,
+			`select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
+		if err != nil {
+			return fmt.Errorf("query v2 tables (%s): %w", pattern, err)
+		}
+		var names []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan table: %w", err)
+			}
+			names = append(names, name)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close table list: %w", err)
+		}
+		for _, name := range names {
+			if _, err := conn.ExecContext(ctx, `drop table `+name); err != nil {
+				return fmt.Errorf("drop table %s: %w", name, err)
+			}
+		}
+	}
+	for _, stmt := range []string{
+		`alter table usage_events drop column client_category`,
+		`alter table usage_events drop column fail_code`,
+		`alter table usage_monitoring_event_projection_v1 drop column client_category`,
+		`alter table usage_monitoring_event_projection_v1 drop column fail_code`,
+		`alter table usage_monitoring_event_projection_v1 drop column response_model`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
+	return nil
 }
 
 func newShortSocketPath(t *testing.T) string {
@@ -1794,33 +1817,10 @@ func TestWorkerReconcileTruncated400PendingDaysSucceedsWithAcknowledgeAllMismatc
 		_ = srcDB.Close()
 		t.Fatalf("disable foreign keys: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `usage\_coverage\_incomplete\_days`} {
-		rows, err := conn.QueryContext(ctx,
-			`select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
-		if err != nil {
-			_ = conn.Close()
-			_ = srcDB.Close()
-			t.Fatalf("query v2 tables: %v", err)
-		}
-		var names []string
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				_ = rows.Close()
-				_ = conn.Close()
-				_ = srcDB.Close()
-				t.Fatalf("scan table: %v", err)
-			}
-			names = append(names, name)
-		}
-		_ = rows.Close()
-		for _, name := range names {
-			if _, err := conn.ExecContext(ctx, `drop table `+name); err != nil {
-				_ = conn.Close()
-				_ = srcDB.Close()
-				t.Fatalf("drop table %s: %v", name, err)
-			}
-		}
+	if err := stripV2SchemaForLegacyFixture(ctx, conn); err != nil {
+		_ = conn.Close()
+		_ = srcDB.Close()
+		t.Fatalf("strip v2-only fixture schema: %v", err)
 	}
 	if _, err := conn.ExecContext(ctx, `pragma user_version = 0`); err != nil {
 		_ = conn.Close()
@@ -5088,25 +5088,10 @@ func TestUpgradeWorkerSupportsDeferredThinBackupTarget(t *testing.T) {
 		t.Fatalf("source conn: %v", err)
 	}
 	_, _ = conn.ExecContext(context.Background(), `pragma foreign_keys = off`)
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `usage\_coverage\_incomplete\_days`} {
-		rows, qErr := conn.QueryContext(context.Background(), `select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
-		if qErr != nil {
-			t.Fatalf("list v2 tables: %v", qErr)
-		}
-		var names []string
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				t.Fatalf("scan table: %v", err)
-			}
-			names = append(names, name)
-		}
-		_ = rows.Close()
-		for _, name := range names {
-			if _, err := conn.ExecContext(context.Background(), `drop table `+name); err != nil {
-				t.Fatalf("drop %s: %v", name, err)
-			}
-		}
+	if err := stripV2SchemaForLegacyFixture(context.Background(), conn); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatalf("strip v2-only fixture schema: %v", err)
 	}
 	_, _ = conn.ExecContext(context.Background(), `pragma wal_checkpoint(truncate)`)
 	_ = conn.Close()

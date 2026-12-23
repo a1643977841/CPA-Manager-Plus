@@ -26,20 +26,18 @@ import {
   type UsageDetailWithEndpoint,
 } from '@/utils/usage';
 import {
+  buildMonitoringSourceDisplay,
   formatApiKeyHashLabel,
   joinUnique,
   maskAuthIndex,
   maskEmailLike,
   readString,
-} from './base';
-import {
   resolveApiKeyDisplayName,
   sanitizeApiKeyDisplayText,
   type ApiKeyDisplayInfo,
-} from './apiKeys';
+} from '@/entities/monitoring';
 import { buildMonitoringAccountRowId, normalizeMonitoringProvider } from './accountIdentity';
 import { buildDayLabel, buildHourLabel, buildLocalDayKey, padNumber } from './range';
-import { buildMonitoringSourceDisplay } from './sourceDisplay';
 import type {
   MonitoringAccountModelSpendRow,
   MonitoringAccountRow,
@@ -361,6 +359,12 @@ export const buildAnalyticsFilters = (
   }
   if (isActiveFilterValue(scopeFilters.requestType)) {
     filters.request_types = [scopeFilters.requestType!.trim()];
+  }
+  if (isActiveFilterValue(scopeFilters.clientCategory)) {
+    filters.client_category = scopeFilters.clientCategory!.trim();
+  }
+  if (isActiveFilterValue(scopeFilters.failCode)) {
+    filters.fail_code = scopeFilters.failCode!.trim();
   }
   if (scopeFilters.status === 'success') {
     filters.include_failed = false;
@@ -1119,6 +1123,8 @@ export const buildUsageDetailsFromAnalyticsEvents = (
       failed: item.failed === true,
       fail_status_code: item.fail_status_code ?? null,
       fail_summary: readString(item.fail_summary),
+      fail_code: readString(item.fail_code),
+      client_category: readString(item.client_category),
       response_metadata: item.response_metadata,
       header_quota_recover_at_ms: item.header_quota_recover_at_ms ?? null,
       header_quota_used_percent: item.header_quota_used_percent ?? null,

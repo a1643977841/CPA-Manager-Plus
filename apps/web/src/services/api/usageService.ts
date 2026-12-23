@@ -1,11 +1,15 @@
 import axios, { type AxiosRequestConfig } from 'axios';
-import type { UsagePayload } from '@/features/monitoring/hooks/useUsageData';
+import type { UsagePayload } from '@/entities/monitoring';
 import type { QuotaModelScope } from '@/types';
 import { clearSwrCache } from '@/services/cache/swrCache';
 import { normalizeApiBase } from '@/utils/connection';
 import { isProxyRedirectFailure, withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
 import type { ModelPrice } from '@/utils/usage';
+import type {
+  AnalyticsTelemetryDimension,
+  AnalyticsTpsMode,
+} from './usageServiceIdentity';
 import type { UsageServiceHistoricalBackfillStatus } from './historicalBackfill';
 
 const USAGE_SERVICE_ERROR_CODES = new Set([
@@ -940,6 +944,8 @@ export interface MonitoringAnalyticsFilters {
   source_hashes?: string[];
   project_ids?: string[];
   request_types?: string[];
+  client_category?: string;
+  fail_code?: string;
   header_error_kinds?: string[];
   header_error_codes?: string[];
   header_quota_plans?: string[];
@@ -1353,6 +1359,7 @@ export interface MonitoringAnalyticsHeatmapPoint {
   tokens: number;
   cost: number;
   failure_rate: number;
+  priced_calls?: number;
   model_contributors?: MonitoringAnalyticsHeatmapContributor[];
   api_key_contributors?: MonitoringAnalyticsHeatmapContributor[];
   provider_contributors?: MonitoringAnalyticsHeatmapContributor[];
@@ -1851,6 +1858,8 @@ export interface MonitoringAnalyticsEventRow {
   endpoint: string;
   method: string;
   path: string;
+  client_category?: string;
+  fail_code?: string;
   client_ip?: string;
   x_forwarded_for?: string;
   user_agent?: string;
@@ -1951,6 +1960,7 @@ export interface MonitoringAnalyticsCoverage {
 export interface MonitoringAnalyticsResponse {
   generated_at_ms: number;
   granularity: 'hour' | 'day' | string;
+  first_stored_ms?: number | null;
   coverage?: MonitoringAnalyticsCoverage;
   summary?: MonitoringAnalyticsSummary;
   summary_comparison?: MonitoringAnalyticsSummaryComparison;
@@ -1975,11 +1985,270 @@ export interface MonitoringAnalyticsResponse {
   drilldown_preview?: MonitoringAnalyticsEventsResponse;
 }
 
+export type AnalyticsCubeGranularity = 'auto' | 'hour' | 'day' | 'week';
+
+export type AnalyticsCubeCompareMode =
+  | 'previous_span'
+  | 'same_time_previous_day'
+  | 'same_time_previous_week';
+
+export interface AnalyticsCubeRequest {
+  from_ms: number;
+  to_ms: number;
+  timezone?: string;
+  granularity?: AnalyticsCubeGranularity;
+  compare_mode?: AnalyticsCubeCompareMode;
+  include_comparison?: boolean;
+  search_query?: string;
+  search_api_key_hash?: string;
+  filters?: MonitoringAnalyticsFilters;
+}
+
+export type AnalyticsComparisonKind = 'normal' | 'new' | 'noise' | 'unavailable';
+
+export interface AnalyticsComparisonMetric {
+  current: number;
+  previous: number;
+  baseline: number;
+  delta: number;
+  delta_pct: number | null;
+  kind: AnalyticsComparisonKind;
+}
+
+export interface AnalyticsCubeWindow {
+  from_ms: number;
+  to_ms: number;
+  timezone: string;
+  requested_granularity: AnalyticsCubeGranularity;
+  granularity: 'hour' | 'day' | 'week';
+  coarsened: boolean;
+  first_stored_ms?: number | null;
+}
+
+export interface AnalyticsCubePricing {
+  pricing_unavailable: boolean;
+  priced_requests: number;
+  total_requests: number;
+  priced_ratio: number;
+  historical_banding_partial: boolean;
+  degraded_reason?: string;
+}
+
+export interface AnalyticsCubeComparisonSeriesPoint {
+  offset_index: number;
+  bucket_ms: number;
+  calls: number;
+  total_tokens: number;
+  cost_usd: number;
+  priced_calls?: number;
+  avg_latency_ms: number | null;
+}
+
+export interface AnalyticsCubeComparison {
+  compare_mode?: AnalyticsCubeCompareMode;
+  window: AnalyticsCubeWindow;
+  coverage: MonitoringAnalyticsCoverage;
+  pricing: AnalyticsCubePricing;
+  baseline_mode: 'robust' | 'raw' | 'unavailable';
+  active_buckets: number;
+  metrics: {
+    cost_usd: AnalyticsComparisonMetric;
+    total_tokens: AnalyticsComparisonMetric;
+    calls: AnalyticsComparisonMetric;
+    avg_latency_ms: AnalyticsComparisonMetric;
+  };
+  series: AnalyticsCubeComparisonSeriesPoint[];
+}
+
+export interface AnalyticsCubeResponse {
+  generated_at_ms: number;
+  source: 'cube' | 'raw';
+  window: AnalyticsCubeWindow;
+  coverage: MonitoringAnalyticsCoverage;
+  pricing: AnalyticsCubePricing;
+  dims: {
+    models: string[];
+    providers: string[];
+    api_keys: string[];
+    credentials: string[];
+  };
+  columns: readonly string[];
+  rows: number[][];
+  comparison?: AnalyticsCubeComparison | null;
+}
+
+export interface AnalyticsClientsRequest {
+  from_ms: number;
+  to_ms: number;
+  search_query?: string;
+  search_api_key_hash?: string;
+  filters?: MonitoringAnalyticsFilters;
+}
+
+export interface AnalyticsClientCategoryRow {
+  category: string;
+  calls: number;
+  failed_calls: number;
+  success_rate: number;
+  total_tokens: number;
+  avg_latency_ms: number | null;
+  share_pct: number;
+  raw_prefixes?: string[];
+}
+
+export interface AnalyticsClientsResponse {
+  generated_at_ms: number;
+  coverage: {
+    fact_requests: number;
+    retained_requests: number;
+    retention_start_ms: number | null;
+    is_truncated_by_retention: boolean;
+    analytics_coverage?: MonitoringAnalyticsCoverage;
+  };
+  categories: AnalyticsClientCategoryRow[];
+}
+
+export interface AnalyticsTelemetryRequest {
+  from_ms: number;
+  to_ms: number;
+  timezone?: string;
+  granularity?: 'auto' | 'hour' | 'day';
+  tps_mode?: AnalyticsTpsMode;
+  dimension?: AnalyticsTelemetryDimension;
+  search_query?: string;
+  search_api_key_hash?: string;
+  filters?: MonitoringAnalyticsFilters;
+}
+
+export interface AnalyticsDistributionStats {
+  samples: number;
+  sampled: boolean;
+  avg: number | null;
+  p50: number | null;
+  p95: number | null;
+}
+
+export interface AnalyticsTelemetryBucket {
+  bucket_ms: number;
+  calls: number;
+  failed_calls: number;
+  latency_p50_ms: number | null;
+  latency_p95_ms: number | null;
+  ttft_p50_ms: number | null;
+  ttft_p95_ms: number | null;
+  tps_p50: number | null;
+  tps_p95: number | null;
+  rate_limit_429: number;
+  upstream_5xx: number;
+  stream_truncated: number;
+  force_cooldown: number;
+  other_failed: number;
+  client_canceled_499?: number;
+}
+
+export interface AnalyticsTelemetryDimensionRow {
+  key: string;
+  secondary_key?: string;
+  calls: number;
+  failed_calls: number;
+  success_rate: number;
+  latency: AnalyticsDistributionStats;
+  ttft: AnalyticsDistributionStats;
+  tps: AnalyticsDistributionStats;
+}
+
+export interface AnalyticsTelemetryScatterPoint {
+  timestamp_ms: number;
+  ttft_ms: number;
+  latency_ms: number;
+  tps: number | null;
+  model: string;
+  provider: string;
+  failed: boolean;
+}
+
+export interface AnalyticsTelemetryMover {
+  key: string;
+  dimension: AnalyticsTelemetryDimension;
+  current_calls: number;
+  previous_calls: number;
+  baseline_calls: number;
+  delta_calls: number;
+  delta_pct: number | null;
+  z_score: number | null;
+  direction: 'riser' | 'faller';
+  kind: 'normal' | 'new' | 'silent';
+}
+
+export interface AnalyticsFailureGroup {
+  model: string;
+  provider: string;
+  credential: string;
+  calls: number;
+  share_pct: number;
+  latest_timestamp_ms: number;
+  status_code_counts: Record<string, number>;
+  fail_code_counts: Record<string, number>;
+  sample_summary?: string;
+}
+
+export interface AnalyticsSubstitutionPair {
+  requested_model: string;
+  response_model: string;
+  resolved_model: string;
+  calls: number;
+  share_pct: number;
+  matches_resolved: boolean;
+  is_variant_suffix?: boolean;
+}
+
+export interface AnalyticsTelemetryResponse {
+  generated_at_ms: number;
+  tps_mode: AnalyticsTpsMode;
+  dimension: AnalyticsTelemetryDimension;
+  window: AnalyticsCubeWindow;
+  coverage: {
+    fact_requests: number;
+    retained_requests: number;
+    retention_start_ms: number | null;
+    is_truncated_by_retention: boolean;
+    missing_response_model_calls: number;
+    analytics_coverage?: MonitoringAnalyticsCoverage;
+  };
+  summary: {
+    total_calls: number;
+    failed_calls: number;
+    success_rate: number;
+    latency: AnalyticsDistributionStats;
+    ttft: AnalyticsDistributionStats;
+    tps: AnalyticsDistributionStats;
+  };
+  buckets: AnalyticsTelemetryBucket[];
+  by_dimension: AnalyticsTelemetryDimensionRow[];
+  model_provider_matrix: AnalyticsTelemetryDimensionRow[];
+  scatter: AnalyticsTelemetryScatterPoint[];
+  movers: {
+    risers: AnalyticsTelemetryMover[];
+    fallers: AnalyticsTelemetryMover[];
+    baseline_mode: 'robust' | 'raw' | 'unavailable';
+  };
+  failure_groups: AnalyticsFailureGroup[];
+  substitution_pairs: AnalyticsSubstitutionPair[];
+}
+
 const USAGE_SERVICE_TIMEOUT_MS = 30 * 1000;
 const USAGE_SERVICE_TRANSFER_TIMEOUT_MS = 60 * 1000;
 const USAGE_IMPORT_CHUNK_TIMEOUT_MS = 5 * 60 * 1000;
 const CODEX_INSPECTION_RUN_TIMEOUT_MS = 10 * 60 * 1000;
 export {
+  ANALYTICS_CUBE_COLUMNS,
+  ANALYTICS_TELEMETRY_DIMENSIONS,
+  ANALYTICS_TELEMETRY_FAILURE_LANES,
+  ANALYTICS_TPS_MODES,
+  type AnalyticsCubeColumn,
+  type AnalyticsTelemetryDimension,
+  type AnalyticsTelemetryFailureLane,
+  type AnalyticsTpsMode,
   LEGACY_USAGE_SERVICE_ID,
   LEGACY_USAGE_SERVICE_IDS,
   LEGACY_USAGE_SERVICE_LAST_CPA_BASE_KEY,
@@ -3260,6 +3529,82 @@ export const monitoringAnalyticsApi = {
         }
       );
       return response.data;
+    });
+  },
+  getAnalyticsCube: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsCubeRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsCubeResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsCubeResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/cube'),
+        request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAnalyticsClients: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsClientsRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsClientsResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsClientsResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/clients'),
+        request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAnalyticsTelemetry: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsTelemetryRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsTelemetryResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsTelemetryResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/telemetry'),
+        request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      const data = response.data;
+      return {
+        ...data,
+        buckets: Array.isArray(data.buckets)
+          ? data.buckets.map((bucket) => ({
+              ...bucket,
+              client_canceled_499:
+                typeof bucket.client_canceled_499 === 'number' &&
+                Number.isFinite(bucket.client_canceled_499)
+                  ? bucket.client_canceled_499
+                  : 0,
+            }))
+          : [],
+        substitution_pairs: Array.isArray(data.substitution_pairs)
+          ? data.substitution_pairs.map((pair) => ({
+              ...pair,
+              is_variant_suffix: Boolean(pair.is_variant_suffix),
+            }))
+          : [],
+      };
     });
   },
 };

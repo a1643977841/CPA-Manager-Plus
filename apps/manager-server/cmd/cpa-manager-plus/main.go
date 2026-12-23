@@ -543,7 +543,12 @@ func runServerWithOptions(options legacypreflight.Options) {
 	accountHistoryRollupWorker.SetInitialDelay(0)
 	usageDerivedRollupWorker := worker.NewUsagePricingRollupWorker(db)
 	usageDerivedRollupWorker.SetInitialDelay(3 * time.Second)
-	serverApp.AppContext().ModelPriceService.SetPricesChangedNotifier(usageDerivedRollupWorker.Wake)
+	usageAnalyticsCubeWorker := worker.NewUsageAnalyticsCubeWorker(db)
+	usageAnalyticsCubeWorker.SetInitialDelay(10 * time.Second)
+	serverApp.AppContext().ModelPriceService.SetPricesChangedNotifier(func() {
+		usageDerivedRollupWorker.Wake()
+		usageAnalyticsCubeWorker.Wake()
+	})
 	var usageHourlyAggregateWorker *worker.UsageHourlyAggregateWorker
 	if cfg.DashboardHourlyRollupEnabled {
 		usageHourlyAggregateWorker = worker.NewUsageHourlyAggregateWorker(db)
@@ -559,6 +564,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		if usageHourlyAggregateWorker != nil {
 			usageHourlyAggregateWorker.Wake()
 		}
+		usageAnalyticsCubeWorker.Wake()
 		identityProjectionWorker.Wake()
 	}
 	serverApp.AppContext().UsageService.SetEventsInsertedNotifier(wakeRollupWorkers)
@@ -573,6 +579,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		accountHistoryRollupWorker,
 		usageDerivedRollupWorker,
 		usageHourlyAggregateWorker,
+		usageAnalyticsCubeWorker,
 		collector.UsageEventHandlerFunc(func(ctx context.Context, _ collector.RuntimeConfig, events []usage.Event) {
 			identityProjectionWorker.HandleUsageEvents(ctx, events)
 		}),
@@ -787,6 +794,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		if usageHourlyAggregateWorker != nil {
 			usageHourlyAggregateWorker.Start(ctx)
 		}
+		usageAnalyticsCubeWorker.Start(ctx)
 		identityProjectionWorker.Start(ctx)
 		db.SetDerivedMaintenanceInitialDelay(18 * time.Second)
 		db.StartDerivedMaintenance(ctx)
@@ -877,6 +885,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 					automationRuntime.Wait,
 					accountHistoryRollupWorker.Wait,
 					usageDerivedRollupWorker.Wait,
+					usageAnalyticsCubeWorker.Wait,
 					usageHourlyAggregateWorker.Wait,
 					legacyQuotaSnapshotMigrationWorker.Wait,
 					identityProjectionWorker.Wait,

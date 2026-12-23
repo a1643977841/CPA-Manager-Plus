@@ -5782,3 +5782,292 @@ func TestMigrateUpgradesPreRetiredByRequestIDSecretHistoryTable(t *testing.T) {
 		t.Fatalf("idx_fresh_client_api_key_secret_history_req count = %d, err = %v", idxCount, err)
 	}
 }
+
+func TestMigratePhase0UsageAnalyticsSchemaAndIndexes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "phase0-upgrade.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	ctx := context.Background()
+
+	// Drop new columns/tables to simulate upgrading an existing database.
+	for _, stmt := range []string{
+		`alter table usage_events drop column fail_code`,
+		`alter table usage_events drop column client_category`,
+		`alter table usage_monitoring_event_projection_v1 drop column response_model`,
+		`alter table usage_monitoring_event_projection_v1 drop column fail_code`,
+		`alter table usage_monitoring_event_projection_v1 drop column client_category`,
+		`drop table usage_analytics_hourly_cube_v1`,
+		`drop table usage_analytics_cube_state`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			_ = db.Close()
+			t.Fatalf("prepare legacy schema (%s): %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy sqlite: %v", err)
+	}
+
+	// Reopen twice to verify idempotency.
+	for attempt := range 2 {
+		db, err = Open(path)
+		if err != nil {
+			t.Fatalf("reopen migrate attempt %d: %v", attempt, err)
+		}
+		eventCols := migrationTableColumns(t, db, "usage_events")
+		for _, col := range []string{"fail_code", "client_category"} {
+			if !eventCols[col] {
+				_ = db.Close()
+				t.Fatalf("attempt %d: usage_events missing %s", attempt, col)
+			}
+		}
+		projCols := migrationTableColumns(t, db, "usage_monitoring_event_projection_v1")
+		for _, col := range []string{"response_model", "fail_code", "client_category"} {
+			if !projCols[col] {
+				_ = db.Close()
+				t.Fatalf("attempt %d: usage_monitoring_event_projection_v1 missing %s", attempt, col)
+			}
+		}
+		cubeCols := migrationTableColumns(t, db, "usage_analytics_hourly_cube_v1")
+		for _, col := range []string{
+			"structure_revision", "bucket_ms", "analytics_model", "billing_model", "pricing_model",
+			"context_threshold_tokens", "service_tier", "provider", "api_key_hash", "auth_file_snapshot", "failed",
+			"calls", "input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_creation_tokens",
+			"normalized_uncached_input_tokens", "normalized_total_input_tokens", "normalized_cache_read_tokens", "normalized_cache_creation_tokens",
+			"long_input_tokens", "long_output_tokens", "long_cached_tokens", "long_cache_read_tokens", "long_cache_creation_tokens",
+			"total_tokens", "latency_sum_ms", "latency_samples",
+			"ttft_sum_ms", "ttft_samples", "stream_calls", "stream_output_tokens", "stream_reasoning_tokens", "stream_decode_ms_sum",
+		} {
+			if !cubeCols[col] {
+				_ = db.Close()
+				t.Fatalf("attempt %d: usage_analytics_hourly_cube_v1 missing %s", attempt, col)
+			}
+		}
+		var status string
+		if err := db.QueryRowContext(ctx, `select status from usage_analytics_cube_state where rollup_name = 'cube_v1'`).Scan(&status); err != nil {
+			_ = db.Close()
+			t.Fatalf("attempt %d: read cube state: %v", attempt, err)
+		}
+		if status != "pending" {
+			_ = db.Close()
+			t.Fatalf("attempt %d: cube state status = %q, want pending", attempt, status)
+		}
+		if err := RunDerivedStartupMaintenance(ctx, db); err != nil {
+			_ = db.Close()
+			t.Fatalf("attempt %d: RunDerivedStartupMaintenance: %v", attempt, err)
+		}
+		for _, indexName := range []string{
+			"idx_usage_events_failed_ts",
+			"idx_usage_events_ts_client_cat",
+			"idx_usage_analytics_cube_rev_bucket",
+		} {
+			var count int
+			if err := db.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'index' and name = ?`, indexName).Scan(&count); err != nil || count != 1 {
+				_ = db.Close()
+				t.Fatalf("attempt %d: expected index %s count=1, got %d err=%v", attempt, indexName, count, err)
+			}
+		}
+		var clientCatIndexSQL string
+		if err := db.QueryRowContext(ctx, `select coalesce(sql, '') from sqlite_master where type = 'index' and name = 'idx_usage_events_ts_client_cat'`).Scan(&clientCatIndexSQL); err != nil {
+			_ = db.Close()
+			t.Fatalf("attempt %d: inspect idx_usage_events_ts_client_cat sql: %v", attempt, err)
+		}
+		if strings.Contains(strings.ToLower(clientCatIndexSQL), " where ") {
+			_ = db.Close()
+			t.Fatalf("attempt %d: idx_usage_events_ts_client_cat must be a full index without WHERE predicate, got %q", attempt, clientCatIndexSQL)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close sqlite attempt %d: %v", attempt, err)
+		}
+	}
+}
+
+func TestMigratePhase0CubeStateColumnsAndResetWithoutSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cube-reset.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	ctx := context.Background()
+
+	// Seed cube state + classification checkpoint, then simulate source table missing.
+	if _, err := db.ExecContext(ctx, `insert into usage_rollup_checkpoints (name, last_event_id, updated_at_ms) values ('event_classification_v1', 42, 1000)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("seed classification checkpoint: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `update usage_analytics_cube_state set
+		structure_revision = 'cube-1:rev-old',
+		status = 'ready',
+		coverage_event_id = 42,
+		baseline_floor_event_id = 10,
+		historical_banding_partial = 1
+		where rollup_name = 'cube_v1'`); err != nil {
+		_ = db.Close()
+		t.Fatalf("seed cube state: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `drop table usage_events`); err != nil {
+		_ = db.Close()
+		t.Fatalf("drop usage_events: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	var checkpointCount int
+	if err := reopened.QueryRowContext(ctx, `select count(*) from usage_rollup_checkpoints where name = 'event_classification_v1'`).Scan(&checkpointCount); err != nil {
+		t.Fatalf("query checkpoint: %v", err)
+	}
+	if checkpointCount != 0 {
+		t.Fatalf("event_classification_v1 checkpoint count = %d, want 0", checkpointCount)
+	}
+	var rev string
+	var floor int64
+	var partial int
+	if err := reopened.QueryRowContext(ctx, `select structure_revision, baseline_floor_event_id, historical_banding_partial from usage_analytics_cube_state where rollup_name = 'cube_v1'`).Scan(&rev, &floor, &partial); err != nil {
+		t.Fatalf("query cube state: %v", err)
+	}
+	if rev != "" || floor != 0 || partial != 0 {
+		t.Fatalf("cube state after reset = (rev=%q, floor=%d, partial=%d), want ('', 0, 0)", rev, floor, partial)
+	}
+
+	// Verify idempotent ALTER TABLE upgrade on a legacy usage_analytics_cube_state
+	// lacking baseline_floor_event_id and historical_banding_partial.
+	legacyPath := filepath.Join(t.TempDir(), "cube-state-alter.sqlite")
+	legacyDB, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	for _, stmt := range []string{
+		`drop table usage_analytics_cube_state`,
+		`create table usage_analytics_cube_state (
+			rollup_name text primary key,
+			schema_version integer not null,
+			structure_revision text not null default '',
+			status text not null default 'pending',
+			backfill_last_event_id integer not null default 0,
+			coverage_event_id integer not null default 0,
+			target_event_id integer not null default 0,
+			processed_events integer not null default 0,
+			min_bucket_ms integer,
+			max_bucket_ms integer,
+			last_run_started_at_ms integer,
+			updated_at_ms integer not null default 0,
+			finished_at_ms integer,
+			last_error text
+		)`,
+		`insert into usage_analytics_cube_state (rollup_name, schema_version, structure_revision, status, backfill_last_event_id, coverage_event_id, target_event_id, processed_events, updated_at_ms)
+			values ('cube_v1', 1, '', 'pending', 0, 0, 0, 0, 0)`,
+	} {
+		if _, err := legacyDB.ExecContext(ctx, stmt); err != nil {
+			_ = legacyDB.Close()
+			t.Fatalf("prepare pre-column cube state (%s): %v", stmt, err)
+		}
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+	for attempt := range 2 {
+		upgraded, err := Open(legacyPath)
+		if err != nil {
+			t.Fatalf("reopen legacy cube state attempt %d: %v", attempt, err)
+		}
+		cols := migrationTableColumns(t, upgraded, "usage_analytics_cube_state")
+		if !cols["baseline_floor_event_id"] || !cols["historical_banding_partial"] {
+			_ = upgraded.Close()
+			t.Fatalf("attempt %d: missing upgraded columns in usage_analytics_cube_state: %#v", attempt, cols)
+		}
+		if err := upgraded.Close(); err != nil {
+			t.Fatalf("close upgraded attempt %d: %v", attempt, err)
+		}
+	}
+}
+
+func TestMigratePhase0UsageAnalyticsCubeColumnsUpgradeIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cube-legacy-cols.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	ctx := context.Background()
+	// Replace usage_analytics_hourly_cube_v1 with an older pre-long-context/pre-stream-reasoning definition.
+	for _, stmt := range []string{
+		`drop table usage_analytics_hourly_cube_v1`,
+		`create table usage_analytics_hourly_cube_v1 (
+			structure_revision text not null,
+			bucket_ms integer not null,
+			analytics_model text not null,
+			billing_model text not null,
+			pricing_model text not null,
+			context_threshold_tokens integer not null,
+			service_tier text not null,
+			provider text not null,
+			api_key_hash text not null,
+			auth_file_snapshot text not null,
+			failed integer not null,
+			calls integer not null default 0,
+			input_tokens integer not null default 0,
+			output_tokens integer not null default 0,
+			reasoning_tokens integer not null default 0,
+			cached_tokens integer not null default 0,
+			cache_read_tokens integer not null default 0,
+			cache_creation_tokens integer not null default 0,
+			normalized_uncached_input_tokens integer not null default 0,
+			normalized_total_input_tokens integer not null default 0,
+			normalized_cache_read_tokens integer not null default 0,
+			normalized_cache_creation_tokens integer not null default 0,
+			total_tokens integer not null default 0,
+			latency_sum_ms integer not null default 0,
+			latency_samples integer not null default 0,
+			ttft_sum_ms integer not null default 0,
+			ttft_samples integer not null default 0,
+			stream_calls integer not null default 0,
+			stream_output_tokens integer not null default 0,
+			stream_decode_ms_sum integer not null default 0,
+			updated_at_ms integer not null,
+			primary key (
+				structure_revision, bucket_ms, analytics_model, billing_model, pricing_model,
+				context_threshold_tokens, service_tier, provider, api_key_hash, auth_file_snapshot, failed
+			)
+		)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			_ = db.Close()
+			t.Fatalf("prepare legacy cube table (%s): %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	for attempt := range 2 {
+		upgraded, err := Open(path)
+		if err != nil {
+			t.Fatalf("reopen legacy cube table attempt %d: %v", attempt, err)
+		}
+		cols := migrationTableColumns(t, upgraded, "usage_analytics_hourly_cube_v1")
+		for _, col := range []string{
+			"long_input_tokens",
+			"long_output_tokens",
+			"long_cached_tokens",
+			"long_cache_read_tokens",
+			"long_cache_creation_tokens",
+			"stream_reasoning_tokens",
+		} {
+			if !cols[col] {
+				_ = upgraded.Close()
+				t.Fatalf("attempt %d: upgraded usage_analytics_hourly_cube_v1 missing %s", attempt, col)
+			}
+		}
+		if err := upgraded.Close(); err != nil {
+			t.Fatalf("close upgraded attempt %d: %v", attempt, err)
+		}
+	}
+}

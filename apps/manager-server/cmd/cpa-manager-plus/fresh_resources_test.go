@@ -265,6 +265,12 @@ func TestLegacyBridgePathAllowlistCoversExistingReadAndAuthFlows(t *testing.T) {
 		{resource: "usage-service/quota-cooldowns", method: http.MethodGet, allowed: true},
 		{resource: "usage-service/quota-cooldowns/recover", method: http.MethodPost, allowed: true},
 		{resource: "v0/management/monitoring/analytics", method: http.MethodPost, allowed: true},
+		{resource: "v0/management/monitoring/analytics/cube", method: http.MethodPost, allowed: true},
+		{resource: "v0/management/monitoring/analytics/cube", method: http.MethodGet, allowed: false},
+		{resource: "v0/management/monitoring/analytics/clients", method: http.MethodPost, allowed: true},
+		{resource: "v0/management/monitoring/analytics/clients", method: http.MethodGet, allowed: false},
+		{resource: "v0/management/monitoring/analytics/telemetry", method: http.MethodPost, allowed: true},
+		{resource: "v0/management/monitoring/analytics/telemetry", method: http.MethodGet, allowed: false},
 		{resource: "v0/management/monitoring/header-snapshots", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/monitoring/account-history", method: http.MethodPost, allowed: true},
 		{resource: "v0/management/monitoring/account-window-usage", method: http.MethodPost, allowed: true},
@@ -886,6 +892,7 @@ func TestFreshDerivedRollupAndArchiveWorkersEnableArchiveDeletionAndRetention(t 
 	app.usageDerivedRollupWorker.Wake()
 	app.usageHourlyAggregateWorker.Wake()
 	app.usageProjection.Wake()
+	app.usageAnalyticsCubeWorker.Wake()
 
 	cutoffMS := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
 	created, err := app.legacyApp.UsageService.CreateArchive(t.Context(), cutoffMS)
@@ -909,6 +916,7 @@ func TestFreshDerivedRollupAndArchiveWorkersEnableArchiveDeletionAndRetention(t 
 		app.usageDerivedRollupWorker.Wake()
 		app.usageHourlyAggregateWorker.Wake()
 		app.usageProjection.Wake()
+		app.usageAnalyticsCubeWorker.Wake()
 		time.Sleep(25 * time.Millisecond)
 	}
 	if verifyErr != nil {
@@ -922,6 +930,7 @@ func TestFreshDerivedRollupAndArchiveWorkersEnableArchiveDeletionAndRetention(t 
 			break
 		}
 		app.usageProjection.Wake()
+		app.usageAnalyticsCubeWorker.Wake()
 		time.Sleep(25 * time.Millisecond)
 	}
 	if deleteErr != nil {

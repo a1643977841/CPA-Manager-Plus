@@ -237,20 +237,10 @@ func newDeferredLegacyVolume(t *testing.T, withCold bool, withHot bool) (legacyV
 		_ = db.Close()
 		t.Fatalf("disable fk: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `usage\_coverage\_incomplete\_days`} {
-		names, err := fixtureTableNames(conn, pattern)
-		if err != nil {
-			_ = conn.Close()
-			_ = db.Close()
-			t.Fatalf("list v2 tables: %v", err)
-		}
-		for _, name := range names {
-			if _, err := conn.ExecContext(context.Background(), `drop table `+name); err != nil {
-				_ = conn.Close()
-				_ = db.Close()
-				t.Fatalf("drop v2 table %s: %v", name, err)
-			}
-		}
+	if err := stripV2SchemaForLegacyFixture(context.Background(), conn); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatalf("strip v2-only fixture schema: %v", err)
 	}
 	if _, err := conn.ExecContext(context.Background(), `pragma wal_checkpoint(truncate)`); err != nil {
 		_ = conn.Close()

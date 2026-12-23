@@ -57,6 +57,10 @@ type AnalyticsFilter struct {
 	HeaderErrorCodes []string
 	HeaderQuotaPlans []string
 	HeaderTraceIDs   []string
+	ClientCategories []string
+	FailCodes        []string
+	// AggregateRowLimit caps the rows returned by cube and telemetry bucket queries; zero is unlimited.
+	AggregateRowLimit int
 }
 
 var analyticsSearchTextColumns = usageprojection.SearchColumns
@@ -462,6 +466,8 @@ type EventPageItem struct {
 	ClientIP               string
 	XForwardedFor          string
 	UserAgent              string
+	ClientCategory         string
+	FailCode               string
 	AuthType               string
 	AuthIndex              string
 	Source                 string
@@ -2844,6 +2850,8 @@ func (r *repository) EventsPageWithFilter(ctx context.Context, filter AnalyticsF
 	coalesce(access_token_sha256, ''),
 	generate,
 	stream
+	, coalesce(client_category, ''),
+	coalesce(fail_code, '')
 from usage_events `+where+`
 order by timestamp_ms desc, id desc
 limit ?`, args...)
@@ -2914,6 +2922,8 @@ limit ?`, args...)
 			&accessTokenSHA256,
 			&generateVal,
 			&streamVal,
+			&item.ClientCategory,
+			&item.FailCode,
 		); err != nil {
 			return EventsPage{}, err
 		}
@@ -3229,6 +3239,14 @@ func analyticsWhere(filter AnalyticsFilter) (string, []any) {
 	addInCondition("header_error_code", filter.HeaderErrorCodes)
 	addInCondition("header_quota_plan_type", filter.HeaderQuotaPlans)
 	addInCondition("header_trace_id", filter.HeaderTraceIDs)
+	if normalized := normalizeLowerFilterValues(filter.ClientCategories); len(normalized) > 0 {
+		conditions = append(conditions, "coalesce(nullif(lower(trim(client_category)), ''), 'unknown') in (select value from json_each(?))")
+		args = append(args, encodeJSONFilterValues(normalized))
+	}
+	if normalized := normalizeLowerFilterValues(filter.FailCodes); len(normalized) > 0 {
+		conditions = append(conditions, "lower(trim(coalesce(fail_code, ''))) in (select value from json_each(?))")
+		args = append(args, encodeJSONFilterValues(normalized))
+	}
 	if !filter.IncludeFailed {
 		conditions = append(conditions, "failed = 0")
 	}

@@ -29,6 +29,7 @@ import {
   type ModelPriceUsageSummaryResponse,
 } from '@/services/api/usageService';
 import { useAuthStore, useNotificationStore } from '@/stores';
+import { useUsageData } from '@/entities/monitoring';
 import {
   buildSwrScopeKey,
   captureSwrWriteToken,
@@ -37,7 +38,6 @@ import {
   trackSwrActivity,
   writeSwrSnapshot,
 } from '@/services/cache/swrCache';
-import { useUsageData } from '@/features/monitoring/hooks/useUsageData';
 import {
   resolveAcknowledgedPendingModelsAfterSync,
   useModelPriceAttention,

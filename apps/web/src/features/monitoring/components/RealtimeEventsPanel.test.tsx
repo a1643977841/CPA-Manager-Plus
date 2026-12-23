@@ -891,9 +891,10 @@ describe('RealtimeEventsPanel', () => {
     ] as const;
 
     for (const locale of [enLocale, zhCNLocale, zhTWLocale, ruLocale]) {
-      const monitoring = locale.monitoring as Record<string, string>;
+      const monitoring = locale.monitoring as Record<string, unknown>;
       for (const key of keys) {
-        expect(monitoring[key]?.trim().length).toBeGreaterThan(0);
+        const value = monitoring[key];
+        expect(typeof value === 'string' && value.trim().length > 0).toBe(true);
       }
     }
   });

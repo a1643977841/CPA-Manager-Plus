@@ -1265,7 +1265,7 @@ describe('MonitoringCenterPage hot route URL re-sync', () => {
       useUsageHeaderSnapshotStore: (selector: (state: Record<string, unknown>) => unknown) =>
         selector({ items: [], generatedAtMs: 0 }),
     }));
-    vi.doMock('@/features/monitoring/hooks/useUsageData', () => ({
+    vi.doMock('@/entities/monitoring/hooks/useUsageData', () => ({
       useUsageData: () => ({
         loading: false,
         error: '',

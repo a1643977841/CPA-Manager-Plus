@@ -1942,7 +1942,12 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return allowed(http.MethodGet)
 	case "v0/management/monitoring/header-snapshots":
 		return allowed(http.MethodGet)
-	case "v0/management/monitoring/account-history", "v0/management/monitoring/account-window-usage", "v0/management/monitoring/analytics":
+	case "v0/management/monitoring/account-history",
+		"v0/management/monitoring/account-window-usage",
+		"v0/management/monitoring/analytics",
+		"v0/management/monitoring/analytics/cube",
+		"v0/management/monitoring/analytics/clients",
+		"v0/management/monitoring/analytics/telemetry":
 		return allowed(http.MethodPost)
 	case "v0/management/quota-snapshots", "v0/management/quota-snapshots/query":
 		return allowed(http.MethodPost)

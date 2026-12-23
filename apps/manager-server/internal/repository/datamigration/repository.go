@@ -752,6 +752,16 @@ func invalidateDerivedDataInTx(ctx context.Context, tx *sql.Tx, state *State) er
 	where rollup_name = 'stats_v1' and schema_version = 1`, status, latestEventID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `update usage_analytics_cube_state set
+		structure_revision = '', status = ?,
+		backfill_last_event_id = 0, coverage_event_id = 0, target_event_id = ?,
+		processed_events = 0, baseline_floor_event_id = 0, historical_banding_partial = 0,
+		min_bucket_ms = null, max_bucket_ms = null,
+		last_run_started_at_ms = null, updated_at_ms = 0,
+		finished_at_ms = null, last_error = null
+	where rollup_name = 'cube_v1' and schema_version = 1`, status, latestEventID); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -762,6 +772,7 @@ func clearDerivedBatchInTx(ctx context.Context, tx *sql.Tx, state State, batchSi
 		"usage_account_model_rollups",
 		"usage_dashboard_hourly_rollups",
 		"usage_hourly_aggregate_v1",
+		"usage_analytics_hourly_cube_v1",
 	} {
 		if remaining > 0 {
 			deleted, err := deleteDerivedRowsBatch(ctx, tx, tableName, remaining)
@@ -857,6 +868,16 @@ func finishClearingInTx(ctx context.Context, tx *sql.Tx, state State) (State, er
 		last_run_started_at_ms = null, updated_at_ms = 0,
 		finished_at_ms = null, last_error = null
 	where rollup_name = 'stats_v1' and schema_version = 1`, status, latestEventID); err != nil {
+		return State{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `update usage_analytics_cube_state set
+		structure_revision = '', status = ?, backfill_last_event_id = 0, coverage_event_id = 0,
+		target_event_id = ?, processed_events = 0,
+		baseline_floor_event_id = 0, historical_banding_partial = 0,
+		min_bucket_ms = null, max_bucket_ms = null,
+		last_run_started_at_ms = null, updated_at_ms = 0,
+		finished_at_ms = null, last_error = null
+	where rollup_name = 'cube_v1' and schema_version = 1`, status, latestEventID); err != nil {
 		return State{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `delete from usage_cache_accounting_v2_changes`); err != nil {

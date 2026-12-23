@@ -132,7 +132,7 @@ import {
   type StatusFilter,
 } from '@/features/monitoring/model/monitoringCenterPageModel';
 import { resolveMonitoringDimensionCounts } from '@/features/monitoring/model/monitoringAnalyticsModel';
-import { useUsageData } from '@/features/monitoring/hooks/useUsageData';
+import { useUsageData } from '@/entities/monitoring';
 import { useHeaderSnapshotsLoader } from '@/features/monitoring/hooks/useHeaderSnapshotsLoader';
 import {
   isUsageImportCancelledError,
@@ -210,22 +210,29 @@ const parsePositiveQueryTimestamp = (params: URLSearchParams, key: string) => {
   return Number.isFinite(value) && value > 0 ? value : null;
 };
 
+const MONITORING_DATA_TAB_SET = new Set<string>(['realtime', 'accounts', 'apiKeys']);
+
 const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringUiField> => {
   const overridden = new Set<PersistedMonitoringUiField>();
   const params = new URLSearchParams(search);
   const fromMs = parsePositiveQueryTimestamp(params, 'from_ms');
   const toMs = parsePositiveQueryTimestamp(params, 'to_ms');
   const hasRange = fromMs !== null && toMs !== null && fromMs < toMs;
+  const tab = params.get('tab')?.trim();
   const model = params.get('model')?.trim();
   const apiKeyHash = params.get('api_key_hash')?.trim();
   const apiKeyId = params.get('apiKeyId')?.trim();
   const status = params.get('status')?.trim();
   const provider = params.get('provider')?.trim();
+  const account = params.get('account')?.trim();
+  const channel = params.get('channel')?.trim();
   const searchQuery = params.get('search')?.trim();
   const headerTraceId = params.get('header_trace_id')?.trim();
   const hasStructuredScopeFilter = Boolean(
     params.get('auth_file')?.trim() ||
     params.get('auth_index')?.trim() ||
+    params.get('client_category')?.trim() ||
+    params.get('fail_code')?.trim() ||
     params.get('project_id')?.trim() ||
     params.get('request_type')?.trim() ||
     params.get('min_latency_ms')?.trim() ||
@@ -234,12 +241,15 @@ const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringU
   );
 
   if (
+    (tab && MONITORING_DATA_TAB_SET.has(tab)) ||
     hasRange ||
     model ||
     apiKeyHash ||
     apiKeyId ||
     status ||
     provider ||
+    account ||
+    channel ||
     searchQuery ||
     hasStructuredScopeFilter
   ) {
@@ -250,8 +260,10 @@ const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringU
     overridden.add('customStartInput');
     overridden.add('customEndInput');
   }
+  if (account) overridden.add('selectedAccount');
   if (model) overridden.add('selectedModel');
   if (provider) overridden.add('selectedProvider');
+  if (channel) overridden.add('selectedChannel');
   if (apiKeyHash || apiKeyId) overridden.add('selectedApiKeyHash');
   if (status === 'success' || status === 'failed' || status === 'all') {
     overridden.add('selectedStatus');
@@ -267,6 +279,8 @@ const parseMonitoringDrilldownFilters = (search: string) => {
   return {
     authFile: params.get('auth_file')?.trim() || '',
     authIndex: params.get('auth_index')?.trim() || '',
+    clientCategory: params.get('client_category')?.trim() || '',
+    failCode: params.get('fail_code')?.trim() || '',
     projectId: params.get('project_id')?.trim() || '',
     requestType: params.get('request_type')?.trim() || '',
     minLatencyMs: Number.isFinite(minLatencyMs) && minLatencyMs > 0 ? minLatencyMs : undefined,
@@ -397,6 +411,12 @@ export function MonitoringCenterPage() {
   );
   const [drilldownAuthIndex, setDrilldownAuthIndex] = useState(
     () => initialMonitoringDrilldownFilters.current.authIndex
+  );
+  const [drilldownClientCategory, setDrilldownClientCategory] = useState(
+    () => initialMonitoringDrilldownFilters.current.clientCategory
+  );
+  const [drilldownFailCode, setDrilldownFailCode] = useState(
+    () => initialMonitoringDrilldownFilters.current.failCode
   );
   const [drilldownProjectId, setDrilldownProjectId] = useState(
     () => initialMonitoringDrilldownFilters.current.projectId
@@ -539,15 +559,27 @@ export function MonitoringCenterPage() {
     []
   );
 
+  const stripQueryParams = useCallback(
+    (...keys: string[]) => {
+      const params = new URLSearchParams(location.search);
+      let changed = false;
+      for (const key of keys) {
+        if (!params.has(key)) continue;
+        params.delete(key);
+        changed = true;
+      }
+      if (!changed) return;
+      const nextQuery = params.toString();
+      const nextSearch = nextQuery ? `?${nextQuery}` : '';
+      lastAppliedSearchRef.current = nextSearch;
+      navigate({ pathname: location.pathname, search: nextSearch }, { replace: true });
+    },
+    [location.pathname, location.search, navigate]
+  );
+
   const stripApiKeyIdQueryParam = useCallback(() => {
-    const params = new URLSearchParams(location.search);
-    if (!params.has('apiKeyId')) return;
-    params.delete('apiKeyId');
-    const nextQuery = params.toString();
-    const nextSearch = nextQuery ? `?${nextQuery}` : '';
-    lastAppliedSearchRef.current = nextSearch;
-    navigate({ pathname: location.pathname, search: nextSearch }, { replace: true });
-  }, [location.pathname, location.search, navigate]);
+    stripQueryParams('apiKeyId');
+  }, [stripQueryParams]);
 
   const applyMonitoringUrlState = useCallback((search: string) => {
     const nextUiState = buildMonitoringInitialStateFromQuery(
@@ -577,6 +609,8 @@ export function MonitoringCenterPage() {
     setActiveDataTab(nextUiState.activeDataTab);
     setDrilldownAuthFile(nextDrilldown.authFile);
     setDrilldownAuthIndex(nextDrilldown.authIndex);
+    setDrilldownClientCategory(nextDrilldown.clientCategory);
+    setDrilldownFailCode(nextDrilldown.failCode);
     setDrilldownProjectId(nextDrilldown.projectId);
     setDrilldownRequestType(nextDrilldown.requestType);
     setDrilldownMinLatencyMs(nextDrilldown.minLatencyMs);
@@ -613,18 +647,22 @@ export function MonitoringCenterPage() {
           .filter((hash) => Boolean(hash) && hash !== 'all' && hash !== '__no_matching_api_key_id__')
       )
     );
+    const explicitTabParam = new URLSearchParams(location.search).get('tab')?.trim() || '';
+    const hasExplicitTab = MONITORING_DATA_TAB_SET.has(explicitTabParam);
     setAppliedApiKeyId(apiKeyIdParam);
     if (matchingHashes.length === 0) {
       const unmatchedHash = '__no_matching_api_key_id__';
       urlOverriddenFieldsRef.current.add('selectedApiKeyHash');
-      urlOverriddenFieldsRef.current.add('activeDataTab');
+      if (!hasExplicitTab) {
+        urlOverriddenFieldsRef.current.add('activeDataTab');
+        setActiveDataTab('realtime');
+      }
       setScopedApiKeySelection({
         apiKeyId: apiKeyIdParam,
         primaryHash: unmatchedHash,
         hashes: [unmatchedHash],
       });
       setSelectedApiKeyHash(unmatchedHash);
-      setActiveDataTab('realtime');
       setRealtimePage(1);
       return;
     }
@@ -655,16 +693,18 @@ export function MonitoringCenterPage() {
         ? preferredCandidate
         : matchingHashes[0];
     urlOverriddenFieldsRef.current.add('selectedApiKeyHash');
-    urlOverriddenFieldsRef.current.add('activeDataTab');
+    if (!hasExplicitTab) {
+      urlOverriddenFieldsRef.current.add('activeDataTab');
+      setActiveDataTab('realtime');
+    }
     setScopedApiKeySelection({
       apiKeyId: apiKeyIdParam,
       primaryHash: targetHash,
       hashes: matchingHashes.length > 0 ? matchingHashes : [targetHash],
     });
     setSelectedApiKeyHash(targetHash);
-    setActiveDataTab('realtime');
     setRealtimePage(1);
-  }, [apiKeyAliases, apiKeyAliasesLoaded, apiKeyIdParam, appliedApiKeyId]);
+  }, [apiKeyAliases, apiKeyAliasesLoaded, apiKeyIdParam, appliedApiKeyId, location.search]);
 
   const apiKeyIdResolutionFailed =
     Boolean(apiKeyIdParam) &&
@@ -685,6 +725,8 @@ export function MonitoringCenterPage() {
       provider: selectedProvider,
       authFile: drilldownAuthFile || undefined,
       authIndex: drilldownAuthIndex || undefined,
+      clientCategory: drilldownClientCategory || undefined,
+      failCode: drilldownFailCode || undefined,
       projectId: drilldownProjectId || undefined,
       requestType: drilldownRequestType || undefined,
       minLatencyMs: drilldownMinLatencyMs,
@@ -701,6 +743,8 @@ export function MonitoringCenterPage() {
       drilldownAuthFile,
       drilldownAuthIndex,
       drilldownCacheStatus,
+      drilldownClientCategory,
+      drilldownFailCode,
       drilldownMinLatencyMs,
       drilldownProjectId,
       drilldownRequestType,
@@ -1423,6 +1467,9 @@ export function MonitoringCenterPage() {
     selectedHeaderTraceId !== 'all' ||
     selectedStatus !== 'all' ||
     Boolean(drilldownAuthFile) ||
+    Boolean(drilldownAuthIndex) ||
+    Boolean(drilldownClientCategory) ||
+    Boolean(drilldownFailCode) ||
     Boolean(drilldownProjectId) ||
     Boolean(drilldownRequestType) ||
     Boolean(drilldownMinLatencyMs) ||
@@ -1575,6 +1622,31 @@ export function MonitoringCenterPage() {
     ]
   );
 
+  const drilldownQueryParamKeys = useMemo(
+    () => [
+      'apiKeyId',
+      'api_key_hash',
+      'status',
+      'model',
+      'provider',
+      'account',
+      'channel',
+      'search',
+      'header_trace_id',
+      'auth_file',
+      'auth_index',
+      'client_category',
+      'fail_code',
+      'project_id',
+      'request_type',
+      'min_latency_ms',
+      'cache_status',
+      'from_ms',
+      'to_ms',
+    ],
+    []
+  );
+
   const clearFilters = useCallback(() => {
     focusSnapshotRef.current = null;
     setFocusedAccountId(null);
@@ -1590,7 +1662,7 @@ export function MonitoringCenterPage() {
     );
     setScopedApiKeySelection(null);
     setAppliedApiKeyId(apiKeyIdParam);
-    stripApiKeyIdQueryParam();
+    stripQueryParams(...drilldownQueryParamKeys);
     setSearchInput('');
     setSelectedAccount('all');
     setSelectedProvider('all');
@@ -1601,11 +1673,18 @@ export function MonitoringCenterPage() {
     setSelectedStatus('all');
     setDrilldownAuthFile('');
     setDrilldownAuthIndex('');
+    setDrilldownClientCategory('');
+    setDrilldownFailCode('');
     setDrilldownProjectId('');
     setDrilldownRequestType('');
     setDrilldownMinLatencyMs(undefined);
     setDrilldownCacheStatus('');
-  }, [apiKeyIdParam, markPersistedMonitoringFieldsMutated, stripApiKeyIdQueryParam]);
+  }, [
+    apiKeyIdParam,
+    drilldownQueryParamKeys,
+    markPersistedMonitoringFieldsMutated,
+    stripQueryParams,
+  ]);
 
   const renderMonitoringEmptyState = () => {
     if (overallLoading && !hasMonitoringDisplayData) {
@@ -2584,6 +2663,112 @@ export function MonitoringCenterPage() {
             combinedError={combinedError}
             usageStatisticsEnabled={config === null ? true : Boolean(config.usageStatisticsEnabled)}
             overallLoading={overallLoading}
+            activeDrilldownFilters={[
+              ...(drilldownAuthIndex
+                ? [
+                    {
+                      key: 'auth_index',
+                      label: t('monitoring.drilldown_chip.auth_index'),
+                      value: drilldownAuthIndex,
+                      onClear: () => {
+                        setDrilldownAuthIndex('');
+                        stripQueryParams('auth_index');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownAuthFile
+                ? [
+                    {
+                      key: 'auth_file',
+                      label: t('monitoring.drilldown_chip.auth_file'),
+                      value: drilldownAuthFile,
+                      onClear: () => {
+                        setDrilldownAuthFile('');
+                        stripQueryParams('auth_file');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownClientCategory
+                ? [
+                    {
+                      key: 'client_category',
+                      label: t('monitoring.drilldown_chip.client_category'),
+                      value: drilldownClientCategory,
+                      onClear: () => {
+                        setDrilldownClientCategory('');
+                        stripQueryParams('client_category');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownFailCode
+                ? [
+                    {
+                      key: 'fail_code',
+                      label: t('monitoring.drilldown_chip.fail_code'),
+                      value: drilldownFailCode,
+                      onClear: () => {
+                        setDrilldownFailCode('');
+                        stripQueryParams('fail_code');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownProjectId
+                ? [
+                    {
+                      key: 'project_id',
+                      label: t('monitoring.drilldown_chip.project_id'),
+                      value: drilldownProjectId,
+                      onClear: () => {
+                        setDrilldownProjectId('');
+                        stripQueryParams('project_id');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownRequestType
+                ? [
+                    {
+                      key: 'request_type',
+                      label: t('monitoring.drilldown_chip.request_type'),
+                      value: drilldownRequestType,
+                      onClear: () => {
+                        setDrilldownRequestType('');
+                        stripQueryParams('request_type');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownMinLatencyMs
+                ? [
+                    {
+                      key: 'min_latency_ms',
+                      label: t('monitoring.drilldown_chip.min_latency_ms'),
+                      value: String(drilldownMinLatencyMs),
+                      onClear: () => {
+                        setDrilldownMinLatencyMs(undefined);
+                        stripQueryParams('min_latency_ms');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownCacheStatus
+                ? [
+                    {
+                      key: 'cache_status',
+                      label: t('monitoring.drilldown_chip.cache_status'),
+                      value: drilldownCacheStatus,
+                      onClear: () => {
+                        setDrilldownCacheStatus('');
+                        stripQueryParams('cache_status');
+                      },
+                    },
+                  ]
+                : []),
+            ]}
             t={t}
             onTimeRangeChange={handleTimeRangeChange}
             onCustomRangeApply={handleCustomRangeApply}

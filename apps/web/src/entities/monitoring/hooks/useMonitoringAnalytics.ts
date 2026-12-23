@@ -15,14 +15,16 @@ import { useAuthStore } from '@/stores';
 import {
   buildSwrScopeKey,
   captureSwrWriteToken,
+  isSwrWriteTokenValid,
   readSwrSnapshot,
   serializeSwrQueryKey,
   trackSwrActivity,
   writeSwrSnapshot,
+  type SwrWriteToken,
 } from '@/services/cache/swrCache';
 
 const DEFAULT_REFRESH_THROTTLE_MS = 5_000;
-
+const MAX_SWR_INVALIDATION_RETRIES = 3;
 export interface UseMonitoringAnalyticsParams {
   fromMs?: number | null;
   toMs?: number | null;
@@ -36,6 +38,9 @@ export interface UseMonitoringAnalyticsParams {
   throttleMs?: number;
   /** Allow reading stored historical analytics when only the collector switch is off. */
   allowWhenDisabled?: boolean;
+  paused?: boolean;
+  keepPreviousData?: boolean;
+  securityScopeKey?: string;
 }
 
 export interface MonitoringAnalyticsRefreshOptions {
@@ -49,6 +54,7 @@ export interface UseMonitoringAnalyticsReturn {
   error: string;
   data: MonitoringAnalyticsResponse | null;
   dataStale: boolean;
+  isTransitioning: boolean;
   lastRefreshedAt: Date | null;
   serviceBase: string;
   unavailableReason: RequestMonitoringUnavailableReason | '';
@@ -119,6 +125,9 @@ export function useMonitoringAnalytics({
   eventsPage,
   throttleMs = DEFAULT_REFRESH_THROTTLE_MS,
   allowWhenDisabled = false,
+  paused = false,
+  keepPreviousData = false,
+  securityScopeKey = '',
 }: UseMonitoringAnalyticsParams): UseMonitoringAnalyticsReturn {
   const managementKey = useAuthStore((state) => state.managementKey);
   const apiBase = useAuthStore((state) => state.apiBase);
@@ -185,8 +194,8 @@ export function useMonitoringAnalytics({
   const enabled = analyticsReadable && Boolean(serviceBase) && Boolean(request);
   const connectionScope = JSON.stringify([apiBase, serviceBase, managementKey]);
   const swrScopeKey = useMemo(
-    () => buildSwrScopeKey([apiBase, serviceBase, managementKey]),
-    [apiBase, serviceBase, managementKey]
+    () => buildSwrScopeKey([apiBase, serviceBase, managementKey, securityScopeKey]),
+    [apiBase, managementKey, securityScopeKey, serviceBase]
   );
   const stableCacheKey = useMemo(
     () => buildStableAnalyticsCacheKey(request, dataScopeKey),
@@ -203,47 +212,93 @@ export function useMonitoringAnalytics({
 
   const [dataState, setDataState] = useState<{
     connectionScope: string;
+    securityScopeKey: string;
     response: MonitoringAnalyticsResponse | null;
     dataScopeStateKey: string;
     lastRefreshedAt: Date | null;
   }>(() => ({
     connectionScope,
+    securityScopeKey,
     response: initialSnapshot?.data ?? null,
     dataScopeStateKey: initialSnapshot ? activeDataScopeKey : '',
     lastRefreshedAt: initialSnapshot ? new Date(initialSnapshot.updatedAt) : null,
   }));
-  const [loading, setLoading] = useState(() => Boolean(enabled && !initialSnapshot));
-  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(() => Boolean(enabled && !paused && !initialSnapshot));
+  const [errorState, setErrorState] = useState<{
+    message: string;
+    connectionScope: string;
+    securityScopeKey: string;
+  }>(() => ({
+    message: '',
+    connectionScope,
+    securityScopeKey,
+  }));
   const requestIdRef = useRef(0);
   const lastStartedAtRef = useRef(0);
   const lastRequestKeyRef = useRef('');
   const inFlightRequestIdentityKeyRef = useRef('');
   const inFlightRequestIdRef = useRef(0);
+  const inFlightWriteTokenRef = useRef<SwrWriteToken | undefined>(undefined);
   const abortControllerRef = useRef<AbortController | null>(null);
   const connectionScopeRef = useRef(connectionScope);
   connectionScopeRef.current = connectionScope;
+  const securityScopeKeyRef = useRef(securityScopeKey);
+  securityScopeKeyRef.current = securityScopeKey;
+  const mountedRef = useRef(true);
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+  const invalidationRetryCountRef = useRef(0);
+  const refreshRef = useRef<(options?: MonitoringAnalyticsRefreshOptions) => Promise<void>>(
+    async () => undefined
+  );
   const prevConnectionScopeRef = useRef(connectionScope);
+  const prevSecurityScopeKeyRef = useRef(securityScopeKey);
   const prevStableCacheKeyRef = useRef(stableCacheKey);
   const prevEnabledRef = useRef(enabled);
+  const prevPausedRef = useRef(paused);
   const lastEffectIdentityRef = useRef<{
     connectionScope: string;
+    securityScopeKey: string;
     stableCacheKey: string;
     requestKey: string;
   } | null>(null);
 
+  const abortInFlight = useCallback(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    if (inFlightRequestIdRef.current !== 0) {
+      requestIdRef.current += 1;
+      inFlightRequestIdentityKeyRef.current = '';
+      inFlightRequestIdRef.current = 0;
+      inFlightWriteTokenRef.current = undefined;
+      lastRequestKeyRef.current = '';
+      lastStartedAtRef.current = 0;
+    }
+    setLoading(false);
+  }, []);
+
   useLayoutEffect(() => {
-    if (prevConnectionScopeRef.current !== connectionScope) {
+    if (
+      prevConnectionScopeRef.current !== connectionScope ||
+      prevSecurityScopeKeyRef.current !== securityScopeKey
+    ) {
       prevConnectionScopeRef.current = connectionScope;
+      prevSecurityScopeKeyRef.current = securityScopeKey;
       prevStableCacheKeyRef.current = stableCacheKey;
       prevEnabledRef.current = enabled;
+      prevPausedRef.current = paused;
       lastEffectIdentityRef.current = null;
       requestIdRef.current += 1;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
       inFlightRequestIdentityKeyRef.current = '';
       inFlightRequestIdRef.current = 0;
+      inFlightWriteTokenRef.current = undefined;
       lastRequestKeyRef.current = '';
       lastStartedAtRef.current = 0;
+      invalidationRetryCountRef.current = 0;
 
       const snapshot =
         enabled && stableCacheKey
@@ -251,51 +306,87 @@ export function useMonitoringAnalytics({
           : null;
       setDataState({
         connectionScope,
+        securityScopeKey,
         response: snapshot?.data ?? null,
         dataScopeStateKey: snapshot ? activeDataScopeKey : '',
         lastRefreshedAt: snapshot ? new Date(snapshot.updatedAt) : null,
       });
-      setError('');
-      setLoading(Boolean(enabled && !snapshot));
+      setErrorState({ message: '', connectionScope, securityScopeKey });
+      setLoading(Boolean(enabled && !paused && !snapshot));
     }
     return () => {
       requestIdRef.current += 1;
     };
-    // Intentionally keyed on connectionScope so same-scope filter/nowMs changes do not invalidate in-flight requestIdRef.
+    // Intentionally keyed on connectionScope and securityScopeKey so same-scope filter/nowMs changes do not invalidate in-flight requestIdRef.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionScope]);
+  }, [connectionScope, securityScopeKey]);
+
+  useLayoutEffect(() => {
+    if (enabled) return;
+    lastEffectIdentityRef.current = null;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    requestIdRef.current += 1;
+    inFlightRequestIdentityKeyRef.current = '';
+    inFlightRequestIdRef.current = 0;
+    inFlightWriteTokenRef.current = undefined;
+    lastRequestKeyRef.current = '';
+    lastStartedAtRef.current = 0;
+    invalidationRetryCountRef.current = 0;
+    setDataState({
+      connectionScope,
+      securityScopeKey,
+      response: null,
+      dataScopeStateKey: '',
+      lastRefreshedAt: null,
+    });
+    setErrorState({ message: '', connectionScope, securityScopeKey });
+    setLoading(false);
+  }, [connectionScope, enabled, securityScopeKey]);
 
   useLayoutEffect(() => {
     const cacheKeyChanged = prevStableCacheKeyRef.current !== stableCacheKey;
     const enabledBecameTrue = !prevEnabledRef.current && enabled;
+    const pausedBecameFalse = prevPausedRef.current && !paused;
     prevStableCacheKeyRef.current = stableCacheKey;
     prevEnabledRef.current = enabled;
+    prevPausedRef.current = paused;
 
-    if (!cacheKeyChanged && !enabledBecameTrue) {
+    if (!cacheKeyChanged && !enabledBecameTrue && !pausedBecameFalse) {
       return;
     }
     if (!enabled || !stableCacheKey) {
       return;
+    }
+    if (cacheKeyChanged) {
+      invalidationRetryCountRef.current = 0;
     }
 
     const snapshot = readSwrSnapshot<MonitoringAnalyticsResponse>(swrScopeKey, swrQueryKey);
     if (snapshot) {
       setDataState({
         connectionScope,
+        securityScopeKey,
         response: snapshot.data,
         dataScopeStateKey: activeDataScopeKey,
         lastRefreshedAt: new Date(snapshot.updatedAt),
       });
-      setError('');
+      setErrorState({ message: '', connectionScope, securityScopeKey });
       setLoading(false);
-    } else if (enabledBecameTrue && lastRequestKeyRef.current !== requestKey) {
+    } else if (
+      (enabledBecameTrue || pausedBecameFalse) &&
+      !paused &&
+      lastRequestKeyRef.current !== requestKey
+    ) {
       setLoading(true);
     }
   }, [
     activeDataScopeKey,
     connectionScope,
     enabled,
+    paused,
     requestKey,
+    securityScopeKey,
     stableCacheKey,
     swrQueryKey,
     swrScopeKey,
@@ -304,21 +395,34 @@ export function useMonitoringAnalytics({
 
   const refresh = useCallback(
     async (options: MonitoringAnalyticsRefreshOptions = {}) => {
-      if (connectionScopeRef.current !== connectionScope) return;
+      if (
+        connectionScopeRef.current !== connectionScope ||
+        securityScopeKeyRef.current !== securityScopeKey
+      ) {
+        return;
+      }
       if (!enabled || !request || !serviceBase) {
         abortControllerRef.current?.abort();
         abortControllerRef.current = null;
         requestIdRef.current += 1;
         inFlightRequestIdentityKeyRef.current = '';
         inFlightRequestIdRef.current = 0;
+        inFlightWriteTokenRef.current = undefined;
         lastRequestKeyRef.current = '';
+        invalidationRetryCountRef.current = 0;
         setDataState({
           connectionScope,
+          securityScopeKey,
           response: null,
           dataScopeStateKey: '',
           lastRefreshedAt: null,
         });
+        setErrorState({ message: '', connectionScope, securityScopeKey });
         setLoading(false);
+        return;
+      }
+      if (paused) {
+        abortInFlight();
         return;
       }
 
@@ -331,27 +435,35 @@ export function useMonitoringAnalytics({
           requestIdRef.current += 1;
           inFlightRequestIdentityKeyRef.current = '';
           inFlightRequestIdRef.current = 0;
+          inFlightWriteTokenRef.current = undefined;
           lastRequestKeyRef.current = requestKey;
           setDataState((previous) =>
             previous.connectionScope === connectionScope &&
+            previous.securityScopeKey === securityScopeKey &&
             previous.response === snapshot.data &&
             previous.dataScopeStateKey === activeDataScopeKey &&
             previous.lastRefreshedAt?.getTime() === snapshot.updatedAt
               ? previous
               : {
                   connectionScope,
+                  securityScopeKey,
                   response: snapshot.data,
                   dataScopeStateKey: activeDataScopeKey,
                   lastRefreshedAt: new Date(snapshot.updatedAt),
                 }
           );
-          setError('');
+          setErrorState({ message: '', connectionScope, securityScopeKey });
           setLoading(false);
           return;
         }
       }
 
-      if (inFlightRequestIdentityKeyRef.current === inFlightRequestIdentityKey) {
+      const inFlightWriteTokenValid =
+        !inFlightWriteTokenRef.current || isSwrWriteTokenValid(inFlightWriteTokenRef.current);
+      if (
+        inFlightRequestIdentityKeyRef.current === inFlightRequestIdentityKey &&
+        inFlightWriteTokenValid
+      ) {
         return;
       }
 
@@ -374,12 +486,13 @@ export function useMonitoringAnalytics({
       lastRequestKeyRef.current = requestKey;
       inFlightRequestIdentityKeyRef.current = inFlightRequestIdentityKey;
       inFlightRequestIdRef.current = requestId;
-      setLoading(true);
-      setError('');
-
       const swrWriteToken = stableCacheKey
         ? captureSwrWriteToken(swrScopeKey, swrQueryKey)
         : undefined;
+      inFlightWriteTokenRef.current = swrWriteToken;
+      setLoading(true);
+      setErrorState({ message: '', connectionScope, securityScopeKey });
+
       try {
         const response = await trackSwrActivity(
           monitoringAnalyticsApi.getAnalytics(
@@ -389,26 +502,72 @@ export function useMonitoringAnalytics({
             controller.signal
           )
         );
-        if (requestIdRef.current !== requestId || connectionScopeRef.current !== connectionScope)
+        if (
+          requestIdRef.current !== requestId ||
+          connectionScopeRef.current !== connectionScope ||
+          securityScopeKeyRef.current !== securityScopeKey
+        ) {
           return;
+        }
+        if (swrWriteToken && !isSwrWriteTokenValid(swrWriteToken)) {
+          if (inFlightRequestIdRef.current === requestId) {
+            inFlightRequestIdentityKeyRef.current = '';
+            inFlightRequestIdRef.current = 0;
+            inFlightWriteTokenRef.current = undefined;
+          }
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+          }
+          if (
+            mountedRef.current &&
+            enabledRef.current &&
+            !pausedRef.current &&
+            invalidationRetryCountRef.current < MAX_SWR_INVALIDATION_RETRIES
+          ) {
+            invalidationRetryCountRef.current += 1;
+            void refreshRef.current({ force: true });
+          } else if (mountedRef.current) {
+            invalidationRetryCountRef.current = 0;
+            setErrorState({
+              message: 'Analytics refresh was repeatedly invalidated. Please retry.',
+              connectionScope,
+              securityScopeKey,
+            });
+            setLoading(false);
+          }
+          return;
+        }
+        invalidationRetryCountRef.current = 0;
         if (stableCacheKey) {
           writeSwrSnapshot(swrScopeKey, swrQueryKey, response, swrWriteToken);
         }
         setDataState({
           connectionScope,
+          securityScopeKey,
           response,
           dataScopeStateKey: activeDataScopeKey,
           lastRefreshedAt: new Date(),
         });
       } catch (err) {
         if (controller.signal.aborted) return;
-        if (requestIdRef.current !== requestId || connectionScopeRef.current !== connectionScope)
+        if (
+          requestIdRef.current !== requestId ||
+          connectionScopeRef.current !== connectionScope ||
+          securityScopeKeyRef.current !== securityScopeKey
+        ) {
           return;
-        setError(err instanceof Error ? err.message : String(err));
+        }
+        invalidationRetryCountRef.current = 0;
+        setErrorState({
+          message: err instanceof Error ? err.message : String(err),
+          connectionScope,
+          securityScopeKey,
+        });
       } finally {
         if (inFlightRequestIdRef.current === requestId) {
           inFlightRequestIdentityKeyRef.current = '';
           inFlightRequestIdRef.current = 0;
+          inFlightWriteTokenRef.current = undefined;
         }
         if (abortControllerRef.current === controller) {
           abortControllerRef.current = null;
@@ -419,13 +578,16 @@ export function useMonitoringAnalytics({
       }
     },
     [
+      abortInFlight,
       activeDataScopeKey,
       connectionScope,
       enabled,
       inFlightRequestIdentityKey,
       managementKey,
+      paused,
       request,
       requestKey,
+      securityScopeKey,
       serviceBase,
       stableCacheKey,
       swrQueryKey,
@@ -433,6 +595,7 @@ export function useMonitoringAnalytics({
       throttleMs,
     ]
   );
+  refreshRef.current = refresh;
 
   useEffect(() => {
     if (availability.checking) {
@@ -443,45 +606,76 @@ export function useMonitoringAnalytics({
       void refresh({ skipIfFresh: true });
       return;
     }
+    if (paused) {
+      abortInFlight();
+      return;
+    }
     const previous = lastEffectIdentityRef.current;
     const isSameCacheKeyTimestampUpdate = Boolean(
       previous &&
         previous.connectionScope === connectionScope &&
+        previous.securityScopeKey === securityScopeKey &&
         previous.stableCacheKey === stableCacheKey &&
         previous.requestKey !== requestKey
     );
     lastEffectIdentityRef.current = {
       connectionScope,
+      securityScopeKey,
       stableCacheKey,
       requestKey,
     };
     void refresh(isSameCacheKeyTimestampUpdate ? {} : { skipIfFresh: true });
-  }, [availability.checking, connectionScope, enabled, refresh, requestKey, stableCacheKey]);
-
-  useEffect(
-    () => () => {
+  }, [
+    abortInFlight,
+    availability.checking,
+    connectionScope,
+    enabled,
+    paused,
+    refresh,
+    requestKey,
+    securityScopeKey,
+    stableCacheKey,
+  ]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
-    },
-    []
-  );
+    };
+  }, []);
 
-  const scopedResponse = dataState.connectionScope === connectionScope ? dataState.response : null;
-  const scopedDataScopeStateKey =
-    dataState.connectionScope === connectionScope ? dataState.dataScopeStateKey : '';
-  const scopedLastRefreshedAt =
-    dataState.connectionScope === connectionScope ? dataState.lastRefreshedAt : null;
-  const dataStale = Boolean(
-    dataScopeKey && scopedResponse && scopedDataScopeStateKey !== activeDataScopeKey
+  const scopeRevoked =
+    !enabled ||
+    dataState.connectionScope !== connectionScope ||
+    dataState.securityScopeKey !== securityScopeKey;
+  const hasScopeMismatch = Boolean(
+    activeDataScopeKey &&
+      dataState.response &&
+      dataState.dataScopeStateKey !== activeDataScopeKey
+  );
+  const resetPending = scopeRevoked || (!keepPreviousData && hasScopeMismatch);
+  const scopedResponse = resetPending ? null : dataState.response;
+  const scopedLastRefreshedAt = resetPending ? null : dataState.lastRefreshedAt;
+  const scopedError =
+    enabled &&
+    errorState.connectionScope === connectionScope &&
+    errorState.securityScopeKey === securityScopeKey
+      ? errorState.message
+      : '';
+  const dataStale = !scopeRevoked && hasScopeMismatch;
+  const isTransitioning = Boolean(
+    keepPreviousData && !scopeRevoked && loading && hasScopeMismatch
   );
 
   return useMemo(
     () => ({
       enabled,
       loading: availability.checking || loading,
-      error,
+      error: scopedError,
       data: scopedResponse,
       dataStale,
+      isTransitioning,
       lastRefreshedAt: scopedLastRefreshedAt,
       serviceBase,
       unavailableReason: availability.reason,
@@ -490,11 +684,12 @@ export function useMonitoringAnalytics({
     [
       availability.checking,
       availability.reason,
-      enabled,
-      error,
       dataStale,
+      enabled,
+      isTransitioning,
       loading,
       refresh,
+      scopedError,
       scopedLastRefreshedAt,
       scopedResponse,
       serviceBase,

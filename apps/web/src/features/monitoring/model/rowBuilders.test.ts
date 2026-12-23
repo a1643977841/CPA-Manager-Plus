@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildAccountRows } from './rowBuilders';
+import { buildAccountRows, buildScopeFilteredRows } from './rowBuilders';
 import type { MonitoringEventRow } from './types';
 
 const eventRow = (overrides: Partial<MonitoringEventRow> = {}): MonitoringEventRow =>
@@ -147,5 +147,72 @@ describe('buildAccountRows opaque source display fallback', () => {
       }),
     ]);
     expect(nonStandardKeyRow.displayAccount).toBe('k:legacy-short');
+  });
+});
+
+describe('buildScopeFilteredRows client_category and fail_code', () => {
+  it('matches client_category strictly with case-insensitive normalized comparison', () => {
+    const rows = [
+      eventRow({ id: 'ide-row', clientCategory: 'claude_code' }),
+      eventRow({ id: 'other-row', clientCategory: 'codex_cli' }),
+      eventRow({ id: 'missing-row' }),
+    ];
+
+    const filtered = buildScopeFilteredRows(rows, { clientCategory: ' CLAUDE_CODE ' });
+    expect(filtered.map((row) => row.id)).toEqual(['ide-row']);
+
+    const unmatched = buildScopeFilteredRows(rows, { clientCategory: 'claude' });
+    expect(unmatched).toEqual([]);
+  });
+
+  it('matches fail_code against row.failCode with status/header fallbacks', () => {
+    const rows = [
+      eventRow({ id: 'code-row', failCode: 'rate_limit' }),
+      eventRow({ id: 'status-row', failStatusCode: 429 }),
+      eventRow({ id: 'header-row', headerErrorCode: 'insufficient_quota' }),
+      eventRow({ id: 'no-code-row' }),
+    ];
+
+    expect(buildScopeFilteredRows(rows, { failCode: 'RATE_LIMIT' }).map((row) => row.id)).toEqual([
+      'code-row',
+    ]);
+    expect(buildScopeFilteredRows(rows, { failCode: '429' }).map((row) => row.id)).toEqual([
+      'status-row',
+    ]);
+    expect(
+      buildScopeFilteredRows(rows, { failCode: 'insufficient_quota' }).map((row) => row.id)
+    ).toEqual(['header-row']);
+    expect(buildScopeFilteredRows(rows, { failCode: 'not-present' })).toEqual([]);
+  });
+
+  it('applies client_category and fail_code together with other scope filters', () => {
+    const rows = [
+      eventRow({
+        id: 'match',
+        clientCategory: 'claude_code',
+        failCode: 'rate_limit',
+        model: 'gpt-4o',
+      }),
+      eventRow({
+        id: 'wrong-category',
+        clientCategory: 'codex_cli',
+        failCode: 'rate_limit',
+        model: 'gpt-4o',
+      }),
+      eventRow({
+        id: 'wrong-fail-code',
+        clientCategory: 'claude_code',
+        failCode: 'timeout',
+        model: 'gpt-4o',
+      }),
+    ];
+
+    expect(
+      buildScopeFilteredRows(rows, {
+        clientCategory: 'claude_code',
+        failCode: 'rate_limit',
+        model: 'gpt-4o',
+      }).map((row) => row.id)
+    ).toEqual(['match']);
   });
 });
