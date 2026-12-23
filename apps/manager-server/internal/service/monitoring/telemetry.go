@@ -69,20 +69,21 @@ type AnalyticsTelemetrySummary struct {
 }
 
 type AnalyticsTelemetryBucket struct {
-	BucketMS        int64    `json:"bucket_ms"`
-	Calls           int64    `json:"calls"`
-	FailedCalls     int64    `json:"failed_calls"`
-	LatencyP50MS    *float64 `json:"latency_p50_ms"`
-	LatencyP95MS    *float64 `json:"latency_p95_ms"`
-	TTFTP50MS       *float64 `json:"ttft_p50_ms"`
-	TTFTP95MS       *float64 `json:"ttft_p95_ms"`
-	TPSP50          *float64 `json:"tps_p50"`
-	TPSP95          *float64 `json:"tps_p95"`
-	RateLimit429    int64    `json:"rate_limit_429"`
-	Upstream5xx     int64    `json:"upstream_5xx"`
-	StreamTruncated int64    `json:"stream_truncated"`
-	ForceCooldown   int64    `json:"force_cooldown"`
-	OtherFailed     int64    `json:"other_failed"`
+	BucketMS          int64    `json:"bucket_ms"`
+	Calls             int64    `json:"calls"`
+	FailedCalls       int64    `json:"failed_calls"`
+	LatencyP50MS      *float64 `json:"latency_p50_ms"`
+	LatencyP95MS      *float64 `json:"latency_p95_ms"`
+	TTFTP50MS         *float64 `json:"ttft_p50_ms"`
+	TTFTP95MS         *float64 `json:"ttft_p95_ms"`
+	TPSP50            *float64 `json:"tps_p50"`
+	TPSP95            *float64 `json:"tps_p95"`
+	RateLimit429      int64    `json:"rate_limit_429"`
+	Upstream5xx       int64    `json:"upstream_5xx"`
+	StreamTruncated   int64    `json:"stream_truncated"`
+	ForceCooldown     int64    `json:"force_cooldown"`
+	ClientCanceled499 int64    `json:"client_canceled_499"`
+	OtherFailed       int64    `json:"other_failed"`
 }
 
 type AnalyticsTelemetryDimensionRow struct {
@@ -114,7 +115,7 @@ type AnalyticsTelemetryMover struct {
 	BaselineCalls float64  `json:"baseline_calls"`
 	DeltaCalls    float64  `json:"delta_calls"`
 	DeltaPct      *float64 `json:"delta_pct"`
-	ZScore        float64  `json:"z_score"`
+	ZScore        *float64 `json:"z_score"`
 	Direction     string   `json:"direction"`
 	Kind          string   `json:"kind"`
 }
@@ -144,6 +145,7 @@ type AnalyticsSubstitutionPair struct {
 	Calls           int64   `json:"calls"`
 	SharePct        float64 `json:"share_pct"`
 	MatchesResolved bool    `json:"matches_resolved"`
+	IsVariantSuffix bool    `json:"is_variant_suffix"`
 }
 
 type AnalyticsTelemetryResponse struct {
@@ -163,17 +165,18 @@ type AnalyticsTelemetryResponse struct {
 }
 
 type telemetryBucketAcc struct {
-	bucketMS        int64
-	calls           int64
-	failedCalls     int64
-	latency         *boundedFloatReservoir
-	ttft            *boundedFloatReservoir
-	tps             *boundedFloatReservoir
-	rateLimit429    int64
-	upstream5xx     int64
-	streamTruncated int64
-	forceCooldown   int64
-	otherFailed     int64
+	bucketMS          int64
+	calls             int64
+	failedCalls       int64
+	latency           *boundedFloatReservoir
+	ttft              *boundedFloatReservoir
+	tps               *boundedFloatReservoir
+	rateLimit429      int64
+	upstream5xx       int64
+	streamTruncated   int64
+	forceCooldown     int64
+	clientCanceled499 int64
+	otherFailed       int64
 }
 
 type telemetryDimAcc struct {
@@ -217,6 +220,7 @@ type telemetrySubPairAcc struct {
 	key             telemetrySubPairKey
 	calls           int64
 	matchesResolved bool
+	isVariantSuffix bool
 }
 
 func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetryRequest) (*AnalyticsTelemetryResponse, error) {
@@ -416,14 +420,25 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 				matrixAcc.failedCalls++
 			}
 			failCodeLower := strings.ToLower(strings.TrimSpace(ev.FailCode))
+			failSummaryLower := strings.ToLower(strings.TrimSpace(ev.FailSummary))
 			switch {
-			case failCodeLower == "stream_truncated":
+			case failCodeLower == "stream_truncated" ||
+				strings.Contains(failSummaryLower, "stream_truncated") ||
+				strings.Contains(failSummaryLower, "stream truncated"):
 				bucket.streamTruncated++
-			case failCodeLower == "force_cooldown":
+			case failCodeLower == "force_cooldown" ||
+				strings.Contains(failSummaryLower, "force_cooldown") ||
+				strings.Contains(failSummaryLower, "force cooldown"):
 				bucket.forceCooldown++
-			case ev.FailStatusCode == 429:
+			case ev.FailStatusCode == 429 ||
+				failCodeLower == "rate_limit_exceeded" ||
+				failCodeLower == "credits_exhausted" ||
+				strings.Contains(failSummaryLower, "upstream 429") ||
+				strings.Contains(failSummaryLower, "rate limit"):
 				bucket.rateLimit429++
-			case ev.FailStatusCode >= 500 && ev.FailStatusCode < 600:
+			case ev.FailStatusCode == 499 || failCodeLower == "context_canceled":
+				bucket.clientCanceled499++
+			case ev.FailStatusCode >= 500 && ev.FailStatusCode <= 599:
 				bucket.upstream5xx++
 			default:
 				bucket.otherFailed++
@@ -485,6 +500,7 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 					sub = &telemetrySubPairAcc{
 						key:             subKey,
 						matchesResolved: trimmedResolvedModel != "" && strings.EqualFold(trimmedResolvedModel, trimmedRespModel),
+						isVariantSuffix: isModelVariantSuffixPair(trimmedReqModel, trimmedRespModel),
 					}
 					subPairMap[subKey] = sub
 				}
@@ -797,20 +813,21 @@ func materializeTelemetryBuckets(bucketMap map[int64]*telemetryBucketAcc) []Anal
 		ttftStats := acc.ttft.Stats()
 		tpsStats := acc.tps.Stats()
 		out = append(out, AnalyticsTelemetryBucket{
-			BucketMS:        acc.bucketMS,
-			Calls:           acc.calls,
-			FailedCalls:     acc.failedCalls,
-			LatencyP50MS:    latStats.P50,
-			LatencyP95MS:    latStats.P95,
-			TTFTP50MS:       ttftStats.P50,
-			TTFTP95MS:       ttftStats.P95,
-			TPSP50:          tpsStats.P50,
-			TPSP95:          tpsStats.P95,
-			RateLimit429:    acc.rateLimit429,
-			Upstream5xx:     acc.upstream5xx,
-			StreamTruncated: acc.streamTruncated,
-			ForceCooldown:   acc.forceCooldown,
-			OtherFailed:     acc.otherFailed,
+			BucketMS:          acc.bucketMS,
+			Calls:             acc.calls,
+			FailedCalls:       acc.failedCalls,
+			LatencyP50MS:      latStats.P50,
+			LatencyP95MS:      latStats.P95,
+			TTFTP50MS:         ttftStats.P50,
+			TTFTP95MS:         ttftStats.P95,
+			TPSP50:            tpsStats.P50,
+			TPSP95:            tpsStats.P95,
+			RateLimit429:      acc.rateLimit429,
+			Upstream5xx:       acc.upstream5xx,
+			StreamTruncated:   acc.streamTruncated,
+			ForceCooldown:     acc.forceCooldown,
+			ClientCanceled499: acc.clientCanceled499,
+			OtherFailed:       acc.otherFailed,
 		})
 	}
 	return out
@@ -938,9 +955,50 @@ func materializeTelemetrySubstitutionPairs(m map[telemetrySubPairKey]*telemetryS
 			Calls:           acc.calls,
 			SharePct:        sharePct,
 			MatchesResolved: acc.matchesResolved,
+			IsVariantSuffix: acc.isVariantSuffix,
 		})
 	}
 	return out
+}
+
+var modelVariantRoutingSuffixes = []string{
+	"-thinking", ":thinking",
+	"-minimal", ":minimal",
+	"-medium", ":medium",
+	"-xhigh", ":xhigh",
+	"-high", ":high",
+	"-fast", ":fast",
+	"-none", ":none",
+	"-auto", ":auto",
+	"-low", ":low",
+	"-max", ":max",
+	"-any", ":any",
+}
+
+func isModelVariantSuffixPair(requestedModel, responseModel string) bool {
+	reqLower := strings.ToLower(strings.TrimSpace(requestedModel))
+	respLower := strings.ToLower(strings.TrimSpace(responseModel))
+	if reqLower == "" || respLower == "" || reqLower == respLower {
+		return false
+	}
+	cur := reqLower
+	for range 2 {
+		stripped := false
+		for _, suffix := range modelVariantRoutingSuffixes {
+			if len(cur) > len(suffix) && strings.HasSuffix(cur, suffix) {
+				cur = cur[:len(cur)-len(suffix)]
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			break
+		}
+		if cur == respLower {
+			return true
+		}
+	}
+	return false
 }
 
 func buildTelemetryMovers(
@@ -989,6 +1047,25 @@ func buildTelemetryMovers(
 		currCalls := currentDimCalls[key]
 		prevCalls := prevTotals[key]
 
+		if prevCalls == 0 {
+			if currCalls < telemetryMoverMinPeakCalls {
+				continue
+			}
+			risers = append(risers, AnalyticsTelemetryMover{
+				Key:           key,
+				Dimension:     dimension,
+				CurrentCalls:  currCalls,
+				PreviousCalls: 0,
+				BaselineCalls: 0,
+				DeltaCalls:    float64(currCalls),
+				DeltaPct:      nil,
+				ZScore:        nil,
+				Direction:     "riser",
+				Kind:          "new",
+			})
+			continue
+		}
+
 		var prevBucketVals []float64
 		if bm := prevBuckets[key]; len(bm) > 0 {
 			prevBucketVals = make([]float64, 0, len(bm))
@@ -1013,15 +1090,14 @@ func buildTelemetryMovers(
 			deltaPct = &pct
 		}
 		kind := "normal"
-		if prevCalls == 0 {
-			kind = "new"
-		} else if currCalls == 0 {
+		if currCalls == 0 {
 			kind = "silent"
 		}
 		direction := "riser"
 		if delta < 0 {
 			direction = "faller"
 		}
+		z := zScore
 		mover := AnalyticsTelemetryMover{
 			Key:           key,
 			Dimension:     dimension,
@@ -1030,7 +1106,7 @@ func buildTelemetryMovers(
 			BaselineCalls: baseline,
 			DeltaCalls:    delta,
 			DeltaPct:      deltaPct,
-			ZScore:        zScore,
+			ZScore:        &z,
 			Direction:     direction,
 			Kind:          kind,
 		}
@@ -1043,8 +1119,31 @@ func buildTelemetryMovers(
 
 	sortMovers := func(items []AnalyticsTelemetryMover) {
 		slices.SortFunc(items, func(a, b AnalyticsTelemetryMover) int {
-			absZA := math.Abs(a.ZScore)
-			absZB := math.Abs(b.ZScore)
+			aNew := a.Kind == "new"
+			bNew := b.Kind == "new"
+			if aNew != bNew {
+				if !aNew {
+					return -1
+				}
+				return 1
+			}
+			if aNew {
+				if a.CurrentCalls != b.CurrentCalls {
+					if a.CurrentCalls > b.CurrentCalls {
+						return -1
+					}
+					return 1
+				}
+				return strings.Compare(a.Key, b.Key)
+			}
+			absZA := 0.0
+			if a.ZScore != nil {
+				absZA = math.Abs(*a.ZScore)
+			}
+			absZB := 0.0
+			if b.ZScore != nil {
+				absZB = math.Abs(*b.ZScore)
+			}
 			if absZA != absZB {
 				if absZA > absZB {
 					return -1

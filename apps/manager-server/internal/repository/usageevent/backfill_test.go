@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
@@ -254,6 +256,10 @@ func TestBackfillClassificationBoundedIDWindowScan(t *testing.T) {
 			t.Fatalf("seed row %d: %v", id, err)
 		}
 	}
+	if _, err := db.ExecContext(ctx, `insert into settings (key, value, updated_at_ms) values (?, ?, 1000)`,
+		ClassificationVersionSettingKey, strconv.Itoa(usage.ClientClassifierVersion)); err != nil {
+		t.Fatalf("seed current classification version: %v", err)
+	}
 
 	repo := New(db)
 	// batchLimit=2 -> window span = 2*4 = 8 IDs per call.
@@ -295,5 +301,163 @@ func TestBackfillClassificationBoundedIDWindowScan(t *testing.T) {
 	}
 	if r4.Scanned != 0 || r4.Updated != 0 || r4.LastEventID != 20 || r4.Pending {
 		t.Fatalf("tick 4 = %#v, want no-op LastEventID=20 Pending=false", r4)
+	}
+}
+
+func TestBackfillClassificationEmptyDBPreservesPristineState(t *testing.T) {
+	db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "pristine.sqlite"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+
+	repo := New(db)
+	res, err := repo.BackfillClassification(ctx, 10)
+	if err != nil {
+		t.Fatalf("BackfillClassification on empty db: %v", err)
+	}
+	if res.Scanned != 0 || res.Updated != 0 || res.LastEventID != 0 || res.Pending {
+		t.Fatalf("empty db backfill result = %#v, want zero", res)
+	}
+	if err := freshstore.ValidatePristine(ctx, db); err != nil {
+		t.Fatalf("freshstore.ValidatePristine after empty backfill failed: %v", err)
+	}
+}
+
+func TestBackfillClassificationVersionUpgradeAndFallbackFailCode(t *testing.T) {
+	db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "classification-v2.sqlite"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+
+	// Simulate a v1 DB whose checkpoint already reached id=8 without a v2 version setting.
+	rows := []struct {
+		id      int64
+		ua      string
+		cat     string
+		failed  int
+		status  int
+		summary string
+		body    string
+	}{
+		{1, "omp/19.4.10", "other", 0, 0, "", ""},
+		{2, "WorkBuddy/1.2.0 Chrome/130.0", "browser", 0, 0, "", ""},
+		{3, "codex-tui/0.166.0", "other", 0, 0, "", ""},
+		{4, "go-resty/2.16.5", "other", 0, 0, "", ""},
+		{5, "CustomApp/1.0", "other", 0, 0, "", ""},
+		{6, "claude-cli/1.0", "claude-code", 1, 500, "upstream 429: Credits exhausted", ""},
+		{7, "claude-cli/1.0", "claude-code", 1, 503, "", `{"error":{"type":"overloaded_error","message":"try later"}}`},
+		{8, "claude-cli/1.0", "claude-code", 1, 500, "unexpected text Bearer sk-1234567890abcdef1234567890abcdef", "plain unrecognized error"},
+		{9, "Bun/1.1.38 omp/19.4.10", "sdk-js", 0, 0, "", ""},
+	}
+	for _, row := range rows {
+		ts := 1_766_000_000_000 + row.id*1000
+		if _, err := db.ExecContext(ctx, `insert into usage_events (
+			id, event_hash, timestamp_ms, timestamp, model, provider,
+			input_tokens, output_tokens, total_tokens, failed, fail_status_code,
+			fail_summary, fail_body, user_agent, client_category, created_at_ms
+		) values (?, ?, ?, '2026-12-23T00:00:00Z', 'gpt-5', 'openai', 10, 5, 15, ?, ?, ?, ?, ?, ?, ?)`,
+			row.id, fmt.Sprintf("%064x", row.id), ts, row.failed, row.status, row.summary, row.body, row.ua, row.cat, ts); err != nil {
+			t.Fatalf("seed row %d: %v", row.id, err)
+		}
+		if _, err := db.ExecContext(ctx, `insert into usage_monitoring_event_projection_v1 (
+			event_id, timestamp_ms, search_text, account_key, provider, executor_type, model,
+			requested_model, analytics_model, resolved_model, response_model, auth_index, source, source_hash,
+			api_key_hash, account_snapshot, auth_label_snapshot, auth_file_snapshot,
+			auth_provider_snapshot, auth_account_id_snapshot, auth_project_id_snapshot,
+			reasoning_effort, service_tier, failed, input_tokens, output_tokens, reasoning_tokens,
+			cached_tokens, cache_tokens, cache_read_tokens, cache_creation_tokens,
+			normalized_total_input_tokens, total_tokens, header_quota_plan_type,
+			header_error_kind, header_error_code, header_trace_id, client_category, fail_code, updated_at_ms
+		) values (
+			?, ?, '', '', 'openai', '', 'gpt-5', 'gpt-5', 'gpt-5', '', '', '', '', '', '', '', '', '',
+			'openai', '', '', '', '', ?, 10, 5, 0, 0, 0, 0, 0, 10, 15, '', '', '', '', ?, '', ?
+		)`, row.id, ts, row.failed, row.cat, ts); err != nil {
+			t.Fatalf("seed projection %d: %v", row.id, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `insert into usage_rollup_checkpoints (
+		name, last_event_id, updated_at_ms, last_run_finished_at_ms
+	) values (?, 9, 1000, 1000)`, ClassificationBackfillCheckpointName); err != nil {
+		t.Fatalf("seed v1 checkpoint: %v", err)
+	}
+
+	repo := New(db)
+	// Use batchLimit=1 (windowSpan=4) to verify cursor reset once + multi-tick bounded upgrade scan.
+	ticks := 0
+	for {
+		ticks++
+		if ticks > 20 {
+			t.Fatal("backfill upgrade did not terminate within bounded ticks")
+		}
+		res, err := repo.BackfillClassification(ctx, 1)
+		if err != nil {
+			t.Fatalf("BackfillClassification tick %d: %v", ticks, err)
+		}
+		if res.Pending {
+			var ver string
+			if err := db.QueryRowContext(ctx, `select value from settings where key = ?`, ClassificationVersionSettingKey).Scan(&ver); err != nil {
+				t.Fatalf("read in-progress version setting on tick %d: %v", ticks, err)
+			}
+			if ver == "2" {
+				t.Fatalf("version setting persisted as completed %q while backfill still pending (lastID=%d)", ver, res.LastEventID)
+			}
+			continue
+		}
+		if res.LastEventID != 9 {
+			t.Fatalf("final LastEventID = %d, want 9", res.LastEventID)
+		}
+		break
+	}
+	if ticks < 2 {
+		t.Fatalf("expected multi-tick bounded upgrade scan, got %d ticks", ticks)
+	}
+
+	var persistedVer string
+	if err := db.QueryRowContext(ctx, `select value from settings where key = ?`, ClassificationVersionSettingKey).Scan(&persistedVer); err != nil {
+		t.Fatalf("read final version setting: %v", err)
+	}
+	if persistedVer != "2" {
+		t.Fatalf("persisted version = %q, want 2", persistedVer)
+	}
+
+	wantEvents := map[int64][2]string{
+		1: {"omp", ""},
+		2: {"workbuddy", ""},
+		3: {"codex-cli", ""},
+		4: {"sdk-go", ""},
+		5: {"other", ""},
+		6: {"claude-code", "credits_exhausted"},
+		7: {"claude-code", "overloaded_error"},
+		8: {"claude-code", ""},
+		9: {"omp", ""},
+	}
+	for id, want := range wantEvents {
+		var gotCat, gotCode string
+		if err := db.QueryRowContext(ctx, `select coalesce(client_category, ''), coalesce(fail_code, '') from usage_events where id = ?`, id).Scan(&gotCat, &gotCode); err != nil {
+			t.Fatalf("read event %d: %v", id, err)
+		}
+		if gotCat != want[0] || gotCode != want[1] {
+			t.Fatalf("event %d = (%q, %q), want (%q, %q)", id, gotCat, gotCode, want[0], want[1])
+		}
+		var pCat, pCode string
+		if err := db.QueryRowContext(ctx, `select coalesce(client_category, ''), coalesce(fail_code, '') from usage_monitoring_event_projection_v1 where event_id = ?`, id).Scan(&pCat, &pCode); err != nil {
+			t.Fatalf("read projection %d: %v", id, err)
+		}
+		if pCat != want[0] || pCode != want[1] {
+			t.Fatalf("projection %d = (%q, %q), want (%q, %q)", id, pCat, pCode, want[0], want[1])
+		}
+	}
+
+	// Subsequent run at version 2 must be an immediate no-op.
+	noop, err := repo.BackfillClassification(ctx, 1)
+	if err != nil {
+		t.Fatalf("post-upgrade noop: %v", err)
+	}
+	if noop.Scanned != 0 || noop.Updated != 0 || noop.LastEventID != 9 || noop.Pending {
+		t.Fatalf("post-upgrade noop = %#v, want no-op at LastEventID=9", noop)
 	}
 }

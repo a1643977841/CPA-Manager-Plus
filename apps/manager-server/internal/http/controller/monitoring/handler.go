@@ -128,6 +128,10 @@ func (h *Handler) handleAnalyticsCube(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusBadRequest, err)
 		return
 	}
+	if err := validateAnalyticsCompareMode(req.CompareMode); err != nil {
+		response.Error(w, http.StatusBadRequest, err)
+		return
+	}
 	result, err := h.App.MonitoringService.AnalyticsCube(r.Context(), req)
 	if err != nil {
 		if errors.Is(err, monitoringsvc.ErrCubeRowLimitExceeded) {
@@ -362,6 +366,18 @@ func validateAnalyticsGranularity(granularity string) error {
 		return nil
 	default:
 		return errors.New("granularity must be one of auto, hour, day, or week")
+	}
+}
+
+func validateAnalyticsCompareMode(compareMode string) error {
+	switch strings.ToLower(strings.TrimSpace(compareMode)) {
+	case "",
+		monitoringsvc.CubeCompareModePreviousSpan,
+		monitoringsvc.CubeCompareModeSameTimePreviousDay,
+		monitoringsvc.CubeCompareModeSameTimePreviousWeek:
+		return nil
+	default:
+		return errors.New("compare_mode must be one of previous_span, same_time_previous_day, or same_time_previous_week")
 	}
 }
 

@@ -13,10 +13,24 @@ func TestClassifyUserAgent(t *testing.T) {
 	}{
 		{name: "empty", ua: "", want: "unknown"},
 		{name: "whitespace", ua: "   \t\n ", want: "unknown"},
+		{name: "omp slash", ua: "omp/19.4.10", want: "omp"},
+		{name: "omp hyphen", ua: "omp-agent/1.0.0", want: "omp"},
+		{name: "omp embedded over bun", ua: "Bun/1.1.38 omp/19.4.10", want: "omp"},
+		{name: "omp embedded hyphen over axios", ua: "axios/1.7.7 omp-cli/2.0", want: "omp"},
+		{name: "omp exact", ua: "omp", want: "omp"},
+		{name: "oh-my-pi over browser", ua: "Mozilla/5.0 oh-my-pi/1.2.0", want: "omp"},
+		{name: "omp no false positive compose", ua: "compose-client/1.0", want: "other"},
+		{name: "omp no false positive company", ua: "company-bot/2.0", want: "other"},
+		{name: "omp no false positive prompt", ua: "prompt-engine/1.0", want: "other"},
+		{name: "omp no false positive compatible browser", ua: "Mozilla/5.0 (compatible; CustomBot/1.0)", want: "browser"},
+		{name: "workbuddy direct", ua: "WorkBuddy/1.4.2", want: "workbuddy"},
+		{name: "workbuddy over browser", ua: "Mozilla/5.0 WorkBuddy/1.4.2 Chrome/130.0", want: "workbuddy"},
 		{name: "claude cli", ua: "claude-cli/1.0.23 (external, cli) axios/1.7", want: "claude-code"},
 		{name: "claude code npm", ua: "@anthropic-ai/claude-code/1.2.3", want: "claude-code"},
 		{name: "codex rust", ua: "codex_cli_rs/0.32.0 (Mac OS 14)", want: "codex-cli"},
 		{name: "codex hyphen", ua: "codex-cli/0.4.0", want: "codex-cli"},
+		{name: "codex tui hyphen", ua: "codex-tui/0.166.0", want: "codex-cli"},
+		{name: "codex tui underscore", ua: "codex_tui/0.166.0", want: "codex-cli"},
 		{name: "openai codex", ua: "openai-codex/1.0", want: "codex-cli"},
 		{name: "opencode", ua: "opencode/0.9.1", want: "opencode"},
 		{name: "cursor over browser", ua: "Mozilla/5.0 Cursor/0.45 Chrome/130.0 Safari/537.36", want: "cursor"},
@@ -49,6 +63,7 @@ func TestClassifyUserAgent(t *testing.T) {
 		{name: "sdk go http", ua: "Go-http-client/2.0", want: "sdk-go"},
 		{name: "sdk go openai", ua: "openai-go/0.1.0", want: "sdk-go"},
 		{name: "sdk go anthropic", ua: "anthropic-sdk-go/0.2.0", want: "sdk-go"},
+		{name: "sdk go resty", ua: "go-resty/2.16.5 (https://github.com/go-resty/resty)", want: "sdk-go"},
 		{name: "cli curl", ua: "curl/8.7.1", want: "cli-http"},
 		{name: "cli httpie", ua: "HTTPie/3.2.2", want: "cli-http"},
 		{name: "cli wget", ua: "Wget/1.24.5", want: "cli-http"},
@@ -66,6 +81,17 @@ func TestClassifyUserAgent(t *testing.T) {
 				t.Fatalf("ClassifyUserAgent(%q) = %q, want %q", tc.ua, got, tc.want)
 			}
 		})
+	}
+	if ClientClassifierVersion != 2 {
+		t.Fatalf("ClientClassifierVersion = %d, want 2", ClientClassifierVersion)
+	}
+	if len(canonicalClientCategories) != 20 {
+		t.Fatalf("len(canonicalClientCategories) = %d, want 20", len(canonicalClientCategories))
+	}
+	for _, cat := range []string{"omp", "workbuddy"} {
+		if NormalizeClientCategory(cat) != cat {
+			t.Fatalf("NormalizeClientCategory(%q) = %q, want %q", cat, NormalizeClientCategory(cat), cat)
+		}
 	}
 }
 
@@ -250,5 +276,113 @@ func TestReadFailFieldsAndExtractFailCodeFromRawJSON(t *testing.T) {
 		if got := SanitizeFailCode(sensitive); got != "" {
 			t.Fatalf("SanitizeFailCode(%q) = %q, want empty", sensitive, got)
 		}
+	}
+}
+
+func TestDeriveFallbackFailCode(t *testing.T) {
+	cases := []struct {
+		name       string
+		summary    string
+		body       string
+		statusCode int64
+		want       string
+	}{
+		{name: "stream truncated summary", summary: "upstream stream truncated mid-response", want: "stream_truncated"},
+		{name: "stream_truncated body", body: "error: stream_truncated", want: "stream_truncated"},
+		{name: "force cooldown", summary: "auth entered force cooldown window", want: "force_cooldown"},
+		{name: "force_cooldown", body: "force_cooldown active", want: "force_cooldown"},
+		{name: "wrapped 429 credits exhausted prefers credits_exhausted", summary: "upstream 429: Credits exhausted", statusCode: 500, want: "credits_exhausted"},
+		{name: "quota exhausted", summary: "Quota exhausted for project", want: "credits_exhausted"},
+		{name: "insufficient_quota", body: `{"error":{"message":"insufficient_quota"}}`, want: "credits_exhausted"},
+		{name: "token plan", summary: "Monthly token plan exceeded", want: "credits_exhausted"},
+		{name: "zh usage limit", summary: "您的账户已达到用量上限，请稍后再试", want: "credits_exhausted"},
+		{name: "rate limit", summary: "Upstream rate limit hit", want: "rate_limit_exceeded"},
+		{name: "rate_limit", body: "rate_limit reached", want: "rate_limit_exceeded"},
+		{name: "too many requests", summary: "429 Too Many Requests", want: "rate_limit_exceeded"},
+		{name: "upstream 429", summary: "upstream 429 from relay", statusCode: 500, want: "rate_limit_exceeded"},
+		{name: "context canceled", summary: "context canceled by downstream", statusCode: 499, want: "context_canceled"},
+		{name: "client closed", summary: "client closed connection", want: "context_canceled"},
+		{name: "request canceled", body: "request canceled before header", want: "context_canceled"},
+		{name: "context deadline exceeded", summary: "context deadline exceeded", want: "timeout"},
+		{name: "timed out", summary: "upstream dial timed out", want: "timeout"},
+		{name: "timeout", body: "gateway timeout waiting for headers", want: "timeout"},
+		{name: "no available channel", summary: "no available channel for model", want: "no_available_channel"},
+		{name: "no auth available", summary: "no auth available for provider", want: "no_available_channel"},
+		{name: "model_not_found", summary: "error: model_not_found", want: "model_not_found"},
+		{name: "model not found", summary: "requested model not found", want: "model_not_found"},
+		{name: "does not exist", body: "The model foo does not exist", want: "model_not_found"},
+		{name: "not allowed", summary: "model is not allowed for key", want: "model_not_allowed"},
+		{name: "model_not_allowed", body: "model_not_allowed", want: "model_not_allowed"},
+		{name: "admission rejected", summary: "admission rejected by gateway", want: "admission_rejected"},
+		{name: "json error.code slug", body: `{"error":{"code":"invalid_api_key","type":"invalid_request_error","message":"bad key"}}`, want: "invalid_api_key"},
+		{name: "json error.type fallback", body: `{"error":{"type":"overloaded_error","message":"Overloaded"}}`, want: "overloaded_error"},
+		{name: "json error.data.code slug", body: `{"error":{"data":{"code":"quota_tier_limit"}}}`, want: "quota_tier_limit"},
+		{name: "json error.data.code int", body: `{"error":{"data":{"code":10012}}}`, want: "code_10012"},
+		{name: "json top-level code int", body: `{"code":503,"message":"unavailable"}`, want: "code_503"},
+		{name: "json top-level code string", body: `{"code":"bad_request","message":"oops"}`, want: "bad_request"},
+		{name: "json prefixed by upstream status", summary: `upstream 503: {"error":{"type":"service_overloaded"}}`, want: "service_overloaded"},
+		{name: "never leak plain prose", summary: "unexpected upstream failure from host", body: "raw body text without code", statusCode: 500, want: ""},
+		{name: "do not misclassify 405 method not allowed", summary: "405 Method Not Allowed", body: "HTTP 405 method not allowed", statusCode: 405, want: ""},
+		{name: "never leak credential in json code", body: `{"error":{"code":"sk-1234567890abcdef1234567890abcdef"}}`, want: ""},
+		{name: "never leak email in json code", body: `{"error":{"code":"admin@example.com"}}`, want: ""},
+		{name: "never leak url in json code", body: `{"error":{"code":"https://internal.local/v1/secret"}}`, want: ""},
+		{name: "never leak free-form prose in json code", body: `{"error":{"code":"please retry this request later"}}`, want: ""},
+		{name: "never leak jwt in json code", body: `{"error":{"code":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig"}}`, want: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DeriveFallbackFailCode(tc.summary, tc.body, tc.statusCode)
+			if got != tc.want {
+				t.Fatalf("DeriveFallbackFailCode(%q, %q, %d) = %q, want %q", tc.summary, tc.body, tc.statusCode, got, tc.want)
+			}
+			if got != "" && (len(got) > maxFailCodeBytes || SanitizeFailCode(got) != got) {
+				t.Fatalf("derived fail_code %q failed sanitization invariant", got)
+			}
+		})
+	}
+
+	// Event ingest wiring: NormalizeRaw populates fallback fail_code when explicit fail.code is empty.
+	evFallback, err := NormalizeRaw([]byte(`{
+		"timestamp": "2026-12-23T00:00:00Z",
+		"model": "gpt-5",
+		"user_agent": "omp/19.4.10",
+		"failed": true,
+		"fail": {"status_code": 500, "body": "upstream 429: Credits exhausted"}
+	}`))
+	if err != nil {
+		t.Fatalf("NormalizeRaw fallback: %v", err)
+	}
+	if evFallback.FailCode != "credits_exhausted" || evFallback.ClientCategory != "omp" {
+		t.Fatalf("NormalizeRaw fallback = (fail_code=%q, client_category=%q), want (credits_exhausted, omp)",
+			evFallback.FailCode, evFallback.ClientCategory)
+	}
+
+	// Explicit fail.code must win over fallback derivation.
+	evExplicit, err := NormalizeRaw([]byte(`{
+		"timestamp": "2026-12-23T00:00:01Z",
+		"model": "gpt-5",
+		"failed": true,
+		"fail": {"status_code": 500, "code": "custom_explicit", "body": "upstream 429: Credits exhausted"}
+	}`))
+	if err != nil {
+		t.Fatalf("NormalizeRaw explicit: %v", err)
+	}
+	if evExplicit.FailCode != "custom_explicit" {
+		t.Fatalf("explicit FailCode = %q, want custom_explicit", evExplicit.FailCode)
+	}
+
+	// Successful events must not derive fallback fail_code.
+	evOK, err := NormalizeRaw([]byte(`{
+		"timestamp": "2026-12-23T00:00:02Z",
+		"model": "gpt-5",
+		"failed": false,
+		"fail_body": "upstream 429: Credits exhausted"
+	}`))
+	if err != nil {
+		t.Fatalf("NormalizeRaw ok: %v", err)
+	}
+	if evOK.FailCode != "" {
+		t.Fatalf("non-failed event FailCode = %q, want empty", evOK.FailCode)
 	}
 }

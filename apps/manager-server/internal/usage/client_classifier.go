@@ -6,13 +6,15 @@ import (
 )
 
 // ClientClassifierVersion versions the deterministic User-Agent category mapping.
-const ClientClassifierVersion = 1
+const ClientClassifierVersion = 2
 
 const maxUserAgentPrefixBytes = 64
 
 var canonicalClientCategories = map[string]struct{}{
 	"claude-code":   {},
 	"codex-cli":     {},
+	"omp":           {},
+	"workbuddy":     {},
 	"opencode":      {},
 	"cursor":        {},
 	"cline":         {},
@@ -54,10 +56,29 @@ var clientCategoryRules = []clientCategoryRule{
 		},
 	},
 	{
+		category: "omp",
+		match: func(lower string) bool {
+			return lower == "omp" ||
+				strings.HasPrefix(lower, "omp/") ||
+				strings.HasPrefix(lower, "omp-") ||
+				strings.Contains(lower, " omp/") ||
+				strings.Contains(lower, " omp-") ||
+				strings.Contains(lower, "oh-my-pi")
+		},
+	},
+	{
+		category: "workbuddy",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "workbuddy")
+		},
+	},
+	{
 		category: "codex-cli",
 		match: func(lower string) bool {
 			return strings.Contains(lower, "codex_cli_rs") ||
 				strings.Contains(lower, "codex-cli") ||
+				strings.Contains(lower, "codex-tui") ||
+				strings.Contains(lower, "codex_tui") ||
 				strings.Contains(lower, "openai-codex")
 		},
 	},
@@ -149,6 +170,7 @@ var clientCategoryRules = []clientCategoryRule{
 		category: "sdk-go",
 		match: func(lower string) bool {
 			return strings.Contains(lower, "go-http-client") ||
+				strings.Contains(lower, "go-resty") ||
 				strings.Contains(lower, "openai-go") ||
 				strings.Contains(lower, "anthropic-sdk-go")
 		},

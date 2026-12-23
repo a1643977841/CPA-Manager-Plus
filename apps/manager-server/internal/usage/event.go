@@ -948,6 +948,9 @@ func NormalizeRaw(raw []byte) (Event, error) {
 	failed := readFailed(record)
 	failStatusCode, failCode, failBody := readFailFields(record)
 	failSummary := FailSummaryFromBody(failBody)
+	if failed && failCode == "" {
+		failCode = DeriveFallbackFailCode(failSummary, failBody, failStatusCode)
+	}
 	redacted := redactValue(payload)
 	redactedJSON, _ := json.Marshal(redacted)
 	sourceRaw := readString(record, "source", "api_key", "apiKey", "key", "account", "email")
@@ -1488,6 +1491,183 @@ func ExtractFailCodeFromRawJSON(rawJSON string) string {
 	return failCode
 }
 
+var (
+	fallbackFailCodeSlugPattern   = regexp.MustCompile(`^[a-z][a-z0-9_.-]{1,48}$`)
+	fallbackFailCodeDigitsPattern = regexp.MustCompile(`^[0-9]{1,12}$`)
+)
+
+var fallbackFailCodeSemanticRules = []struct {
+	code     string
+	patterns []string
+}{
+	{
+		code:     "stream_truncated",
+		patterns: []string{"stream_truncated", "stream truncated"},
+	},
+	{
+		code:     "force_cooldown",
+		patterns: []string{"force_cooldown", "force cooldown"},
+	},
+	{
+		code:     "credits_exhausted",
+		patterns: []string{"credits exhausted", "quota exhausted", "insufficient_quota", "token plan", "用量上限"},
+	},
+	{
+		code:     "rate_limit_exceeded",
+		patterns: []string{"rate limit", "rate_limit", "too many requests", "upstream 429"},
+	},
+	{
+		code:     "context_canceled",
+		patterns: []string{"context canceled", "client closed", "request canceled"},
+	},
+	{
+		code:     "timeout",
+		patterns: []string{"context deadline exceeded", "timed out", "timeout"},
+	},
+	{
+		code:     "no_available_channel",
+		patterns: []string{"no available channel", "no auth available"},
+	},
+	{
+		code:     "model_not_found",
+		patterns: []string{"model_not_found", "model not found", "does not exist"},
+	},
+	{
+		code:     "model_not_allowed",
+		patterns: []string{"not allowed", "model_not_allowed"},
+	},
+	{
+		code:     "admission_rejected",
+		patterns: []string{"admission rejected"},
+	},
+}
+
+// DeriveFallbackFailCode derives a bounded, sanitized lowercase ASCII fail_code
+// from failSummary and failBody when explicit fail.code is absent. It never
+// returns raw body text, credentials, emails, URLs, or free-form strings.
+func DeriveFallbackFailCode(failSummary, failBody string, statusCode int64) string {
+	_ = statusCode
+	if code := matchSemanticFallbackFailCode(failSummary); code != "" {
+		return SanitizeFailCode(code)
+	}
+	if code := matchSemanticFallbackFailCode(failBody); code != "" {
+		return SanitizeFailCode(code)
+	}
+	if code := extractStructuredJSONFallbackFailCode(failSummary); code != "" {
+		return code
+	}
+	if code := extractStructuredJSONFallbackFailCode(failBody); code != "" {
+		return code
+	}
+	return ""
+}
+
+func matchSemanticFallbackFailCode(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	for _, rule := range fallbackFailCodeSemanticRules {
+		if rule.code == "model_not_allowed" && strings.Contains(lower, "method not allowed") {
+			continue
+		}
+		for _, pattern := range rule.patterns {
+			if strings.Contains(lower, pattern) {
+				return rule.code
+			}
+		}
+	}
+	return ""
+}
+
+func extractStructuredJSONFallbackFailCode(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	search := trimmed
+	for range 4 {
+		idx := strings.IndexByte(search, '{')
+		if idx < 0 {
+			return ""
+		}
+		candidate := search[idx:]
+		dec := json.NewDecoder(strings.NewReader(candidate))
+		dec.UseNumber()
+		var obj map[string]any
+		if err := dec.Decode(&obj); err == nil && obj != nil {
+			if code := extractStructuredFailCodeFromMap(obj); code != "" {
+				return code
+			}
+		}
+		if idx+1 >= len(search) {
+			return ""
+		}
+		search = search[idx+1:]
+	}
+	return ""
+}
+
+func extractStructuredFailCodeFromMap(obj map[string]any) string {
+	if errObj, ok := obj["error"].(map[string]any); ok {
+		if code := normalizeStructuredFallbackFailCode(errObj["code"]); code != "" {
+			return code
+		}
+		if dataObj, ok := errObj["data"].(map[string]any); ok {
+			if code := normalizeStructuredFallbackFailCode(dataObj["code"]); code != "" {
+				return code
+			}
+		}
+		if code := normalizeStructuredFallbackFailCode(errObj["type"]); code != "" {
+			return code
+		}
+	}
+	if code := normalizeStructuredFallbackFailCode(obj["code"]); code != "" {
+		return code
+	}
+	return ""
+}
+
+func normalizeStructuredFallbackFailCode(value any) string {
+	switch v := value.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return ""
+		}
+		if fallbackFailCodeDigitsPattern.MatchString(trimmed) && strings.TrimLeft(trimmed, "0") != "" {
+			return SanitizeFailCode("code_" + trimmed)
+		}
+		lower := strings.ToLower(trimmed)
+		if !fallbackFailCodeSlugPattern.MatchString(lower) {
+			return ""
+		}
+		sanitized := SanitizeFailCode(trimmed)
+		if sanitized == "" || !fallbackFailCodeSlugPattern.MatchString(sanitized) {
+			return ""
+		}
+		return sanitized
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil || n <= 0 {
+			return ""
+		}
+		digits := strconv.FormatInt(n, 10)
+		if !fallbackFailCodeDigitsPattern.MatchString(digits) {
+			return ""
+		}
+		return SanitizeFailCode("code_" + digits)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || math.Trunc(v) != v || v > 999_999_999_999 {
+			return ""
+		}
+		return SanitizeFailCode("code_" + strconv.FormatInt(int64(v), 10))
+	default:
+		return ""
+	}
+}
+
 func readOptionalBool(record map[string]any, keys ...string) *bool {
 	raw := first(record, keys...)
 	if raw == nil {
@@ -1628,6 +1808,9 @@ func NormalizeRequestMetadata(event *Event) {
 	event.XForwardedFor = sanitizeRequestMetadata(event.XForwardedFor, maxXForwardedForBytes)
 	event.UserAgent = sanitizeRequestMetadata(event.UserAgent, maxUserAgentBytes)
 	event.FailCode = SanitizeFailCode(event.FailCode)
+	if event.Failed && event.FailCode == "" && !event.PreserveArchiveDerivedFields {
+		event.FailCode = DeriveFallbackFailCode(event.FailSummary, event.FailBody, int64(event.FailStatusCode))
+	}
 	if normalized := NormalizeClientCategory(event.ClientCategory); normalized != "" {
 		event.ClientCategory = normalized
 	} else {

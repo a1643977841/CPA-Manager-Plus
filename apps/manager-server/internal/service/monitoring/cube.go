@@ -30,6 +30,10 @@ const (
 	cubeGranularityHour    = "hour"
 	cubeGranularityDay     = "day"
 	cubeGranularityWeek    = "week"
+
+	CubeCompareModePreviousSpan         = "previous_span"
+	CubeCompareModeSameTimePreviousDay  = "same_time_previous_day"
+	CubeCompareModeSameTimePreviousWeek = "same_time_previous_week"
 )
 
 var ErrCubeRowLimitExceeded = errors.New("analytics cube row limit exceeded")
@@ -67,6 +71,7 @@ type AnalyticsCubeRequest struct {
 	Timezone          string  `json:"timezone,omitempty"`
 	Granularity       string  `json:"granularity,omitempty"`
 	IncludeComparison *bool   `json:"include_comparison,omitempty"`
+	CompareMode       string  `json:"compare_mode,omitempty"`
 	SearchQuery       string  `json:"search_query,omitempty"`
 	SearchAPIKeyHash  string  `json:"search_api_key_hash,omitempty"`
 	Filters           Filters `json:"filters,omitempty"`
@@ -115,6 +120,7 @@ type AnalyticsCubeComparisonMetrics struct {
 }
 
 type AnalyticsCubeComparison struct {
+	CompareMode   string                               `json:"compare_mode,omitempty"`
 	Window        AnalyticsCubeWindow                  `json:"window"`
 	Coverage      AnalyticsCoverage                    `json:"coverage"`
 	Pricing       AnalyticsCubePricing                 `json:"pricing"`
@@ -829,13 +835,12 @@ func (s *Service) buildCubeComparison(
 	prices map[string]store.ModelPrice,
 	pricingUnavailableBySnapshot bool,
 ) (*AnalyticsCubeComparison, error) {
-	windowSpan := req.ToMS - req.FromMS
-	prevFromMS := req.FromMS - windowSpan
-	prevToMS := req.FromMS
+	compareMode, prevFromMS, prevToMS := resolveCubeComparisonWindow(req.FromMS, req.ToMS, req.CompareMode, loc)
 
 	if prevFromMS <= 0 {
 		unavailable := CompareMetric(0, 0, nil, false, true)
 		return &AnalyticsCubeComparison{
+			CompareMode: compareMode,
 			Window: AnalyticsCubeWindow{
 				FromMS:               prevFromMS,
 				ToMS:                 prevToMS,
@@ -957,6 +962,7 @@ func (s *Service) buildCubeComparison(
 	}
 
 	return &AnalyticsCubeComparison{
+		CompareMode:   compareMode,
 		Window:        prev.window,
 		Coverage:      prev.coverage,
 		Pricing:       prev.pricing,
@@ -970,6 +976,49 @@ func (s *Service) buildCubeComparison(
 		},
 		Series: series,
 	}, nil
+}
+
+func normalizeCubeCompareMode(input string) string {
+	switch strings.ToLower(strings.TrimSpace(input)) {
+	case CubeCompareModeSameTimePreviousDay:
+		return CubeCompareModeSameTimePreviousDay
+	case CubeCompareModeSameTimePreviousWeek:
+		return CubeCompareModeSameTimePreviousWeek
+	default:
+		return CubeCompareModePreviousSpan
+	}
+}
+
+func resolveCubeComparisonWindow(fromMS, toMS int64, compareMode string, loc *time.Location) (string, int64, int64) {
+	if loc == nil {
+		loc = time.UTC
+	}
+	mode := normalizeCubeCompareMode(compareMode)
+	windowSpan := toMS - fromMS
+	switch mode {
+	case CubeCompareModeSameTimePreviousDay:
+		prevFrom := time.UnixMilli(fromMS).In(loc).AddDate(0, 0, -1).UnixMilli()
+		prevTo := time.UnixMilli(toMS).In(loc).AddDate(0, 0, -1).UnixMilli()
+		if prevTo <= prevFrom {
+			prevTo = prevFrom + windowSpan
+		}
+		if prevTo > fromMS {
+			prevTo = fromMS
+		}
+		return mode, prevFrom, prevTo
+	case CubeCompareModeSameTimePreviousWeek:
+		prevFrom := time.UnixMilli(fromMS).In(loc).AddDate(0, 0, -7).UnixMilli()
+		prevTo := time.UnixMilli(toMS).In(loc).AddDate(0, 0, -7).UnixMilli()
+		if prevTo <= prevFrom {
+			prevTo = prevFrom + windowSpan
+		}
+		if prevTo > fromMS {
+			prevTo = fromMS
+		}
+		return mode, prevFrom, prevTo
+	default:
+		return CubeCompareModePreviousSpan, fromMS - windowSpan, fromMS
+	}
 }
 
 func buildCubePricingInfo(totalRequests, pricedRequests int64, historicalBandingPartial, snapshotUnavailable bool) AnalyticsCubePricing {

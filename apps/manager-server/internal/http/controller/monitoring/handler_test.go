@@ -698,11 +698,60 @@ func TestHandleAnalyticsCubeAndClientsHardeningLimits(t *testing.T) {
 			name: "invalid timezone rejected",
 			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"timezone":"Not/A_Zone"}`, hourStart, hourStart+time.Hour.Milliseconds()),
 		},
+		{
+			name: "invalid compare_mode rejected",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"compare_mode":"last_month"}`, hourStart, hourStart+time.Hour.Milliseconds()),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := executeAuthorizedMonitoringRequest(t, "/v0/management/monitoring/analytics/cube", tc.body)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleAnalyticsCubeCompareModes(t *testing.T) {
+	hourStart := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC).UnixMilli()
+	hourEnd := hourStart + 2*time.Hour.Milliseconds()
+
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantMode string
+	}{
+		{
+			name:     "default omitted",
+			body:     fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"include_comparison":true}`, hourStart, hourEnd),
+			wantMode: monitoringsvc.CubeCompareModePreviousSpan,
+		},
+		{
+			name:     "same_time_previous_day",
+			body:     fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"include_comparison":true,"compare_mode":"same_time_previous_day"}`, hourStart, hourEnd),
+			wantMode: monitoringsvc.CubeCompareModeSameTimePreviousDay,
+		},
+		{
+			name:     "same_time_previous_week",
+			body:     fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"include_comparison":true,"compare_mode":"same_time_previous_week"}`, hourStart, hourEnd),
+			wantMode: monitoringsvc.CubeCompareModeSameTimePreviousWeek,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := executeAuthorizedMonitoringRequest(t, "/v0/management/monitoring/analytics/cube", tc.body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			var payload struct {
+				Comparison *struct {
+					CompareMode string `json:"compare_mode"`
+				} `json:"comparison"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			if payload.Comparison == nil || payload.Comparison.CompareMode != tc.wantMode {
+				t.Fatalf("comparison.compare_mode = %+v, want %q", payload.Comparison, tc.wantMode)
 			}
 		})
 	}

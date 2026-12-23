@@ -1096,3 +1096,149 @@ func TestAnalyticsDeletedOnlyRawIncompleteModeNotAggregateOnly(t *testing.T) {
 		t.Fatalf("telemetry deleted-only coverage = %+v, want Mode=raw_incomplete CoreAggregateUsed=false", telemetryResp.Coverage.AnalyticsCoverage)
 	}
 }
+
+func TestAnalyticsCubeCompareModes(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+
+	// Use a 4-hour current window [10:00, 14:00) on 2026-12-20 UTC so previous_span,
+	// same_time_previous_day, and same_time_previous_week target three disjoint windows.
+	currFrom := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	spanMS := 4 * cubeHourMS
+	currFromMS := currFrom.UnixMilli()
+	currToMS := currFromMS + spanMS
+
+	prevSpanFromMS := currFromMS - spanMS
+	prevDayFromMS := currFrom.AddDate(0, 0, -1).UnixMilli()
+	prevWeekFromMS := currFrom.AddDate(0, 0, -7).UnixMilli()
+
+	var events []usage.Event
+	addBatch := func(prefix string, startMS int64, count int) {
+		for i := range count {
+			ev := monitoringEvent(
+				fmt.Sprintf("%s-%d", prefix, i),
+				startMS+int64(i)*1000+500,
+				"gpt-5", "k1", "s1", false, 100, 20, 0, 0, 120, new(int64(250)),
+			)
+			ev.Provider = "openai"
+			ev.AuthProviderSnapshot = "openai"
+			events = append(events, ev)
+		}
+	}
+	addBatch("curr", currFromMS, 10)
+	addBatch("prev-span", prevSpanFromMS, 2)
+	addBatch("prev-day", prevDayFromMS, 5)
+	addBatch("prev-week", prevWeekFromMS, 8)
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, events); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	catchUpMonitoringCube(t, ctx, db, currToMS+cubeHourMS)
+
+	svc := New(db, false)
+	includeComp := true
+
+	for _, tc := range []struct {
+		name         string
+		reqMode      string
+		wantMode     string
+		wantFromMS   int64
+		wantToMS     int64
+		wantPrevCall float64
+	}{
+		{
+			name:         "default empty uses previous_span",
+			reqMode:      "",
+			wantMode:     CubeCompareModePreviousSpan,
+			wantFromMS:   prevSpanFromMS,
+			wantToMS:     currFromMS,
+			wantPrevCall: 2,
+		},
+		{
+			name:         "explicit previous_span",
+			reqMode:      CubeCompareModePreviousSpan,
+			wantMode:     CubeCompareModePreviousSpan,
+			wantFromMS:   prevSpanFromMS,
+			wantToMS:     currFromMS,
+			wantPrevCall: 2,
+		},
+		{
+			name:         "same_time_previous_day",
+			reqMode:      CubeCompareModeSameTimePreviousDay,
+			wantMode:     CubeCompareModeSameTimePreviousDay,
+			wantFromMS:   prevDayFromMS,
+			wantToMS:     prevDayFromMS + spanMS,
+			wantPrevCall: 5,
+		},
+		{
+			name:         "same_time_previous_week",
+			reqMode:      CubeCompareModeSameTimePreviousWeek,
+			wantMode:     CubeCompareModeSameTimePreviousWeek,
+			wantFromMS:   prevWeekFromMS,
+			wantToMS:     prevWeekFromMS + spanMS,
+			wantPrevCall: 8,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{
+				FromMS:            currFromMS,
+				ToMS:              currToMS,
+				Timezone:          "UTC",
+				Granularity:       "hour",
+				IncludeComparison: &includeComp,
+				CompareMode:       tc.reqMode,
+			})
+			if err != nil {
+				t.Fatalf("AnalyticsCube(%s): %v", tc.name, err)
+			}
+			if resp.Comparison == nil {
+				t.Fatal("expected comparison payload")
+			}
+			if resp.Comparison.CompareMode != tc.wantMode {
+				t.Fatalf("compare_mode = %q, want %q", resp.Comparison.CompareMode, tc.wantMode)
+			}
+			if resp.Comparison.Window.FromMS != tc.wantFromMS || resp.Comparison.Window.ToMS != tc.wantToMS {
+				t.Fatalf("comparison window = [%d, %d), want [%d, %d)",
+					resp.Comparison.Window.FromMS, resp.Comparison.Window.ToMS, tc.wantFromMS, tc.wantToMS)
+			}
+			if resp.Comparison.Metrics.Calls.Previous != tc.wantPrevCall {
+				t.Fatalf("comparison previous calls = %.0f, want %.0f",
+					resp.Comparison.Metrics.Calls.Previous, tc.wantPrevCall)
+			}
+		})
+	}
+
+	// Verify calendar alignment honors non-UTC timezone across DST boundary.
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("load America/New_York: %v", err)
+	}
+	// 2026-11-02 09:00 EST (after US fall-back on 2026-11-01) -> AddDate(0,0,-1) = 2026-11-01 09:00 EST (24h earlier)
+	// 2026-11-01 09:00 EST -> AddDate(0,0,-1) = 2026-10-31 09:00 EDT (25h earlier!)
+	dstFrom := time.Date(2026, 11, 1, 9, 0, 0, 0, nyLoc)
+	dstTo := dstFrom.Add(2 * time.Hour)
+	mode, gotFrom, gotTo := resolveCubeComparisonWindow(dstFrom.UnixMilli(), dstTo.UnixMilli(), CubeCompareModeSameTimePreviousDay, nyLoc)
+	wantFrom := time.Date(2026, 10, 31, 9, 0, 0, 0, nyLoc).UnixMilli()
+	wantTo := time.Date(2026, 10, 31, 11, 0, 0, 0, nyLoc).UnixMilli()
+	if mode != CubeCompareModeSameTimePreviousDay || gotFrom != wantFrom || gotTo != wantTo {
+		t.Fatalf("DST compare window = (%q, %d, %d), want (%q, %d, %d)",
+			mode, gotFrom, gotTo, CubeCompareModeSameTimePreviousDay, wantFrom, wantTo)
+	}
+
+	// DST fall-back full-day boundary (2026-11-01 00:00 EDT -> 2026-11-01 23:30 EST, 24.5h elapsed):
+	// prevTo must stay strictly disjoint (<= fromMS) rather than spilling into Nov 1.
+	fallBackStart := time.Date(2026, 11, 1, 0, 0, 0, 0, nyLoc)
+	fallBackLate := time.Date(2026, 11, 1, 23, 30, 0, 0, nyLoc)
+	_, fbPrevFrom, fbPrevTo := resolveCubeComparisonWindow(
+		fallBackStart.UnixMilli(),
+		fallBackLate.UnixMilli(),
+		CubeCompareModeSameTimePreviousDay,
+		nyLoc,
+	)
+	wantFBFrom := time.Date(2026, 10, 31, 0, 0, 0, 0, nyLoc).UnixMilli()
+	wantFBTo := time.Date(2026, 10, 31, 23, 30, 0, 0, nyLoc).UnixMilli()
+	if fbPrevFrom != wantFBFrom || fbPrevTo != wantFBTo || fbPrevTo > fallBackStart.UnixMilli() {
+		t.Fatalf("DST fall-back boundary = [%d, %d), want [%d, %d) disjoint from %d",
+			fbPrevFrom, fbPrevTo, wantFBFrom, wantFBTo, fallBackStart.UnixMilli())
+	}
+}

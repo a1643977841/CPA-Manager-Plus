@@ -417,16 +417,19 @@ func TestAnalyticsTelemetryDenoisedMoversAndCubePath(t *testing.T) {
 			t.Fatalf("noisy model %q leaked into fallers: %+v", noisy, fallers[noisy])
 		}
 	}
-	if m, ok := risers["real-riser"]; !ok || m.Kind != "normal" || m.Direction != "riser" {
+	if m, ok := risers["real-riser"]; !ok || m.Kind != "normal" || m.Direction != "riser" || m.ZScore == nil {
 		t.Fatalf("real-riser = (%+v, ok=%v)", m, ok)
 	}
-	if m, ok := risers["new-model"]; !ok || m.Kind != "new" || m.Direction != "riser" || m.DeltaPct != nil {
+	if m, ok := risers["new-model"]; !ok || m.Kind != "new" || m.Direction != "riser" || m.DeltaPct != nil || m.ZScore != nil {
 		t.Fatalf("new-model = (%+v, ok=%v)", m, ok)
 	}
-	if m, ok := fallers["real-faller"]; !ok || m.Kind != "normal" || m.Direction != "faller" {
+	if len(resp.Movers.Risers) < 2 || resp.Movers.Risers[0].Key != "real-riser" || resp.Movers.Risers[1].Key != "new-model" {
+		t.Fatalf("risers order = %+v, want established real-riser ahead of new-model", resp.Movers.Risers)
+	}
+	if m, ok := fallers["real-faller"]; !ok || m.Kind != "normal" || m.Direction != "faller" || m.ZScore == nil {
 		t.Fatalf("real-faller = (%+v, ok=%v)", m, ok)
 	}
-	if m, ok := fallers["silent-model"]; !ok || m.Kind != "silent" || m.Direction != "faller" {
+	if m, ok := fallers["silent-model"]; !ok || m.Kind != "silent" || m.Direction != "faller" || m.ZScore == nil {
 		t.Fatalf("silent-model = (%+v, ok=%v)", m, ok)
 	}
 }
@@ -1099,5 +1102,171 @@ func TestAnalyticsTelemetryMoversSubHourTimezoneKolkata(t *testing.T) {
 		t.Fatalf("bucketed IST day = %s, want %s",
 			time.UnixMilli(gotISTDay).In(ist).Format(time.RFC3339),
 			time.UnixMilli(wantISTDay).In(ist).Format(time.RFC3339))
+	}
+}
+
+func TestAnalyticsTelemetrySixFailureLanesWrapped429AndVariantSuffix(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+	baseMS := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC).UnixMilli()
+
+	insertFail := func(id string, offsetMS int64, status int, code, summary string) {
+		sum := sha256.Sum256([]byte(id))
+		ts := baseMS + offsetMS
+		if _, err := db.SQLDB().ExecContext(ctx, `
+			insert into usage_events (
+				event_hash, timestamp_ms, timestamp, model, requested_model, resolved_model, response_model,
+				provider, auth_provider_snapshot, auth_file_snapshot, endpoint, method, path,
+				input_tokens, output_tokens, total_tokens, latency_ms, failed, fail_status_code,
+				fail_code, fail_summary, fail_body, created_at_ms
+			) values (?, ?, '2026-12-23T12:00:00Z', 'gpt-5', 'gpt-5', 'gpt-5', 'gpt-5',
+				'openai', 'openai', 'cred-1.json', 'POST /v1/chat/completions', 'POST', '/v1/chat/completions',
+				10, 0, 10, 200, 1, ?, ?, ?, 'SENSITIVE_BODY', ?)
+		`, hex.EncodeToString(sum[:]), ts, status, code, summary, ts); err != nil {
+			t.Fatalf("insert fail %s: %v", id, err)
+		}
+	}
+
+	// All 6 mutually-exclusive lanes:
+	insertFail("lane-stream-summary", 1000, 500, "", "upstream stream truncated unexpectedly")
+	insertFail("lane-cooldown-summary", 2000, 500, "", "credential entered force cooldown")
+	insertFail("lane-wrapped-429", 3000, 500, "", "upstream 429: Credits exhausted")
+	insertFail("lane-credits-code", 4000, 500, "credits_exhausted", "")
+	insertFail("lane-499-status", 5000, 499, "", "")
+	insertFail("lane-499-code", 6000, 500, "context_canceled", "")
+	insertFail("lane-5xx", 7000, 502, "bad_gateway", "")
+	insertFail("lane-other", 8000, 400, "invalid_request", "")
+
+	// Substitution pairs: variant suffix vs real substitution.
+	evVariant := monitoringEvent("sub-variant", baseMS+9000, "gemini-4-neon-xhigh", "a1", "s1", false, 10, 10, 0, 0, 20, new(int64(100)))
+	evVariant.Provider = "gemini"
+	evVariant.AuthProviderSnapshot = "gemini"
+	evVariant.RequestedModel = "gemini-4-neon-xhigh"
+	evVariant.ResolvedModel = "gemini-4-neon"
+	evVariant.ResponseModel = "gemini-4-neon"
+
+	evRealSub := monitoringEvent("sub-real", baseMS+10000, "claude-sonnet-4-6", "a1", "s1", false, 10, 10, 0, 0, 20, new(int64(100)))
+	evRealSub.Provider = "anthropic"
+	evRealSub.AuthProviderSnapshot = "anthropic"
+	evRealSub.RequestedModel = "claude-sonnet-4-6"
+	evRealSub.ResolvedModel = "claude-sonnet-4-6"
+	evRealSub.ResponseModel = "claude-sonnet-4-5-20250929"
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{evVariant, evRealSub}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	resp, err := New(db, false).AnalyticsTelemetry(ctx, AnalyticsTelemetryRequest{
+		FromMS:    baseMS,
+		ToMS:      baseMS + cubeHourMS,
+		Dimension: TelemetryDimensionModel,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsTelemetry: %v", err)
+	}
+	if len(resp.Buckets) != 1 {
+		t.Fatalf("buckets len = %d, want 1", len(resp.Buckets))
+	}
+	b := resp.Buckets[0]
+	if b.StreamTruncated != 1 || b.ForceCooldown != 1 || b.RateLimit429 != 2 ||
+		b.ClientCanceled499 != 2 || b.Upstream5xx != 1 || b.OtherFailed != 1 {
+		t.Fatalf("6 failure lanes = %+v, want stream=1 cooldown=1 rl429=2 cancel499=2 5xx=1 other=1", b)
+	}
+	sumLanes := b.StreamTruncated + b.ForceCooldown + b.RateLimit429 + b.ClientCanceled499 + b.Upstream5xx + b.OtherFailed
+	if sumLanes != b.FailedCalls || b.FailedCalls != 8 {
+		t.Fatalf("lane sum = %d, failed_calls = %d, want 8", sumLanes, b.FailedCalls)
+	}
+
+	var sawVariant, sawReal bool
+	for _, pair := range resp.SubstitutionPairs {
+		if pair.RequestedModel == "gemini-4-neon-xhigh" && pair.ResponseModel == "gemini-4-neon" {
+			sawVariant = true
+			if !pair.IsVariantSuffix || !pair.MatchesResolved {
+				t.Fatalf("variant pair = %+v, want IsVariantSuffix=true MatchesResolved=true", pair)
+			}
+		}
+		if pair.RequestedModel == "claude-sonnet-4-6" && pair.ResponseModel == "claude-sonnet-4-5-20250929" {
+			sawReal = true
+			if pair.IsVariantSuffix || pair.MatchesResolved {
+				t.Fatalf("real substitution pair = %+v, want IsVariantSuffix=false MatchesResolved=false", pair)
+			}
+		}
+	}
+	if !sawVariant || !sawReal {
+		t.Fatalf("substitution_pairs missing expected pairs: %+v", resp.SubstitutionPairs)
+	}
+}
+
+func TestIsModelVariantSuffixPair(t *testing.T) {
+	cases := []struct {
+		req  string
+		resp string
+		want bool
+	}{
+		{"gemini-4-neon-xhigh", "gemini-4-neon", true},
+		{"Gemini-4-Neon-High", "gemini-4-neon", true},
+		{"gpt-5.4-thinking-high", "gpt-5.4", true},
+		{"gpt-5.4-thinking-high", "gpt-5.4-thinking", true},
+		{"claude-opus-4-6:max", "claude-opus-4-6", true},
+		{"gpt-5.4-fast", "gpt-5.4", true},
+		{"gemini-4-carbon-any", "gemini-4-carbon", true},
+		{"claude-sonnet-4-6", "claude-sonnet-4-5-20250929", false},
+		{"gemini-4-neon", "gemini-4-neon", false},
+		{"gemini-4-neon-xhigh", "claude-opus-4-6", false},
+		{"gemini-4-neon-high-fast-any", "gemini-4-neon", false},
+	}
+	for _, tc := range cases {
+		if got := isModelVariantSuffixPair(tc.req, tc.resp); got != tc.want {
+			t.Fatalf("isModelVariantSuffixPair(%q, %q) = %v, want %v", tc.req, tc.resp, got, tc.want)
+		}
+	}
+}
+
+func TestAnalyticsTelemetryMoversZScoreNullAndRankingOrder(t *testing.T) {
+	baseMS := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC).UnixMilli()
+	prevRows := []usageeventrepo.TelemetryDimensionBucketRow{
+		{BucketMS: baseMS, Key: "est-high-z", Calls: 10},
+		{BucketMS: baseMS, Key: "est-mod-z", Calls: 100},
+		{BucketMS: baseMS, Key: "silent-model", Calls: 25},
+	}
+	currentDims := map[string]int64{
+		"est-high-z": 40,  // prev=10, delta=+30, z=+30/sqrt(10) ~= 9.49
+		"est-mod-z":  130, // prev=100, delta=+30, z=+30/10 = 3.0
+		"new-big":    500, // prev=0, curr=500 -> kind=new, ZScore=nil, must sort AFTER established risers
+		"new-mid":    50,  // prev=0, curr=50 -> kind=new, after new-big
+		"new-below":  9,   // prev=0, curr=9 < 10 -> excluded
+	}
+	movers := buildTelemetryMovers(TelemetryDimensionModel, currentDims, prevRows, cubeGranularityHour, time.UTC)
+
+	wantOrder := []string{"est-high-z", "est-mod-z", "new-big", "new-mid"}
+	if len(movers.Risers) != len(wantOrder) {
+		t.Fatalf("risers = %+v, want %v", movers.Risers, wantOrder)
+	}
+	for i, wantKey := range wantOrder {
+		got := movers.Risers[i]
+		if got.Key != wantKey {
+			t.Fatalf("risers[%d].Key = %q, want %q (all=%+v)", i, got.Key, wantKey, movers.Risers)
+		}
+		if got.Kind == "new" {
+			if got.ZScore != nil {
+				t.Fatalf("new mover %q has non-nil ZScore: %v", got.Key, *got.ZScore)
+			}
+		} else {
+			if got.ZScore == nil {
+				t.Fatalf("established mover %q has nil ZScore", got.Key)
+			}
+		}
+	}
+	if len(movers.Fallers) != 1 || movers.Fallers[0].Key != "silent-model" || movers.Fallers[0].ZScore == nil {
+		t.Fatalf("fallers = %+v, want silent-model with non-nil ZScore", movers.Fallers)
+	}
+
+	// Verify JSON serialization emits explicit null for new mover z_score.
+	raw, err := json.Marshal(movers.Risers[2])
+	if err != nil {
+		t.Fatalf("marshal new mover: %v", err)
+	}
+	if !strings.Contains(string(raw), `"z_score":null`) {
+		t.Fatalf("new mover JSON = %s, want explicit z_score:null", string(raw))
 	}
 }
