@@ -649,8 +649,10 @@ func TestServeRefusesActiveSocketAndGuardsOwnedUnlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	lnA.(*net.UnixListener).SetUnlinkOnClose(false)
+	defer func() { _ = lnA.Close() }()
 	idA := statSocketIdentity(otherSock)
-	_ = lnA.Close()
+	// Remove the path while lnA remains open so the kernel keeps idA's inode allocated
+	// and cannot recycle the same inode number for lnB on ext4/tmpfs.
 	if err := os.Remove(otherSock); err != nil {
 		t.Fatal(err)
 	}
@@ -659,6 +661,9 @@ func TestServeRefusesActiveSocketAndGuardsOwnedUnlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = lnB.Close() }()
+	if idB := statSocketIdentity(otherSock); idB == idA {
+		t.Fatalf("expected distinct inode for replacement socket, both were %+v", idA)
+	}
 	removeOwnedSocket(otherSock, idA)
 	if _, err := os.Lstat(otherSock); err != nil {
 		t.Fatalf("removeOwnedSocket unlinked replacement socket with different inode: %v", err)
