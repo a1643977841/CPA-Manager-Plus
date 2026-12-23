@@ -1145,6 +1145,10 @@ export function FreshGatewayWorkspace({
       reject('sourceProtectedPath', field ?? message);
       return;
     }
+    if (code === 'plugin_switch_requires_managed_install') {
+      reject('sourcePluginsManagedOnly');
+      return;
+    }
     if (code === 'source_no_changes') {
       reject('sourceNoChanges');
       return;
