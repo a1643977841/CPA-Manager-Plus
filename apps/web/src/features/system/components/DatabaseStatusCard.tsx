@@ -1,6 +1,9 @@
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
 import { Card } from '@/components/ui/Card';
 import { IconDatabaseZap } from '@/components/ui/icons';
+import { normalizeHistoricalBackfillPercent } from '@/services/api/historicalBackfill';
 import type { UsageServiceStatus } from '@/services/api/usageService';
 import { formatFileSize } from '@/utils/format';
 import styles from './DatabaseStatusCard.module.scss';
@@ -49,6 +52,15 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
   const { t, i18n } = useTranslation();
   const database = status?.database;
   const databaseMaintenance = status?.databaseMaintenance;
+  const maintenanceContext = useDatabaseMaintenance();
+  const backfill = (maintenanceContext.status ?? status)?.historicalBackfill;
+  const backfillTitleId = useId();
+  const backfillPercent = normalizeHistoricalBackfillPercent(backfill);
+  const backfillProgressText = backfill ? t('database_maintenance.backfill_progress', {
+    copied: formatCount(backfill.copiedEvents, i18n.language),
+    total: formatCount(backfill.totalEvents, i18n.language),
+    percent: backfillPercent.toLocaleString(i18n.language, { maximumFractionDigits: 1 }),
+  }) : '';
   const checkpoint = database?.checkpoint;
   const checkpointError = checkpoint?.error;
   const statusError = !database ? error : '';
@@ -288,6 +300,25 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
           <span>{t('system_info.database_maintenance_hint')}</span>
         </div>
       ) : null}
+      {backfill ? (
+        <section className={`${styles.backfill} ${styles[`backfill_${backfill.status}`] ?? ''}`} aria-labelledby={backfillTitleId}>
+          <div className={styles.backfillHeading}>
+            <h3 id={backfillTitleId}>{t('system_info.database_backfill_title')}</h3>
+            <span className={styles.backfillBadge}>
+              {t(`database_maintenance.backfill_status_${backfill.status}`, { defaultValue: backfill.status })}
+            </span>
+          </div>
+          <div className={styles.backfillProgress} role="progressbar" aria-labelledby={backfillTitleId} aria-valuetext={backfillProgressText} aria-valuenow={backfillPercent} aria-valuemin={0} aria-valuemax={100}>
+            <div style={{ width: `${backfillPercent}%` }} />
+          </div>
+          <span>{backfillProgressText}</span>
+          {backfill.skippedDuplicates > 0 ? <span>{t('system_info.database_backfill_skipped', { duplicates: formatCount(backfill.skippedDuplicates, i18n.language) })}</span> : null}
+          {backfill.lastError?.trim() ? <span className={styles.backfillError}>{backfill.lastError}</span> : null}
+          {backfill.status === 'failed' ? <span>{t('database_maintenance.backfill_failed_hint')}</span> : null}
+          {backfill.status === 'completed' && backfill.canRemoveSourceMount ? <span className={styles.backfillSuccess}>{t('system_info.database_backfill_detach')}</span> : null}
+        </section>
+      ) : null}
+
 
       {checkpointError || statusError ? (
         <div className={styles.errorStack}>

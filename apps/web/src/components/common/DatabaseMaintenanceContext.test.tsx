@@ -63,6 +63,8 @@ const latestContext = () => {
 beforeEach(() => {
   contextObserver.mockReset();
   mocks.getStatus.mockReset();
+  mocks.authState.managementKey = 'manager-admin-key';
+  mocks.authState.connectionStatus = 'connected';
   vi.stubGlobal('window', {
     setInterval: vi.fn(() => 1),
     clearInterval: vi.fn(),
@@ -83,6 +85,83 @@ afterEach(() => {
 });
 
 describe('DatabaseMaintenanceProvider', () => {
+  it.each(['pending', 'running', 'paused', 'verifying'] as const)('polls every ten seconds while %s and returns to the idle interval', async (status) => {
+    const backfill = { status, totalEvents: 100, hotCopiedEvents: 10, copiedEvents: 20, skippedDuplicates: 0, percent: 20, hotCutoffTimestampMs: 1, updatedAtMs: 1, canRemoveSourceMount: false };
+    mocks.getStatus.mockResolvedValueOnce({ historicalBackfill: backfill }).mockResolvedValueOnce({ historicalBackfill: { ...backfill, status: 'completed' } }).mockResolvedValueOnce({ historicalBackfill: { ...backfill, status: 'failed' } });
+    await act(async () => { renderer = create(<DatabaseMaintenanceProvider><Probe /></DatabaseMaintenanceProvider>); await Promise.resolve(); await Promise.resolve(); });
+    expect(mocks.getStatus).toHaveBeenCalledTimes(1);
+    expect(window.setInterval).toHaveBeenLastCalledWith(expect.any(Function), 10_000);
+    await act(async () => { await latestContext()?.refresh(); });
+    expect(window.setInterval).toHaveBeenLastCalledWith(expect.any(Function), 60_000);
+    await act(async () => { await latestContext()?.refresh(); });
+    expect(window.setInterval).toHaveBeenLastCalledWith(expect.any(Function), 60_000);
+    expect(window.clearInterval).toHaveBeenCalled();
+  });
+
+  it('shares a slow in-flight poll across ticks and publishes its terminal response', async () => {
+    const backfill = {
+      status: 'running', totalEvents: 100, hotCopiedEvents: 10, copiedEvents: 20,
+      skippedDuplicates: 0, percent: 20, hotCutoffTimestampMs: 1,
+      updatedAtMs: 1, canRemoveSourceMount: false,
+    } as const;
+    let resolvePoll!: (status: UsageServiceStatus) => void;
+    mocks.getStatus.mockResolvedValueOnce({ historicalBackfill: backfill });
+    mocks.getStatus.mockImplementationOnce(() => new Promise<UsageServiceStatus>((resolve) => {
+      resolvePoll = resolve;
+    }));
+    const tree = <DatabaseMaintenanceProvider><Probe /></DatabaseMaintenanceProvider>;
+    await act(async () => { renderer = create(tree); });
+
+    const intervals = vi.mocked(window.setInterval).mock.calls;
+    const tick = intervals[intervals.length - 1][0] as () => void;
+    await act(async () => { tick(); });
+    await act(async () => { tick(); tick(); });
+    expect(mocks.getStatus).toHaveBeenCalledTimes(2);
+    expect(latestContext()?.status?.historicalBackfill?.status).toBe('running');
+
+    await act(async () => { resolvePoll({ historicalBackfill: { ...backfill, status: 'failed' } }); });
+    expect(latestContext()?.status?.historicalBackfill?.status).toBe('failed');
+    expect(window.setInterval).toHaveBeenLastCalledWith(expect.any(Function), 60_000);
+  });
+
+  it('keeps archive actions blocked after a conflict until a new status request succeeds', async () => {
+    let resolveOldPoll!: (status: UsageServiceStatus) => void;
+    const outdatedPoll = new Promise<UsageServiceStatus>((resolve) => { resolveOldPoll = resolve; });
+    mocks.getStatus
+      .mockResolvedValueOnce({})
+      .mockReturnValueOnce(outdatedPoll)
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockResolvedValueOnce({});
+    await act(async () => { renderer = create(<DatabaseMaintenanceProvider><Probe /></DatabaseMaintenanceProvider>); });
+    await act(async () => { void latestContext()?.refresh(); });
+    await act(async () => { await latestContext()?.refresh({ archiveConflict: true }); });
+    expect(latestContext()?.archiveBlockedByConflict).toBe(true);
+    expect(latestContext()?.error).toBe('temporary failure');
+    await act(async () => { resolveOldPoll({}); });
+    expect(latestContext()?.archiveBlockedByConflict).toBe(true);
+    await act(async () => { await latestContext()?.refresh(); });
+    expect(latestContext()?.archiveBlockedByConflict).toBe(false);
+  });
+
+  it('never exposes the previous credential snapshot on the next scope render', async () => {
+    const observed = vi.fn<(status: UsageServiceStatus | null) => void>();
+    function RenderProbe() {
+      observed(useDatabaseMaintenance().status);
+      return null;
+    }
+    mocks.getStatus.mockResolvedValueOnce(maintenanceStatus(true))
+      .mockResolvedValueOnce(maintenanceStatus(false));
+    const tree = () => <DatabaseMaintenanceProvider><RenderProbe /></DatabaseMaintenanceProvider>;
+    await act(async () => { renderer = create(tree()); });
+    expect(observed).toHaveBeenLastCalledWith(maintenanceStatus(true));
+    observed.mockClear();
+    mocks.authState.managementKey = 'new-credential';
+    await act(async () => { renderer?.update(tree()); });
+    expect(observed.mock.calls[0]).toEqual([null]);
+    expect(observed).toHaveBeenLastCalledWith(maintenanceStatus(false));
+    expect(mocks.getStatus).toHaveBeenLastCalledWith('http://manager.local:18317', 'new-credential', 'database-maintenance');
+  });
+
   it('loads degraded metadata and recovers automatically after cleanup is observed', async () => {
     mocks.getStatus
       .mockResolvedValueOnce(maintenanceStatus(true))

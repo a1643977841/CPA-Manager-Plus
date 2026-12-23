@@ -6,6 +6,7 @@ import { normalizeApiBase } from '@/utils/connection';
 import { isProxyRedirectFailure, withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
 import type { ModelPrice } from '@/utils/usage';
+import type { UsageServiceHistoricalBackfillStatus } from './historicalBackfill';
 
 const USAGE_SERVICE_ERROR_CODES = new Set([
   'request_failed',
@@ -45,6 +46,7 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'usage_import_session_quota_exceeded',
   'usage_import_session_limit_exceeded',
   'usage_import_session_unavailable',
+  'historical_backfill_pending',
   'usage_archive_invalid_id',
   'usage_archive_invalid_request',
   'usage_archive_request_too_large',
@@ -152,6 +154,7 @@ export interface UsageServiceStatus {
   collector?: UsageServiceCollectorStatus;
   database?: UsageServiceDatabaseStatus;
   databaseMaintenance?: UsageServiceDatabaseMaintenanceStatus;
+  historicalBackfill?: UsageServiceHistoricalBackfillStatus;
   dataMigration?: UsageServiceDataMigrationStatus;
 }
 
