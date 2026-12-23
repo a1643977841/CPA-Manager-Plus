@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useSearchParams } from 'react-router-dom';
 import { MetricSummaryGrid, type MetricSummaryCardProps } from '@/components/common/MetricSummaryCard';
@@ -23,6 +23,7 @@ import { EmptyState } from '@/components/ui/EmptyState';
 import { Modal } from '@/components/ui/Modal';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import { Select } from '@/components/ui/Select';
+import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import {
   IconCheck,
   IconChevronRight,
@@ -38,6 +39,7 @@ import {
 } from '@/components/ui/icons';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import { useIsRouteActive } from '@/router/routeActivity';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
@@ -47,6 +49,15 @@ import {
   type UsageMaintenanceStatus,
   type UsageServiceStatus,
 } from '@/services/api/usageService';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
+import { invalidateUsageAnalyticsCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore, useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
 import { formatDateTime, formatFileSize } from '@/utils/format';
@@ -150,7 +161,9 @@ function UsageMaintenanceSubViewEscape({
 
 function UsageMaintenancePageContent() {
   const { t, i18n } = useTranslation();
+  const isRouteActive = useIsRouteActive();
   const [searchParams, setSearchParams] = useSearchParams();
+  const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const { showNotification } = useNotificationStore();
   const featureAvailability = usePanelFeatureAvailability();
@@ -162,35 +175,6 @@ function UsageMaintenancePageContent() {
     (value?: number) => (value ? formatDateTime(new Date(value), i18n.language) : '—'),
     [i18n.language]
   );
-
-  const [maintenance, setMaintenance] = useState<UsageMaintenanceStatus | null>(null);
-  const [serviceStatus, setServiceStatus] = useState<UsageServiceStatus | null>(null);
-  const [runs, setRuns] = useState<UsageArchiveRunSummary[]>([]);
-  const [runsTotal, setRunsTotal] = useState(0);
-  const [statusCounts, setStatusCounts] = useState<Record<string, number> | undefined>(undefined);
-  const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
-  const [loaded, setLoaded] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [unsupported, setUnsupported] = useState(false);
-  const [loadError, setLoadError] = useState('');
-
-  // Create archive drawer state
-  const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
-  const [createConfirmStep, setCreateConfirmStep] = useState(false);
-  const [createIntent, setCreateIntent] = useState<MaintenanceIntent>('archive');
-  const [retentionSelection, setRetentionSelection] = useState<RetentionSelection>(30);
-  const [referenceNowMS, setReferenceNowMS] = useState(() => Date.now());
-  const [customCutoff, setCustomCutoff] = useState(() =>
-    toLocalDateTimeValue(Date.now() - 30 * 24 * 60 * 60 * 1000)
-  );
-  const [preview, setPreview] = useState<UsageArchivePreview | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const [previewRefreshToken, setPreviewRefreshToken] = useState(0);
-  const [createWorking, setCreateWorking] = useState(false);
-  const createAbortRef = useRef<AbortController | null>(null);
-  const previewAbortRef = useRef<AbortController | null>(null);
 
   // Archive history filters & cursor pagination
   const initialUiState = useMemo(() => readUsageMaintenanceUiState(), []);
@@ -209,6 +193,126 @@ function UsageMaintenancePageContent() {
     writeUsageMaintenanceUiState({ pageSize, statusFilter, sourceFilter });
   }, [pageSize, sourceFilter, statusFilter]);
 
+  const swrScopeKey = buildSwrScopeKey([apiBase, managerBase, managementKey]);
+  const swrQueryKey = useMemo(
+    () =>
+      [
+        'usage-maintenance',
+        {
+          pageSize,
+          statusFilter,
+          sourceFilter,
+          currentCursor: currentCursor ?? '',
+        },
+      ] as const,
+    [currentCursor, pageSize, sourceFilter, statusFilter]
+  );
+
+  interface UsageMaintenanceCachePayload {
+    maintenance: UsageMaintenanceStatus;
+    runs: UsageArchiveRunSummary[];
+    runsTotal: number;
+    statusCounts?: Record<string, number>;
+    nextCursor?: string;
+    serviceStatus: UsageServiceStatus | null;
+  }
+
+  const [initialCacheSnapshot] = useState(() =>
+    managerBase && managementKey
+      ? readSwrSnapshot<UsageMaintenanceCachePayload>(swrScopeKey, swrQueryKey)
+      : null
+  );
+
+  const [maintenance, setMaintenance] = useState<UsageMaintenanceStatus | null>(
+    () => initialCacheSnapshot?.data.maintenance ?? null
+  );
+  const [serviceStatus, setServiceStatus] = useState<UsageServiceStatus | null>(
+    () => initialCacheSnapshot?.data.serviceStatus ?? null
+  );
+  const [runs, setRuns] = useState<UsageArchiveRunSummary[]>(
+    () => initialCacheSnapshot?.data.runs ?? []
+  );
+  const [runsTotal, setRunsTotal] = useState(() => initialCacheSnapshot?.data.runsTotal ?? 0);
+  const [statusCounts, setStatusCounts] = useState<Record<string, number> | undefined>(
+    () => initialCacheSnapshot?.data.statusCounts
+  );
+  const [nextCursor, setNextCursor] = useState<string | undefined>(
+    () => initialCacheSnapshot?.data.nextCursor
+  );
+  const [loaded, setLoaded] = useState(() => Boolean(initialCacheSnapshot));
+  const [loading, setLoading] = useState(() =>
+    Boolean(
+      !initialCacheSnapshot &&
+        !featureAvailability.checking &&
+        featureAvailability.managerServiceAvailable
+    )
+  );
+  const [refreshing, setRefreshing] = useState(false);
+  const [unsupported, setUnsupported] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const prevSwrScopeKeyRef = useRef(swrScopeKey);
+  const swrQueryKeyRef = useRef(swrQueryKey);
+  useLayoutEffect(() => {
+    swrQueryKeyRef.current = swrQueryKey;
+  }, [swrQueryKey]);
+  useLayoutEffect(() => {
+    if (prevSwrScopeKeyRef.current === swrScopeKey) {
+      return;
+    }
+    prevSwrScopeKeyRef.current = swrScopeKey;
+    requestSeqRef.current += 1;
+    const nextSnapshot =
+      managerBase && managementKey
+        ? readSwrSnapshot<UsageMaintenanceCachePayload>(swrScopeKey, swrQueryKeyRef.current)
+        : null;
+    if (nextSnapshot) {
+      setMaintenance(nextSnapshot.data.maintenance);
+      setServiceStatus(nextSnapshot.data.serviceStatus);
+      setRuns(nextSnapshot.data.runs);
+      setRunsTotal(nextSnapshot.data.runsTotal);
+      setStatusCounts(nextSnapshot.data.statusCounts);
+      setNextCursor(nextSnapshot.data.nextCursor);
+      setLoaded(true);
+      setLoading(false);
+    } else {
+      setMaintenance(null);
+      setServiceStatus(null);
+      setRuns([]);
+      setRunsTotal(0);
+      setStatusCounts(undefined);
+      setNextCursor(undefined);
+      setLoaded(false);
+      setLoading(
+        Boolean(!featureAvailability.checking && featureAvailability.managerServiceAvailable)
+      );
+    }
+    setUnsupported(false);
+    setLoadError('');
+    setRefreshing(false);
+  }, [
+    featureAvailability.checking,
+    featureAvailability.managerServiceAvailable,
+    managementKey,
+    managerBase,
+    swrScopeKey,
+  ]);
+
+  // Create archive drawer state
+  const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
+  const [createConfirmStep, setCreateConfirmStep] = useState(false);
+  const [createIntent, setCreateIntent] = useState<MaintenanceIntent>('archive');
+  const [retentionSelection, setRetentionSelection] = useState<RetentionSelection>(30);
+  const [referenceNowMS, setReferenceNowMS] = useState(() => Date.now());
+  const [customCutoff, setCustomCutoff] = useState(() =>
+    toLocalDateTimeValue(Date.now() - 30 * 24 * 60 * 60 * 1000)
+  );
+  const [preview, setPreview] = useState<UsageArchivePreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewRefreshToken, setPreviewRefreshToken] = useState(0);
+  const [createWorking, setCreateWorking] = useState(false);
+  const createAbortRef = useRef<AbortController | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
   // Run actions, detail drawer, delete & cancel confirmations
   const [actingRunId, setActingRunId] = useState('');
   const [detailStatus, setDetailStatus] = useState<UsageArchiveStatusSummary | null>(null);
@@ -254,21 +358,47 @@ function UsageMaintenancePageContent() {
     async (isBackground = false) => {
       if (!managerBase || !managementKey) return;
       const reqId = ++requestSeqRef.current;
-      if (isBackground) setRefreshing(true);
-      else setLoading(true);
+      const cached = readSwrSnapshot<UsageMaintenanceCachePayload>(swrScopeKey, swrQueryKey);
+      if (!isBackground && cached) {
+        setUnsupported(false);
+        setMaintenance(cached.data.maintenance);
+        setRuns(cached.data.runs);
+        setRunsTotal(cached.data.runsTotal);
+        setStatusCounts(cached.data.statusCounts);
+        setNextCursor(cached.data.nextCursor);
+        if (cached.data.serviceStatus) setServiceStatus(cached.data.serviceStatus);
+        setLoaded(true);
+        if (!cached.isStale) {
+          setLoadError('');
+          setLoading(false);
+          setRefreshing(false);
+          return;
+        }
+      }
+      if (isBackground) {
+        invalidateSwr('usage-maintenance', swrScopeKey);
+        setRefreshing(true);
+      } else if (cached) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
       setLoadError('');
+      const swrWriteToken = captureSwrWriteToken(swrScopeKey, swrQueryKey);
 
       try {
-        const [maintRes, listRes, statusRes] = await Promise.all([
-          usageServiceApi.getMaintenanceStatus(managerBase, managementKey),
-          usageServiceApi.listArchives(managerBase, managementKey, {
-            limit: pageSize,
-            status: archiveHistoryFilterStatus(statusFilter),
-            mode: sourceFilter === 'all' ? undefined : sourceFilter,
-            ...(currentCursor ? { cursor: currentCursor } : {}),
-          }),
-          usageServiceApi.getStatus(managerBase, managementKey).catch(() => null),
-        ]);
+        const [maintRes, listRes, statusRes] = await trackSwrActivity(
+          Promise.all([
+            usageServiceApi.getMaintenanceStatus(managerBase, managementKey),
+            usageServiceApi.listArchives(managerBase, managementKey, {
+              limit: pageSize,
+              status: archiveHistoryFilterStatus(statusFilter),
+              mode: sourceFilter === 'all' ? undefined : sourceFilter,
+              ...(currentCursor ? { cursor: currentCursor } : {}),
+            }),
+            usageServiceApi.getStatus(managerBase, managementKey).catch(() => null),
+          ])
+        );
         if (!mountedRef.current || reqId !== requestSeqRef.current) return;
         setUnsupported(false);
         setMaintenance(maintRes);
@@ -278,6 +408,19 @@ function UsageMaintenancePageContent() {
         setNextCursor(listRes.next_cursor);
         if (statusRes) setServiceStatus(statusRes);
         setLoaded(true);
+        writeSwrSnapshot<UsageMaintenanceCachePayload>(
+          swrScopeKey,
+          swrQueryKey,
+          {
+            maintenance: maintRes,
+            runs: listRes.runs,
+            runsTotal: listRes.total,
+            statusCounts: listRes.status_counts,
+            nextCursor: listRes.next_cursor,
+            serviceStatus: statusRes ?? null,
+          },
+          swrWriteToken
+        );
       } catch (err) {
         if (!mountedRef.current || reqId !== requestSeqRef.current) return;
         if (extractHttpStatus(err) === 404) {
@@ -293,15 +436,32 @@ function UsageMaintenancePageContent() {
         }
       }
     },
-    [currentCursor, managementKey, managerBase, pageSize, resolveApiError, sourceFilter, statusFilter]
+    [
+      currentCursor,
+      managementKey,
+      managerBase,
+      pageSize,
+      resolveApiError,
+      sourceFilter,
+      statusFilter,
+      swrQueryKey,
+      swrScopeKey,
+    ]
   );
 
   useEffect(() => {
-    if (featureAvailability.checking || !featureAvailability.managerServiceAvailable) return;
+    if (
+      !isRouteActive ||
+      featureAvailability.checking ||
+      !featureAvailability.managerServiceAvailable
+    ) {
+      return;
+    }
     void loadWorkspace(false);
   }, [
     featureAvailability.checking,
     featureAvailability.managerServiceAvailable,
+    isRouteActive,
     loadWorkspace,
   ]);
 
@@ -337,8 +497,9 @@ function UsageMaintenancePageContent() {
       setDetailError('');
       return;
     }
+    if (!isRouteActive) return;
     void refreshRunDetail(selectedRunId);
-  }, [refreshRunDetail, selectedRunId]);
+  }, [isRouteActive, refreshRunDetail, selectedRunId]);
 
   const activeBackgroundRun = useMemo(
     () =>
@@ -354,9 +515,10 @@ function UsageMaintenancePageContent() {
   );
 
   const shouldPollActive = Boolean(
-    maintenance?.active_lock ||
-      activeBackgroundRun ||
-      (selectedRunId && detailStatus && isArchiveRunActiveStatus(detailStatus.run.status))
+    isRouteActive &&
+      (maintenance?.active_lock ||
+        activeBackgroundRun ||
+        (selectedRunId && detailStatus && isArchiveRunActiveStatus(detailStatus.run.status)))
   );
 
   useEffect(() => {
@@ -535,6 +697,7 @@ function UsageMaintenancePageContent() {
       }),
       'warning'
     );
+    invalidateUsageAnalyticsCaches();
     void loadWorkspace(true);
   };
 
@@ -610,10 +773,12 @@ function UsageMaintenancePageContent() {
         }),
         'success'
       );
+      invalidateUsageAnalyticsCaches();
       await loadWorkspace(true);
     } catch (err) {
       if (!mountedRef.current || controller.signal.aborted) return;
       showNotification(resolveApiError(err), 'error');
+      invalidateUsageAnalyticsCaches();
       await loadWorkspace(true);
     } finally {
       if (createAbortRef.current === controller) createAbortRef.current = null;
@@ -667,8 +832,22 @@ function UsageMaintenancePageContent() {
           setDetailStatus((prev) => pickFreshestArchiveStatus(updated, prev));
         }
       }
+      const mutatesUsageRows =
+        action === 'delete' ||
+        action === 'cancel' ||
+        (action === 'resume' && expectedStage === 'deleting');
+      if (mutatesUsageRows) {
+        invalidateUsageAnalyticsCaches();
+      }
       await loadWorkspace(true);
     } catch (err) {
+      if (
+        action === 'delete' ||
+        action === 'cancel' ||
+        (action === 'resume' && expectedStage === 'deleting')
+      ) {
+        invalidateUsageAnalyticsCaches();
+      }
       if (!mountedRef.current) return;
       showNotification(resolveApiError(err), 'error');
     } finally {
@@ -1156,7 +1335,16 @@ function UsageMaintenancePageContent() {
             testId="usage-maintenance-runs-card"
             summary={t('usage_maintenance.archive_records')}
             hint={t('usage_maintenance.workspace_cleanup_hint')}
-            empty={filteredRuns.length === 0}
+            loading={!loaded && loading}
+            loadingFallback={
+              <WorkspaceTableSkeleton
+                rows={6}
+                columns={5}
+                testId="usage-maintenance-loading-skeleton"
+                label={t('common.loading')}
+              />
+            }
+            empty={loaded && filteredRuns.length === 0}
             emptyFallback={
               <EmptyState
                 variant="canvas"
@@ -1186,6 +1374,7 @@ function UsageMaintenancePageContent() {
               <LocalizedPaginationFooter
                 variant="flush"
                 showPageJump={false}
+                className={styles.paginationFooterSlot}
                 currentPage={currentPage}
                 totalPages={totalPages}
                 totalCount={totalCount}
@@ -1437,7 +1626,10 @@ function UsageMaintenancePageContent() {
         <UsageMaintenanceTransferSection
           managerBase={managerBase}
           managementKey={managementKey}
-          onUsageChanged={() => void loadWorkspace(true)}
+          onUsageChanged={() => {
+            invalidateUsageAnalyticsCaches();
+            void loadWorkspace(true);
+          }}
         />
       ) : null}
 
@@ -1451,10 +1643,10 @@ function UsageMaintenancePageContent() {
       ) : null}
 
       <UsageMaintenanceSubViewEscape
-        createConfirmStep={createConfirmStep && createDrawerOpen}
+        createConfirmStep={isRouteActive && createConfirmStep && createDrawerOpen}
         createWorking={createWorking}
         onBackCreateConfirm={() => setCreateConfirmStep(false)}
-        deleteStepOpen={Boolean(selectedRunId && deleteTargetRun)}
+        deleteStepOpen={isRouteActive && Boolean(selectedRunId && deleteTargetRun)}
         deleteWorking={Boolean(actingRunId)}
         onBackDeleteConfirm={() => {
           setDeleteTargetRun(null);
@@ -1463,7 +1655,7 @@ function UsageMaintenancePageContent() {
       />
 
       <Drawer
-        open={createDrawerOpen}
+        open={createDrawerOpen && isRouteActive}
         onClose={closeCreateDrawer}
         width={DRAWER_WIDTH.MD}
         title={
@@ -1589,7 +1781,7 @@ function UsageMaintenancePageContent() {
       </Drawer>
 
       <Drawer
-        open={Boolean(selectedRunId)}
+        open={Boolean(selectedRunId) && isRouteActive}
         onClose={closeRunDrawer}
         width={DRAWER_WIDTH.MD}
         title={
@@ -1744,7 +1936,7 @@ function UsageMaintenancePageContent() {
       </Drawer>
 
       <Modal
-        open={Boolean(cancelTargetRun)}
+        open={Boolean(cancelTargetRun) && isRouteActive}
         title={t('usage_maintenance.cancel_confirm_title')}
         onClose={() => setCancelTargetRun(null)}
         footer={

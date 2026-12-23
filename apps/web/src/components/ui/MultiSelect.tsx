@@ -11,6 +11,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsRouteActive } from '@/router/routeActivity';
 import { IconCheck, IconChevronDown, IconX } from './icons';
 import styles from './MultiSelect.module.scss';
 
@@ -95,11 +96,12 @@ export function MultiSelect({
   id,
   size = 'md',
 }: MultiSelectProps) {
+  const isRouteActive = useIsRouteActive();
   const generatedId = useId();
   const selectId = id ?? generatedId;
   const listboxId = `${selectId}-listbox`;
   const [open, setOpen] = useState(false);
-  if (disabled && open) {
+  if ((disabled || !isRouteActive) && open) {
     setOpen(false);
   }
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
@@ -107,8 +109,7 @@ export function MultiSelect({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
   const [dropdownStyle, setDropdownStyle] = useState<CSSProperties | null>(null);
-  const isOpen = open && !disabled;
-
+  const isOpen = open && !disabled && isRouteActive;
   const selectedSet = useMemo(() => new Set(values), [values]);
   const selectedLabels = useMemo(() => {
     const labelByValue = new Map(options.map((option) => [option.value, option.label]));
@@ -127,7 +128,7 @@ export function MultiSelect({
 
   const openDropdown = useCallback(
     (initialIndex?: number) => {
-      if (disabled) return;
+      if (disabled || !isRouteActive) return;
       if (typeof document !== 'undefined') {
         document.dispatchEvent(new CustomEvent(SELECT_OPEN_EVENT, { detail: selectId }));
       }
@@ -137,7 +138,7 @@ export function MultiSelect({
       setOpen(true);
       focusTrigger();
     },
-    [disabled, focusTrigger, options, selectId, selectedSet]
+    [disabled, focusTrigger, isRouteActive, options, selectId, selectedSet]
   );
 
   const closeDropdown = useCallback(

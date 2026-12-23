@@ -37,6 +37,7 @@ import {
   type UsageMaintenanceStatus,
 } from '@/services/api/usageService';
 import { useAuthStore, useNotificationStore } from '@/stores';
+import { clearSwrCache } from '@/services/cache/swrCache';
 import { UsageMaintenancePage } from './UsageMaintenancePage';
 import { USAGE_MAINTENANCE_UI_STATE_STORAGE_KEY } from './usageMaintenanceUiState';
 
@@ -857,5 +858,81 @@ describe('UsageMaintenancePage', () => {
     expect(
       extractText(renderer!.root.findByProps({ 'data-testid': 'location-search' }))
     ).toBe('');
+  });
+
+  it('ignores an in-flight response for query A after switching to fresh-cached query B', async () => {
+    clearSwrCache();
+    const runB = buildRun({ id: 'run-fresh-b0000000000000000000001', status: 'archived' });
+    const runA = buildRun({ id: 'run-stale-a0000000000000000000002', status: 'failed', has_error: true });
+    let resolveListA!: (value: {
+      runs: UsageArchiveRunSummary[];
+      total: number;
+      status_counts?: Record<string, number>;
+    }) => void;
+    const pendingListA = new Promise<{
+      runs: UsageArchiveRunSummary[];
+      total: number;
+      status_counts?: Record<string, number>;
+    }>((resolve) => {
+      resolveListA = resolve;
+    });
+
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+    const listSpy = vi.spyOn(usageServiceApi, 'listArchives').mockImplementation(async (_base, _key, params) => {
+      if (params?.status === 'failed') {
+        return pendingListA;
+      }
+      return {
+        runs: [runB],
+        total: 1,
+        status_counts: { archived: 1 },
+      };
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(JSON.stringify(renderer!.toJSON())).toContain(runB.id.slice(0, 8));
+
+    const statusSelect = () =>
+      renderer!.root
+        .findAllByType(Select)
+        .find((node) => node.props.ariaLabel === enLocale.usage_maintenance.status_title)!;
+
+    await act(async () => {
+      statusSelect().props.onChange('failed');
+      await Promise.resolve();
+    });
+    expect(listSpy).toHaveBeenLastCalledWith(
+      'https://manager.test',
+      'admin-secret',
+      expect.objectContaining({ status: 'failed' })
+    );
+
+    await act(async () => {
+      statusSelect().props.onChange('all');
+      await flushPromises();
+    });
+    expect(JSON.stringify(renderer!.toJSON())).toContain(runB.id.slice(0, 8));
+
+    await act(async () => {
+      resolveListA({
+        runs: [runA],
+        total: 1,
+        status_counts: { failed: 1 },
+      });
+      await flushPromises();
+    });
+    const rendered = JSON.stringify(renderer!.toJSON());
+    expect(rendered).toContain(runB.id.slice(0, 8));
+    expect(rendered).not.toContain(runA.id.slice(0, 8));
+
+    clearSwrCache();
   });
 });

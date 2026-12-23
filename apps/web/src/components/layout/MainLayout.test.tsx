@@ -28,7 +28,11 @@ const state = vi.hoisted(() => ({
   monitoringReason: '',
   supportsPlugin: false,
   connectionStatus: 'disconnected',
+  apiBase: '',
+  isAuthenticated: true,
   lastGetRouteOrder: null as ((pathname: string) => number | null) | null,
+  lastPageTransitionSuppressScroll: false,
+  lastPageTransitionRender: null as ((location: { pathname: string; search: string; hash: string; state: unknown; key: string }) => ReactNode) | null,
 }));
 vi.mock('react-dom', async () => {
   const actual = await vi.importActual<typeof ReactDomModule>('react-dom');
@@ -45,7 +49,8 @@ vi.mock('@/stores', () => {
     selector({
       connectionStatus: state.connectionStatus,
       supportsPlugin: state.supportsPlugin,
-      apiBase: '',
+      apiBase: state.apiBase,
+      isAuthenticated: state.isAuthenticated,
       config: {},
       fetchConfig: state.fetchConfig,
       clearCache: vi.fn(),
@@ -95,10 +100,16 @@ vi.mock('@/router/MainRoutes', () => ({ MainRoutes: () => null }));
 vi.mock('@/components/common/PageTransition', () => ({
   PageTransition: ({
     getRouteOrder,
+    suppressScroll,
+    render,
   }: {
     getRouteOrder?: (pathname: string) => number | null;
+    suppressScroll?: boolean;
+    render?: (location: { pathname: string; search: string; hash: string; state: unknown; key: string }) => ReactNode;
   }) => {
     state.lastGetRouteOrder = getRouteOrder ?? null;
+    state.lastPageTransitionSuppressScroll = Boolean(suppressScroll);
+    state.lastPageTransitionRender = render ?? null;
     return null;
   },
 }));
@@ -121,6 +132,7 @@ function Navigation() {
 const memory = new Map<string, string>();
 const windowListeners = new Map<string, Set<EventListener>>();
 const focusedLabels: string[] = [];
+let footerTriggerMounts = 0;
 async function mount(
   path: string,
   hostRoutes = true,
@@ -143,6 +155,9 @@ async function mount(
         createNodeMock: (element) => {
           if (element.type === 'button' || element.type === 'a') {
             const props = element.props as Record<string, unknown>;
+            if (props['data-testid'] === 'license-notices-trigger') {
+              footerTriggerMounts += 1;
+            }
             const label = String(props['aria-label'] ?? props.href ?? element.type);
             return {
               focus: () => {
@@ -176,6 +191,7 @@ beforeEach(() => {
   memory.clear();
   windowListeners.clear();
   focusedLabels.length = 0;
+  footerTriggerMounts = 0;
   catalogListeners.clear();
   state.fetchConfig.mockClear();
   state.ensurePluginCatalogLoaded.mockClear();
@@ -190,6 +206,10 @@ beforeEach(() => {
   state.monitoringReason = '';
   state.supportsPlugin = false;
   state.connectionStatus = 'disconnected';
+  state.apiBase = '';
+  state.isAuthenticated = true;
+  state.lastPageTransitionSuppressScroll = false;
+  state.lastPageTransitionRender = null;
   state.lastGetRouteOrder = null;
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('localStorage', {
@@ -754,5 +774,98 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
     expect(appShell().props.className.split(/\s+/)).not.toContain(
       'plugin-resource-shell-transparent'
     );
+  });
+
+  it('remounts AppFooter across distinct routes and logs viewport mode changes', async () => {
+    await mount('/accounts', true);
+    expect(footerTriggerMounts).toBe(1);
+
+    // Distinct routes mount a fresh footer element.
+    await act(async () => navigate('/ai-providers'));
+    expect(footerTriggerMounts).toBe(2);
+
+    // Same-route search updates keep the current footer mounted.
+    await act(async () => navigate('/ai-providers?tab=codex'));
+    expect(footerTriggerMounts).toBe(2);
+
+    // Normalized aliases share the same footer key.
+    await act(async () => navigate('/dashboard'));
+    expect(footerTriggerMounts).toBe(3);
+    await act(async () => navigate('/'));
+    expect(footerTriggerMounts).toBe(3);
+
+    // Logs viewport-locked mode and scrollable log tabs use distinct footer keys.
+    await act(async () => navigate('/logs'));
+    expect(footerTriggerMounts).toBe(4);
+    await act(async () => navigate('/logs?tab=errors'));
+    expect(footerTriggerMounts).toBe(5);
+    await act(async () => navigate('/logs?tab=settings'));
+    expect(footerTriggerMounts).toBe(5);
+  });
+
+  it('wires NavSelectionHighlight frame and desktop HotRouteHost mutual exclusion with PageTransition', async () => {
+    await mount('/accounts', true, { routeBase: '/console' });
+
+    // Sidebar nav items sit inside NavSelectionHighlight with stable highlight keys.
+    expect(renderer!.root.findAllByProps({ className: 'nav-highlight-frame' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ className: 'nav-selection-highlight' })).toHaveLength(1);
+    expect(
+      navLinks().every((link) => typeof link.props['data-nav-highlight-key'] === 'string')
+    ).toBe(true);
+
+    // Desktop hot route (/accounts) mounts in HotRouteHost while PageTransition returns null & suppresses scroll.
+    expect(state.lastPageTransitionSuppressScroll).toBe(true);
+    expect(
+      state.lastPageTransitionRender?.({
+        pathname: '/console/accounts',
+        search: '',
+        hash: '',
+        state: null,
+        key: 'k1',
+      })
+    ).toBeNull();
+    expect(
+      renderer!.root.findByProps({ 'data-hot-route': '/accounts' }).props['data-hot-route-active']
+    ).toBe('true');
+
+    // Navigating to a non-hot route (/system) parks /accounts in HotRouteHost and hands off to PageTransition.
+    await act(async () => navigate('/console/system'));
+    expect(state.lastPageTransitionSuppressScroll).toBe(false);
+    expect(
+      state.lastPageTransitionRender?.({
+        pathname: '/console/system',
+        search: '',
+        hash: '',
+        state: null,
+        key: 'k2',
+      })
+    ).not.toBeNull();
+    expect(
+      renderer!.root.findByProps({ 'data-hot-route': '/accounts' }).props['data-hot-route-active']
+    ).toBe('false');
+  });
+
+  it('disables HotRouteHost on narrow/mobile viewports so PageTransition renders hot routes directly', async () => {
+    vi.spyOn(window, 'matchMedia').mockImplementation(
+      (query: string) =>
+        ({
+          matches: query === '(max-width: 900px)',
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        }) as unknown as MediaQueryList
+    );
+    await mount('/accounts', true, { routeBase: '/console' });
+
+    expect(renderer!.root.findAllByProps({ className: 'hot-route-host' })).toHaveLength(0);
+    expect(state.lastPageTransitionSuppressScroll).toBe(false);
+    expect(
+      state.lastPageTransitionRender?.({
+        pathname: '/console/accounts',
+        search: '',
+        hash: '',
+        state: null,
+        key: 'k-mobile',
+      })
+    ).not.toBeNull();
   });
 });
