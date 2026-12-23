@@ -41,6 +41,19 @@ const status: UsageServiceStatus = {
 };
 
 describe('DatabaseStatusCard', () => {
+  it('shows completed backfill progress and source detach guidance', () => {
+    const markup = renderToStaticMarkup(<DatabaseStatusCard status={{ ...status, historicalBackfill: { status: 'completed', totalEvents: 100, hotCopiedEvents: 10, copiedEvents: 100, skippedDuplicates: 2, percent: 150, hotCutoffTimestampMs: 1, updatedAtMs: 1, canRemoveSourceMount: true } }} loading={false} error="" />);
+    expect(markup).toContain('aria-valuenow="100"');
+    expect(markup).toContain('system_info.database_backfill_skipped');
+    expect(markup).toContain('system_info.database_backfill_detach');
+  });
+
+  it('does not recommend removing the mount before completion is verified', () => {
+    const markup = renderToStaticMarkup(<DatabaseStatusCard status={{ ...status, historicalBackfill: { status: 'completed', totalEvents: 100, hotCopiedEvents: 10, copiedEvents: 100, skippedDuplicates: 0, percent: 100, hotCutoffTimestampMs: 1, updatedAtMs: 1, canRemoveSourceMount: false } }} loading={false} error="" />);
+    expect(markup).toContain('aria-valuenow="100"');
+    expect(markup).not.toContain('system_info.database_backfill_detach');
+  });
+
   it('renders the wide storage summary and latest checkpoint snapshot', () => {
     const markup = renderToStaticMarkup(
       <DatabaseStatusCard status={status} loading={false} error="" />

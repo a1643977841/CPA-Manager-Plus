@@ -865,6 +865,16 @@
     "message": "正在使用本地儲存的連線資訊嘗試連線伺服器"
   },
   "database_maintenance": {
+    "backfill_title": "歷史資料回填",
+    "backfill_progress": "{{copied}} / {{total}} 筆事件 · {{percent}}%",
+    "backfill_body": "即時流量與近期用量正常運作，較早的歷史事件正在背景回填。回填完成前無法執行用量封存操作。",
+    "backfill_failed_hint": "請查看 cpamp upgrade status 的輸出及 Manager Server 日誌。",
+    "backfill_status_pending": "等待中",
+    "backfill_status_running": "進行中",
+    "backfill_status_paused": "已暫停",
+    "backfill_status_verifying": "驗證中",
+    "backfill_status_completed": "已完成",
+    "backfill_status_failed": "失敗",
     "title": "資料庫升級維護尚未完成",
     "badge": "效能降級",
     "query_index_count_other": "{{formattedCount}} 個查詢索引",
@@ -5151,6 +5161,7 @@
     }
   },
   "usage_service_errors": {
+    "historical_backfill_pending": "歷史資料回填完成前無法執行用量封存操作。",
     "request_failed": "Manager Server 請求失敗",
     "connection_env_managed": "連線設定由環境變數管理，無法在面板中修改。",
     "retention_env_managed": "歸檔保留原則由環境變數管理，無法在面板中修改。",
@@ -5877,6 +5888,9 @@
     "shim_notice_unsupported_response": "此外掛的橋接管理請求傳回了二進位、串流或非 UTF-8 回應，宿主橋接無法中繼。請在「管理外掛」或插件商店更新為已適配版本，或在連線外部 CPA 時使用其原生管理面板。"
   },
   "system_info": {
+    "database_backfill_title": "歷史資料回填",
+    "database_backfill_skipped": "略過的重複事件：{{duplicates}}",
+    "database_backfill_detach": "回填已完成。Docker Compose 部署可透過 upgrade-cpamp-v2.sh 的 --detach-backfill-source 移除唯讀來源掛載，也可使用 --handoff-compose 重新執行移交。",
     "title": "系統資訊",
     "about_title": "CPAMP",
     "database_status_title": "SQLite 儲存空間",
@@ -6197,6 +6211,8 @@
     }
   },
   "usage_maintenance": {
+    "historical_backfill_pending_progress": "歷史資料回填完成前，用量封存操作已暫停。{{copied}} / {{total}} 筆事件 · {{percent}}%",
+    "historical_backfill_failed_notice": "歷史資料回填失敗，目前仍無法執行封存操作。請查看 cpamp upgrade status 的輸出及 Manager Server 日誌。",
     "archive_management": "封存管理",
     "archive_records": "封存紀錄",
     "archive_retained": "封存仍保留",

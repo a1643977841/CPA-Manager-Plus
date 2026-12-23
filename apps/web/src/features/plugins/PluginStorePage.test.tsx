@@ -77,7 +77,7 @@ vi.mock('@/stores', async (importOriginal) => {
     pickLocalizedText: actual.pickLocalizedText,
     useAuthStore: (selector?: (state: typeof mocks.authState) => unknown) =>
       selector ? selector(mocks.authState) : mocks.authState,
-  useConfigStore: (selector?: (state: { clearCache: () => void }) => unknown) => {
+  useConfigStore: (selector?: (state: { clearCache: (section?: string) => void }) => unknown) => {
     const state = { clearCache: mocks.clearCache };
     return selector ? selector(state) : state;
   },
@@ -613,6 +613,8 @@ describe('PluginStorePage UI preference persistence', () => {
         await flushPromises();
       });
 
+      expect(mocks.clearCache).toHaveBeenCalledWith('plugins');
+      expect(mocks.clearCache).not.toHaveBeenCalledWith();
       expect(mocks.list).toHaveBeenLastCalledWith({
         apiBase: 'https://other-cpa.test',
         managementKey: 'secret',
@@ -730,6 +732,8 @@ describe('PluginStorePage UI preference persistence', () => {
         await flushPromises();
       });
 
+      expect(mocks.clearCache).toHaveBeenCalledWith('plugins');
+      expect(mocks.clearCache).not.toHaveBeenCalledWith();
       expect(mocks.showNotification).toHaveBeenCalledWith(
         enLocale.plugin_store.install_refresh_timeout,
         'warning'

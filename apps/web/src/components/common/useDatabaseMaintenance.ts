@@ -5,7 +5,8 @@ export interface DatabaseMaintenanceContextValue {
   status: UsageServiceStatus | null;
   loading: boolean;
   error: string;
-  refresh: () => Promise<void>;
+  archiveBlockedByConflict?: boolean;
+  refresh: (options?: { archiveConflict: true }) => Promise<UsageServiceStatus | null | void>;
 }
 
 export const DatabaseMaintenanceContext = createContext<DatabaseMaintenanceContextValue | null>(

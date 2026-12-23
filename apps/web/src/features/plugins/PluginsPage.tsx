@@ -662,7 +662,7 @@ function InstalledPluginsView({
     try {
       await pluginsApi.updateEnabled(plugin.id, enabled, requestScope);
       if (!canContinueOperation()) return;
-      clearConfigCache();
+      clearConfigCache('plugins');
       const syncResult = await loadPluginsAfterMutation(
         true,
         plugin.id,
@@ -704,7 +704,7 @@ function InstalledPluginsView({
         try {
           const result = await pluginsApi.deletePlugin(plugin.id, requestScope);
           if (!canContinueOperation()) return;
-          clearConfigCache();
+          clearConfigCache('plugins');
           if (editingPlugin?.id === plugin.id) {
             resetConfigDrawerState();
           }
@@ -743,7 +743,7 @@ function InstalledPluginsView({
       try {
         const deleteResult = await pluginsApi.deletePlugin(plugin.id, requestScope);
         if (!canContinueOperation()) return;
-        clearConfigCache();
+        clearConfigCache('plugins');
         if (editingPlugin?.id === plugin.id) {
           resetConfigDrawerState();
         }
@@ -762,7 +762,7 @@ function InstalledPluginsView({
           requestScope,
         });
         if (!canContinueOperation()) return;
-        clearConfigCache();
+        clearConfigCache('plugins');
         const syncResult = await loadPluginsAfterMutation(
           !installResult.restartRequired,
           plugin.id,
@@ -909,7 +909,7 @@ function InstalledPluginsView({
     try {
       await pluginsApi.patchConfig(editingPlugin.id, patch, requestScope);
       if (!canContinueOperation()) return;
-      clearConfigCache();
+      clearConfigCache('plugins');
       const syncResult = await loadPluginsAfterMutation(
         patch.enabled === true && editingPlugin.enabled !== true,
         editingPlugin.id,

@@ -756,6 +756,7 @@ func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 	delete(env, "CPAMP_TRIAL_HOLD")
 	delete(env, "CPAMP_STORAGE_ID")
 	delete(env, "CPAMP_ACTIVE_SLOT")
+	stripBackfillEnvMap(env)
 	return formatEnvMap(env)
 }
 

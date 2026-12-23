@@ -53,6 +53,9 @@ var (
 	// ErrBackfillSourceChanged reports that the preserved source database
 	// drifted from the verified digest or regular-file identity.
 	ErrBackfillSourceChanged = errors.New("historical backfill source changed")
+	// ErrBackfillRowTooLarge reports that a single historical usage_events row
+	// exceeds the maximum backfill transport response size.
+	ErrBackfillRowTooLarge = errors.New("historical backfill source row exceeds response size limit")
 )
 
 // HistoricalBackfillRow holds one raw usage_events row read from the preserved
@@ -129,12 +132,12 @@ type HistoricalBackfillRow struct {
 // HistoricalColdDaySummary aggregates cold-window event counts and token sums
 // grouped by UTC day (YYYY-MM-DD).
 type HistoricalColdDaySummary struct {
-	Day             string
-	Count           int64
-	InputTokens     int64
-	OutputTokens    int64
-	ReasoningTokens int64
-	TotalTokens     int64
+	Day             string `json:"day"`
+	Count           int64  `json:"count"`
+	InputTokens     int64  `json:"inputTokens"`
+	OutputTokens    int64  `json:"outputTokens"`
+	ReasoningTokens int64  `json:"reasoningTokens"`
+	TotalTokens     int64  `json:"totalTokens"`
 }
 
 // HistoricalBackfillSource abstracts reading frozen historical usage_events
@@ -148,13 +151,21 @@ type HistoricalBackfillSource interface {
 	Close() error
 }
 
-type historicalColdHashRow struct {
-	ID        int64
-	EventHash string
+// HistoricalColdHashRow holds the minimal (id, event_hash) projection used
+// during cold-window verification.
+type HistoricalColdHashRow struct {
+	ID        int64  `json:"id"`
+	EventHash string `json:"eventHash"`
 }
 
+type historicalColdHashRow = HistoricalColdHashRow
+
 type historicalColdHashReader interface {
-	ReadColdHashBatch(ctx context.Context, afterID, maxID, beforeTimestampMS int64, limit int) ([]historicalColdHashRow, error)
+	ReadColdHashBatch(ctx context.Context, afterID, maxID, beforeTimestampMS int64, limit int) ([]HistoricalColdHashRow, error)
+}
+
+type historicalBackfillRetirer interface {
+	Retire(ctx context.Context) error
 }
 
 type sourceColumnSpec struct {
@@ -238,6 +249,7 @@ var usageEventsSelectColumns = []sourceColumnSpec{
 type LocalReadOnlyBackfillSource struct {
 	sourceDBPath       string
 	forbiddenTargetDir string
+	allowedSourceRoot  string
 
 	mu              sync.Mutex
 	db              *sql.DB
@@ -250,9 +262,17 @@ type LocalReadOnlyBackfillSource struct {
 // NewLocalReadOnlyBackfillSource constructs a local immutable read-only source
 // reader for sourceDBPath, refusing any path inside forbiddenTargetDir.
 func NewLocalReadOnlyBackfillSource(sourceDBPath, forbiddenTargetDir string) *LocalReadOnlyBackfillSource {
+	return NewLocalReadOnlyBackfillSourceWithAllowedRoot(sourceDBPath, forbiddenTargetDir, "")
+}
+
+// NewLocalReadOnlyBackfillSourceWithAllowedRoot constructs a local immutable
+// read-only source reader for sourceDBPath, refusing any path inside
+// forbiddenTargetDir or resolving outside allowedSourceRoot when non-empty.
+func NewLocalReadOnlyBackfillSourceWithAllowedRoot(sourceDBPath, forbiddenTargetDir, allowedSourceRoot string) *LocalReadOnlyBackfillSource {
 	return &LocalReadOnlyBackfillSource{
 		sourceDBPath:       strings.TrimSpace(sourceDBPath),
 		forbiddenTargetDir: strings.TrimSpace(forbiddenTargetDir),
+		allowedSourceRoot:  strings.TrimSpace(allowedSourceRoot),
 	}
 }
 
@@ -270,7 +290,7 @@ func (s *LocalReadOnlyBackfillSource) Open(ctx context.Context, expectedSHA256 s
 	if expectedDigest == "" {
 		return fmt.Errorf("%w: expected source digest is required", ErrBackfillSourceUnavailable)
 	}
-	if err := checkSourcePathSafe(s.sourceDBPath, s.forbiddenTargetDir); err != nil {
+	if err := checkSourcePathSafe(s.sourceDBPath, s.forbiddenTargetDir, s.allowedSourceRoot); err != nil {
 		return err
 	}
 	if err := checkSidecarsAbsentOrEmpty(s.sourceDBPath); err != nil {
@@ -290,6 +310,9 @@ func (s *LocalReadOnlyBackfillSource) Open(ctx context.Context, expectedSHA256 s
 		return fmt.Errorf("%w: source digest mismatch", ErrBackfillSourceChanged)
 	}
 
+	if err := checkSourcePathSafe(s.sourceDBPath, s.forbiddenTargetDir, s.allowedSourceRoot); err != nil {
+		return err
+	}
 	if err := checkSidecarsAbsentOrEmpty(s.sourceDBPath); err != nil {
 		return err
 	}
@@ -342,6 +365,10 @@ func (s *LocalReadOnlyBackfillSource) Open(ctx context.Context, expectedSHA256 s
 		}
 	}
 
+	if err := checkSourcePathSafe(s.sourceDBPath, s.forbiddenTargetDir, s.allowedSourceRoot); err != nil {
+		_ = db.Close()
+		return err
+	}
 	if err := checkSourceAndSidecars(s.sourceDBPath, identity); err != nil {
 		_ = db.Close()
 		return err
@@ -621,7 +648,7 @@ func (s *LocalReadOnlyBackfillSource) VerifyFinalIntegrity(ctx context.Context, 
 	if expectedDigest == "" {
 		return fmt.Errorf("%w: expected source digest is required", ErrBackfillSourceUnavailable)
 	}
-	if err := checkSourcePathSafe(s.sourceDBPath, s.forbiddenTargetDir); err != nil {
+	if err := checkSourcePathSafe(s.sourceDBPath, s.forbiddenTargetDir, s.allowedSourceRoot); err != nil {
 		return err
 	}
 	if err := checkSidecarsAbsentOrEmpty(s.sourceDBPath); err != nil {
@@ -645,6 +672,9 @@ func (s *LocalReadOnlyBackfillSource) VerifyFinalIntegrity(ctx context.Context, 
 	if actualDigest != expectedDigest {
 		return fmt.Errorf("%w: source digest mismatch during final verification", ErrBackfillSourceChanged)
 	}
+	if err := checkSourcePathSafe(s.sourceDBPath, s.forbiddenTargetDir, s.allowedSourceRoot); err != nil {
+		return err
+	}
 	if err := checkSourceAndSidecars(s.sourceDBPath, identity); err != nil {
 		return err
 	}
@@ -666,7 +696,7 @@ func (s *LocalReadOnlyBackfillSource) Close() error {
 }
 
 func (s *LocalReadOnlyBackfillSource) recheckLocked() error {
-	if err := checkSourcePathSafe(s.sourceDBPath, s.forbiddenTargetDir); err != nil {
+	if err := checkSourcePathSafe(s.sourceDBPath, s.forbiddenTargetDir, s.allowedSourceRoot); err != nil {
 		return err
 	}
 	return checkSourceAndSidecars(s.sourceDBPath, s.identity)
@@ -679,7 +709,7 @@ func checkSourceAndSidecars(sourceDBPath string, identity sourceFileIdentity) er
 	return recheckVerifiedRegularFile(sourceDBPath, identity)
 }
 
-func checkSourcePathSafe(sourceDBPath, forbiddenTargetDir string) error {
+func checkSourcePathSafe(sourceDBPath, forbiddenTargetDir, allowedSourceRoot string) error {
 	if strings.TrimSpace(sourceDBPath) == "" {
 		return fmt.Errorf("%w: source database path is empty", ErrBackfillSourceUnavailable)
 	}
@@ -700,6 +730,32 @@ func checkSourcePathSafe(sourceDBPath, forbiddenTargetDir string) error {
 		sourceLstatInfo = lstatInfo
 	} else if !os.IsNotExist(lstatErr) {
 		return fmt.Errorf("%w: inspect source database path: %v", ErrBackfillSourceUnavailable, redactOSError(lstatErr))
+	}
+
+	if trimmedAllowed := strings.TrimSpace(allowedSourceRoot); trimmedAllowed != "" {
+		absAllowed, err := filepath.Abs(trimmedAllowed)
+		if err != nil {
+			return fmt.Errorf("%w: resolve allowed source root: %v", ErrBackfillSourceUnavailable, redactOSError(err))
+		}
+		absAllowed = filepath.Clean(absAllowed)
+		resolvedAllowed, err := filepath.EvalSymlinks(absAllowed)
+		if err != nil {
+			return fmt.Errorf("%w: resolve allowed source root: %v", ErrBackfillSourceUnavailable, redactOSError(err))
+		}
+		resolvedAllowed = filepath.Clean(resolvedAllowed)
+		allowedInfo, err := os.Stat(resolvedAllowed)
+		if err != nil || !allowedInfo.IsDir() {
+			return fmt.Errorf("%w: allowed source root is not an accessible directory", ErrBackfillSourceUnavailable)
+		}
+
+		resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(absSource))
+		if err != nil {
+			return fmt.Errorf("%w: resolve source parent directory: %v", ErrBackfillSourceUnavailable, redactOSError(err))
+		}
+		resolvedParent = filepath.Clean(resolvedParent)
+		if !isPathInsideDir(resolvedParent, resolvedAllowed) {
+			return fmt.Errorf("%w: source path resolves outside allowed source root", ErrBackfillSourceUnavailable)
+		}
 	}
 
 	if strings.TrimSpace(forbiddenTargetDir) == "" {
@@ -1036,6 +1092,19 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 			source = nil
 		}
 	}
+	retireAndCloseSource := func(sourcePath string) {
+		if source == nil {
+			return
+		}
+		if retirer, ok := source.(historicalBackfillRetirer); ok {
+			retireCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if err := retirer.Retire(retireCtx); err != nil {
+				log.Printf("[upgrade-backfill] retire backfill reader helper failed: %s", sanitizeBackfillErrorMessage(err.Error(), sourcePath, w.forbiddenTargetDir))
+			}
+			cancel()
+		}
+		closeSource()
+	}
 	defer closeSource()
 
 	for ctx.Err() == nil {
@@ -1051,12 +1120,12 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 			continue
 		}
 		if !found || rec.Status == model.UpgradeBackfillStatusCompleted {
-			closeSource()
+			retireAndCloseSource(rec.SourcePath)
 			w.invokeOnCompleted()
 			return
 		}
 		if rec.Status == model.UpgradeBackfillStatusFailed {
-			closeSource()
+			retireAndCloseSource(rec.SourcePath)
 			return
 		}
 
@@ -1085,12 +1154,12 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 			if rec.Status != model.UpgradeBackfillStatusRunning && rec.Status != model.UpgradeBackfillStatusVerifying {
 				if err := w.markRunning(ctx); err != nil {
 					if errors.Is(err, upgradebackfill.ErrAlreadyCompleted) {
-						closeSource()
+						retireAndCloseSource(rec.SourcePath)
 						w.invokeOnCompleted()
 						return
 					}
 					if errors.Is(err, upgradebackfill.ErrAlreadyFailed) {
-						closeSource()
+						retireAndCloseSource(rec.SourcePath)
 						return
 					}
 					if ctx.Err() != nil {
@@ -1112,10 +1181,30 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 		for burstCount < w.maxBatchesPerBurst && ctx.Err() == nil {
 			rows, readErr := source.ReadBatch(ctx, cursor, rec.SourceMaxEventID, rec.HotCutoffTimestampMS, w.batchSize)
 			if readErr != nil {
-				closeSource()
 				if ctx.Err() != nil {
+					closeSource()
 					return
 				}
+				if errors.Is(readErr, ErrBackfillRowTooLarge) {
+					outcome := w.failVerification(ctx, rec.SourcePath, "source row exceeds backfill transport limit", readErr)
+					switch outcome {
+					case verifyOutcomeCompleted:
+						retireAndCloseSource(rec.SourcePath)
+						w.invokeOnCompleted()
+						return
+					case verifyOutcomeFailed:
+						retireAndCloseSource(rec.SourcePath)
+						return
+					case verifyOutcomeCanceled:
+						closeSource()
+						return
+					default:
+						closeSource()
+						needPauseRetry = true
+					}
+					break
+				}
+				closeSource()
 				log.Printf("[upgrade-backfill] source read paused backfill: %s", sanitizeBackfillErrorMessage(readErr.Error(), rec.SourcePath, w.forbiddenTargetDir))
 				_ = w.markPaused(ctx, rec.SourcePath, readErr.Error())
 				needPauseRetry = true
@@ -1126,13 +1215,16 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 				outcome := w.verifyAndComplete(ctx, source, rec)
 				switch outcome {
 				case verifyOutcomeCompleted:
-					closeSource()
+					retireAndCloseSource(rec.SourcePath)
 					if w.wakeRollups != nil {
 						w.wakeRollups()
 					}
 					w.invokeOnCompleted()
 					return
-				case verifyOutcomeFailed, verifyOutcomeCanceled:
+				case verifyOutcomeFailed:
+					retireAndCloseSource(rec.SourcePath)
+					return
+				case verifyOutcomeCanceled:
 					closeSource()
 					return
 				case verifyOutcomePaused:
@@ -1168,12 +1260,12 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 			insertedDelta, commitErr := w.commitBackfillBatchWithRetry(ctx, prepared, lastSourceID)
 			if commitErr != nil {
 				if errors.Is(commitErr, upgradebackfill.ErrAlreadyCompleted) {
-					closeSource()
+					retireAndCloseSource(rec.SourcePath)
 					w.invokeOnCompleted()
 					return
 				}
 				if errors.Is(commitErr, upgradebackfill.ErrAlreadyFailed) {
-					closeSource()
+					retireAndCloseSource(rec.SourcePath)
 					return
 				}
 				if ctx.Err() != nil {
@@ -1983,6 +2075,12 @@ func redactOSError(err error) error {
 		return linkErr.Err
 	}
 	return err
+}
+
+// SanitizeBackfillErrorMessage redacts known source, target, socket, and generic
+// host filesystem paths from error messages returned by backfill components.
+func SanitizeBackfillErrorMessage(lastErr string, redactPaths ...string) string {
+	return sanitizeBackfillErrorMessage(lastErr, redactPaths...)
 }
 
 func sanitizeBackfillErrorMessage(lastErr string, redactPaths ...string) string {

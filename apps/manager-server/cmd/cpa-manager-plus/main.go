@@ -820,7 +820,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 			retentionStartMu.Unlock()
 		})
 		usageCacheAccountingMigrationWorker.SetDerivedInvalidatedCallback(wakeRollupWorkers)
-		upgradeHistoricalBackfillWorker := worker.NewUpgradeHistoricalBackfillWorker(db, worker.UpgradeHistoricalBackfillOptions{
+		historicalBackfillOpts := worker.UpgradeHistoricalBackfillOptions{
 			ForbiddenTargetDir: filepath.Dir(cfg.DBPath),
 			WakeRollups:        wakeRollupWorkers,
 			OnCompleted: func() {
@@ -834,7 +834,14 @@ func runServerWithOptions(options legacypreflight.Options) {
 				}
 				retentionStartMu.Unlock()
 			},
-		})
+		}
+		if cfg.BackfillReaderSocket != "" {
+			socketPath := cfg.BackfillReaderSocket
+			historicalBackfillOpts.SourceFactory = func(string) worker.HistoricalBackfillSource {
+				return worker.NewSocketReadOnlyBackfillSource(socketPath)
+			}
+		}
+		upgradeHistoricalBackfillWorker := worker.NewUpgradeHistoricalBackfillWorker(db, historicalBackfillOpts)
 		upgradeHistoricalBackfillWorker.Start(ctx)
 
 		shutdownLegacyRuntime(

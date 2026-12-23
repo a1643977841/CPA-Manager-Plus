@@ -32,11 +32,12 @@ const (
 	DefaultReadinessPollInterval    = 100 * time.Millisecond
 	ReadinessLogInterval            = 15 * time.Second
 	UpgradeWorkerReadyTimeout       = 30 * time.Second
-	UpgradeWorkerMaxInitialFailures = 3
-	CPAQuiescenceTimeout            = 5 * time.Second
-	CPAQuiescencePollInterval       = 10 * time.Millisecond
-	DefaultTrialWatchdogTimeout       = 60 * time.Second
-	DefaultTrialStabilizationWindow   = 5 * time.Second
+	UpgradeWorkerMaxInitialFailures  = 3
+	BackfillReaderReadyTimeout       = 30 * time.Second
+	CPAQuiescenceTimeout             = 5 * time.Second
+	CPAQuiescencePollInterval        = 10 * time.Millisecond
+	DefaultTrialWatchdogTimeout      = 60 * time.Second
+	DefaultTrialStabilizationWindow  = 5 * time.Second
 	DefaultTrialEmbeddedReadyTimeout  = 30 * time.Second
 	DefaultTrialEmbeddedReadyPoll     = 250 * time.Millisecond
 )
@@ -57,11 +58,12 @@ type TimingConfig struct {
 	ChildIODrainTimeout                   time.Duration
 	ReadinessPollInterval                 time.Duration
 	UpgradeWorkerReadyTimeout             time.Duration
-	UpgradeWorkerMaxInitialFailures       int
-	TrialWatchdogTimeout           time.Duration
-	TrialStabilizationWindow       time.Duration
-	TrialEmbeddedReadyTimeout      time.Duration
-	TrialEmbeddedReadyPollInterval time.Duration
+	UpgradeWorkerMaxInitialFailures int
+	BackfillReaderReadyTimeout      time.Duration
+	TrialWatchdogTimeout            time.Duration
+	TrialStabilizationWindow        time.Duration
+	TrialEmbeddedReadyTimeout       time.Duration
+	TrialEmbeddedReadyPollInterval  time.Duration
 }
 
 func (t TimingConfig) withDefaults(getenv func(string) string) TimingConfig {
@@ -109,6 +111,9 @@ func (t TimingConfig) withDefaults(getenv func(string) string) TimingConfig {
 	}
 	if t.UpgradeWorkerMaxInitialFailures <= 0 {
 		t.UpgradeWorkerMaxInitialFailures = UpgradeWorkerMaxInitialFailures
+	}
+	if t.BackfillReaderReadyTimeout <= 0 {
+		t.BackfillReaderReadyTimeout = BackfillReaderReadyTimeout
 	}
 	if t.TrialWatchdogTimeout <= 0 {
 		t.TrialWatchdogTimeout = DefaultTrialWatchdogTimeout
@@ -254,7 +259,7 @@ var supervisorForwardedProxyEnvKeys = [...]string{
 
 func stripLauncherOnlyEnvVars(env map[string]string) {
 	for k := range env {
-		if strings.HasPrefix(k, "CPAMP_LAUNCHER_") {
+		if strings.HasPrefix(k, "CPAMP_LAUNCHER_") || strings.HasPrefix(k, "CPAMP_BACKFILL_") {
 			delete(env, k)
 		}
 	}
@@ -265,4 +270,12 @@ func stripLauncherOnlyEnvVars(env map[string]string) {
 	delete(env, "CPAMP_RUNNING_SLOT")
 	delete(env, "CPAMP_STORAGE_ID")
 	delete(env, "CPAMP_INGRESS_PUBLIC_URL")
+}
+
+func stripBackfillEnvMap(env map[string]string) {
+	for k := range env {
+		if strings.HasPrefix(strings.ToUpper(k), "CPAMP_BACKFILL_") {
+			delete(env, k)
+		}
+	}
 }

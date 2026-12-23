@@ -1072,7 +1072,7 @@ export function PluginStorePage({
           requestScope,
         });
         if (!canContinueOperation()) return;
-        clearConfigCache();
+        clearConfigCache('plugins');
         await reconcileStoreInstall(
           entry,
           result.restartRequired,
@@ -1150,7 +1150,7 @@ export function PluginStorePage({
         try {
           const result = await pluginsApi.deletePlugin(entry.id, requestScope);
           if (!canContinueOperation()) return;
-          clearConfigCache();
+          clearConfigCache('plugins');
           if (result.restartRequired) {
             setRestartRequiredIDs((current) =>
               current.includes(entryKey) ? current : [...current, entryKey]
@@ -1197,7 +1197,7 @@ export function PluginStorePage({
       try {
         const deleteResult = await pluginsApi.deletePlugin(entry.id, requestScope);
         if (!canContinueOperation()) return;
-        clearConfigCache();
+        clearConfigCache('plugins');
         if (deleteResult.restartRequired) {
           setRestartRequiredIDs((current) =>
             current.includes(entryKey) ? current : [...current, entryKey]
@@ -1212,7 +1212,7 @@ export function PluginStorePage({
         if (!canContinueOperation()) return;
         const installResult = await pluginStoreApi.install(entry.id, { sourceId, requestScope });
         if (!canContinueOperation()) return;
-        clearConfigCache();
+        clearConfigCache('plugins');
         await reconcileStoreInstall(
           entry,
           installResult.restartRequired,

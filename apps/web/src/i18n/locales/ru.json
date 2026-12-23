@@ -865,6 +865,16 @@
     "message": "Пытаемся подключиться к серверу, используя сохранённые данные"
   },
   "database_maintenance": {
+    "backfill_title": "Перенос исторических данных",
+    "backfill_progress": "{{copied}} / {{total}} событий · {{percent}}%",
+    "backfill_body": "Текущий трафик и недавняя статистика работают как обычно, пока старые события переносятся в фоновом режиме. Действия с архивом недоступны до завершения переноса.",
+    "backfill_failed_hint": "Проверьте вывод cpamp upgrade status и журналы Manager Server.",
+    "backfill_status_pending": "Ожидание",
+    "backfill_status_running": "Выполняется",
+    "backfill_status_paused": "Приостановлено",
+    "backfill_status_verifying": "Проверка",
+    "backfill_status_completed": "Завершено",
+    "backfill_status_failed": "Ошибка",
     "title": "Обслуживание базы данных после обновления не завершено",
     "badge": "Сниженная производительность",
     "query_index_count_one": "{{formattedCount}} индекс запроса",
@@ -5158,6 +5168,7 @@
     }
   },
   "usage_service_errors": {
+    "historical_backfill_pending": "Действия с архивом недоступны до завершения переноса исторических данных.",
     "request_failed": "Запрос к Manager Server не выполнен",
     "connection_env_managed": "Подключение управляется переменными окружения и не может быть изменено из панели.",
     "retention_env_managed": "Настройки хранения архивов управляются переменными окружения и не могут быть изменены из панели.",
@@ -5888,6 +5899,9 @@
     "shim_notice_unsupported_response": "Мостовой управляющий запрос этого плагина вернул двоичные, потоковые или не-UTF-8 данные, которые не поддерживаются мостом хоста. Обновите плагин до адаптированной версии в «Управлении плагинами» / магазине плагинов или используйте нативную панель управления внешней CPA."
   },
   "system_info": {
+    "database_backfill_title": "Перенос исторических данных",
+    "database_backfill_skipped": "Пропущено дубликатов: {{duplicates}}",
+    "database_backfill_detach": "Перенос завершён. В Docker Compose отключите источник, смонтированный только для чтения, командой upgrade-cpamp-v2.sh с параметром --detach-backfill-source или повторите переход с параметром --handoff-compose.",
     "title": "Информация о системе",
     "about_title": "CPAMP",
     "database_status_title": "Хранилище SQLite",
@@ -6208,6 +6222,8 @@
     }
   },
   "usage_maintenance": {
+    "historical_backfill_pending_progress": "Действия с архивом приостановлены до завершения переноса исторических данных. {{copied}} / {{total}} событий · {{percent}}%",
+    "historical_backfill_failed_notice": "Не удалось перенести исторические данные. Действия с архивами по-прежнему недоступны. Проверьте вывод cpamp upgrade status и журналы Manager Server.",
     "archive_management": "Управление архивами",
     "archive_records": "Архивы",
     "archive_retained": "Архив сохранён",

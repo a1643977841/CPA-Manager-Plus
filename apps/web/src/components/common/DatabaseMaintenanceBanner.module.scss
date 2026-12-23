@@ -154,3 +154,34 @@
     grid-template-columns: 1fr;
   }
 }
+
+.wrapper { display: flex; flex-direction: column; gap: 12px; }
+.backfill {
+  border-color: var(--data-badge-info-border);
+  background: var(--data-badge-info-bg);
+  box-shadow: none;
+}
+.backfill.paused { border-color: var(--data-badge-warning-border); background: var(--data-badge-warning-bg); }
+.backfill.failed { border-color: var(--data-badge-danger-border); background: var(--data-badge-danger-bg); }
+.backfillBadge {
+  padding: 3px 8px;
+  border: 1px solid var(--data-badge-info-border);
+  border-radius: var(--app-radius-pill);
+  color: var(--data-badge-info-text);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.paused .backfillBadge { color: var(--data-badge-warning-text); border-color: var(--data-badge-warning-border); }
+.failed .backfillBadge { color: var(--data-badge-danger-text); border-color: var(--data-badge-danger-border); }
+.backfill .summary { font-variant-numeric: tabular-nums; }
+.backfill .safeNote { overflow-wrap: anywhere; }
+.progress { height: 6px; margin-top: 10px; overflow: hidden; border-radius: var(--app-radius-pill); background: var(--data-badge-info-border); }
+.progressFill { height: 100%; background: var(--status-graphic-info); }
+.paused .progressFill { background: var(--status-graphic-warning); }
+.failed .progressFill { background: var(--status-graphic-danger); }
+
+@media (max-width: 680px) {
+  .backfillBadge { display: inline-flex; margin-top: 7px; }
+}

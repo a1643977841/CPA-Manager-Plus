@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/Button';
 import { WorkspaceCardsSkeleton } from '@/components/ui/Skeleton';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { SectionActionFooter } from '@/components/common/SectionActionFooter';
+import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { useIsRouteActive } from '@/router/routeActivity';
 import {
@@ -194,6 +195,7 @@ export function RuntimeStatusPage({
   onUnauthorized?: () => void;
 } = {}) {
   const { t, i18n } = useTranslation();
+  const { refresh: refreshMaintenance } = useDatabaseMaintenance();
   const isRouteActive = useIsRouteActive();
   const auth = useAuthStore();
   const config = useConfigStore((state) => state.config);
@@ -621,8 +623,9 @@ export function RuntimeStatusPage({
   }, [isRouteActive, refreshModels]);
 
   const handleHeaderRefresh = useCallback(async () => {
-    await Promise.all([refresh(), refreshModels(true)]);
-  }, [refresh, refreshModels]);
+    const [, , scopedStatus] = await Promise.all([refresh(), refreshModels(true), refreshMaintenance()]);
+    if (scopedStatus === null) throw new Error(t('usage_service_errors.request_failed'));
+  }, [refresh, refreshModels, refreshMaintenance, t]);
   useHeaderRefresh(handleHeaderRefresh, !busy);
 
   const queryOperation = useCallback(
