@@ -1588,6 +1588,10 @@ describe('FreshGatewayWorkspace', () => {
     await act(async () => testId('gateway-source-save').props.onClick());
     expect(testId('gateway-source-error').props.children).toContain('management.secret-key');
     expect(testId('gateway-source-codemirror').props.value).toBe('management:\n  secret-key: bad\n');
+    fake.state.saveError = new PublicApiError('http', 409, undefined, 'plugin_switch_requires_managed_install');
+    await act(async () => testId('gateway-source-save').props.onClick());
+    expect(testId('gateway-source-error').props.children).toBe(c('sourcePluginsManagedOnly'));
+    expect(testId('gateway-source-codemirror').props.value).toBe('management:\n  secret-key: bad\n');
 
     // Private mode keeps source strictly read-only.
     await act(async () => renderer.unmount());

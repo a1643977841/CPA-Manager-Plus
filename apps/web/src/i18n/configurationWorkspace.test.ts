@@ -88,6 +88,7 @@ describe('configuration workspace copy', () => {
         'operationPartial',
         'runtimeLinkHelp',
         'reasonLegacyBlocked',
+        'sourcePluginsManagedOnly',
       ] as const) {
         expect(text(key).trim().length).toBeGreaterThan(0);
         if (locale === 'en-US') english[key] = text(key);
@@ -97,6 +98,32 @@ describe('configuration workspace copy', () => {
       // The control states which CPA default "inherit" resolves to, so the two
       // inherit labels are never the same string.
       expect(text('valueInheritOn')).not.toBe(text('valueInheritOff'));
+    }
+  });
+
+  it('describes expanded YAML source scope and protected boundaries in every locale', async () => {
+    for (const locale of LOCALES) {
+      const { text } = await each(locale);
+      const scope = text('sourceNoticeScope');
+      for (const token of [
+        'server.kv-store',
+        'observability',
+        'models',
+        'credentials',
+        'plugins',
+        'config-version',
+        'management',
+        'access',
+        'api-keys',
+        'server.host/port/tls',
+        'server.kv-store.path',
+        'oauth.auth-dir',
+        'plugins.enabled',
+        'plugins.dir',
+        'plugins.store-auth',
+      ]) {
+        expect(scope).toContain(token);
+      }
     }
   });
 });
