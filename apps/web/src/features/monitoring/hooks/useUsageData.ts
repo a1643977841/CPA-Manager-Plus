@@ -13,6 +13,15 @@ import {
   type UsageImportResponse,
   type UsageImportSession,
 } from '@/services/api/usageService';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+  type SwrWriteToken,
+} from '@/services/cache/swrCache';
+import { invalidatePriceCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore } from '@/stores';
 import {
   clearModelPriceFallback,
@@ -27,6 +36,9 @@ import {
   uploadUsageImportFile,
   type UsageImportProgress,
 } from '@/services/usageImportSession';
+const MODEL_PRICES_SWR_QUERY_KEY = ['model-prices'] as const;
+const API_KEY_ALIASES_SWR_QUERY_KEY = ['api-key-aliases'] as const;
+
 
 export interface UsagePayload {
   total_requests?: number;
@@ -50,7 +62,7 @@ export interface UseUsageDataReturn {
   /** True while the price read for the current scope is in flight. */
   modelPricesLoading: boolean;
   /** Re-reads prices for the current scope without dropping the snapshot. */
-  reloadModelPrices: () => Promise<void>;
+  reloadModelPrices: (options?: { silent?: boolean }) => Promise<void>;
   apiKeyAliases: ApiKeyAlias[];
   apiKeyAliasesLoaded?: boolean;
   apiKeyAliasesError?: boolean;
@@ -91,14 +103,6 @@ export function useUsageData({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date | null>(null);
-  const [modelPrices, setModelPricesState] = useState<Record<string, ModelPrice>>({});
-  const [modelPricesLoaded, setModelPricesLoaded] = useState(false);
-  const [apiKeyAliases, setApiKeyAliases] = useState<ApiKeyAlias[]>([]);
-  const [apiKeyAliasesLoaded, setApiKeyAliasesLoaded] = useState(false);
-  const [apiKeyAliasesError, setApiKeyAliasesError] = useState(false);
-  const [usageServiceAvailable, setUsageServiceAvailable] = useState(false);
-  const requestIdRef = useRef(0);
-  const aliasRequestIdRef = useRef(0);
   const managerServiceAvailable = featureAvailability.managerServiceAvailable;
   const availabilityChecking = featureAvailability.checking;
   const modelPriceServiceBase = featureAvailability.modelPricesAvailable
@@ -114,59 +118,124 @@ export function useUsageData({
     () => JSON.stringify([apiBase, managementKey, modelPriceServiceBase]),
     [apiBase, managementKey, modelPriceServiceBase]
   );
+  const swrScopeKey = useMemo(
+    () => buildSwrScopeKey([modelPricesScopeKey]),
+    [modelPricesScopeKey]
+  );
+  const initialPricesSnapshot = !availabilityChecking
+    ? readSwrSnapshot<Record<string, ModelPrice>>(swrScopeKey, MODEL_PRICES_SWR_QUERY_KEY)
+    : null;
+  const initialAliasesSnapshot = !availabilityChecking
+    ? readSwrSnapshot<ApiKeyAlias[]>(swrScopeKey, API_KEY_ALIASES_SWR_QUERY_KEY)
+    : null;
+  const [modelPrices, setModelPricesState] = useState<Record<string, ModelPrice>>(
+    () => initialPricesSnapshot?.data ?? {}
+  );
+  const [modelPricesLoaded, setModelPricesLoaded] = useState(() =>
+    Boolean(initialPricesSnapshot)
+  );
+  const [apiKeyAliases, setApiKeyAliases] = useState<ApiKeyAlias[]>(
+    () => initialAliasesSnapshot?.data ?? []
+  );
+  const [apiKeyAliasesLoaded, setApiKeyAliasesLoaded] = useState(() =>
+    Boolean(initialAliasesSnapshot)
+  );
+  const [apiKeyAliasesError, setApiKeyAliasesError] = useState(false);
+  const [usageServiceAvailable, setUsageServiceAvailable] = useState(false);
+  const requestIdRef = useRef(0);
+  const aliasRequestIdRef = useRef(0);
+  const aliasScopeKey = JSON.stringify([
+    apiBase,
+    availabilityChecking,
+    managementKey,
+    modelPriceServiceBase,
+  ]);
   const modelPricesScopeRef = useRef(modelPricesScopeKey);
+  const prevPricesScopeRef = useRef(modelPricesScopeKey);
+  const prevAliasesScopeRef = useRef(aliasScopeKey);
   const modelPricesRequestIdRef = useRef(0);
   const lastConfirmedPriceRequestIdRef = useRef(0);
-  const modelPricesLoadedRef = useRef(false);
-  const modelPricesRef = useRef<Record<string, ModelPrice>>({});
-  const confirmedModelPricesRef = useRef<Record<string, ModelPrice>>({});
+  const modelPricesLoadedRef = useRef(Boolean(initialPricesSnapshot));
+  const modelPricesRef = useRef<Record<string, ModelPrice>>(initialPricesSnapshot?.data ?? {});
+  const confirmedModelPricesRef = useRef<Record<string, ModelPrice>>(
+    initialPricesSnapshot?.data ?? {}
+  );
   const priceSaveQueueRef = useRef<{ scope: string; tail: Promise<void> } | null>(null);
-  // The mount effect always starts a price read, so the first render is loading.
-  const [modelPricesLoading, setModelPricesLoading] = useState(true);
+  // The mount effect always starts a price read when uncached, so the first render is loading.
+  const [modelPricesLoading, setModelPricesLoading] = useState(() => !initialPricesSnapshot);
 
   // Another connection's prices must not survive a scope switch, and any
   // in-flight read/migration/write for the old scope becomes stale.
   useLayoutEffect(() => {
     modelPricesScopeRef.current = modelPricesScopeKey;
-    modelPricesRequestIdRef.current += 1;
-    lastConfirmedPriceRequestIdRef.current = 0;
-    modelPricesLoadedRef.current = false;
-    setModelPricesLoaded(false);
-    confirmedModelPricesRef.current = {};
-    modelPricesRef.current = {};
-    priceSaveQueueRef.current = null;
-    setModelPricesState({});
-    // The new scope is about to read its prices; keep the first-load state up
-    // instead of blanking the page between the switch and the request.
-    setModelPricesLoading(true);
+    if (prevPricesScopeRef.current !== modelPricesScopeKey) {
+      prevPricesScopeRef.current = modelPricesScopeKey;
+      modelPricesRequestIdRef.current += 1;
+      lastConfirmedPriceRequestIdRef.current = 0;
+      priceSaveQueueRef.current = null;
+      const snapshot = !availabilityChecking
+        ? readSwrSnapshot<Record<string, ModelPrice>>(swrScopeKey, MODEL_PRICES_SWR_QUERY_KEY)
+        : null;
+      if (snapshot) {
+        modelPricesLoadedRef.current = true;
+        setModelPricesLoaded(true);
+        confirmedModelPricesRef.current = snapshot.data;
+        modelPricesRef.current = snapshot.data;
+        setModelPricesState(snapshot.data);
+        setModelPricesLoading(false);
+      } else {
+        modelPricesLoadedRef.current = false;
+        setModelPricesLoaded(false);
+        confirmedModelPricesRef.current = {};
+        modelPricesRef.current = {};
+        setModelPricesState({});
+        setModelPricesLoading(true);
+      }
+    }
     return () => {
       modelPricesRequestIdRef.current += 1;
     };
+    // Intentionally keyed on modelPricesScopeKey; swrScopeKey derives 1:1 from it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modelPricesScopeKey]);
 
   // Another connection's aliases must not survive a scope switch.
   useLayoutEffect(() => {
-    aliasRequestIdRef.current += 1;
-    setApiKeyAliases([]);
-    setApiKeyAliasesLoaded(false);
-    setApiKeyAliasesError(false);
+    if (prevAliasesScopeRef.current !== aliasScopeKey) {
+      prevAliasesScopeRef.current = aliasScopeKey;
+      aliasRequestIdRef.current += 1;
+      const snapshot = !availabilityChecking
+        ? readSwrSnapshot<ApiKeyAlias[]>(swrScopeKey, API_KEY_ALIASES_SWR_QUERY_KEY)
+        : null;
+      if (snapshot) {
+        setApiKeyAliases(snapshot.data);
+        setApiKeyAliasesError(false);
+        setApiKeyAliasesLoaded(true);
+      } else {
+        setApiKeyAliases([]);
+        setApiKeyAliasesLoaded(false);
+        setApiKeyAliasesError(false);
+      }
+    }
     return () => {
       aliasRequestIdRef.current += 1;
     };
-  }, [apiBase, availabilityChecking, managementKey, modelPriceServiceBase]);
+    // Intentionally keyed on aliasScopeKey; swrScopeKey derives from modelPricesScopeKey.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aliasScopeKey]);
 
   const getModelPricesFromApi = useCallback(async (): Promise<ModelPricesResponse> => {
     if (!modelPriceServiceBase) {
       return { prices: {} };
     }
-    return usageServiceApi.getModelPrices(modelPriceServiceBase, managementKey);
+    return trackSwrActivity(usageServiceApi.getModelPrices(modelPriceServiceBase, managementKey));
   }, [managementKey, modelPriceServiceBase]);
 
   const getApiKeyAliasesFromApi = useCallback(async (): Promise<ApiKeyAliasesResponse> => {
     if (!modelPriceServiceBase) {
       return { items: [] };
     }
-    return usageServiceApi.getApiKeyAliases(modelPriceServiceBase, managementKey);
+    return trackSwrActivity(usageServiceApi.getApiKeyAliases(modelPriceServiceBase, managementKey));
   }, [managementKey, modelPriceServiceBase]);
 
   const saveModelPricesToApi = useCallback(
@@ -230,84 +299,109 @@ export function useUsageData({
     [managementKey, usageEventsServiceBase]
   );
 
-  const loadModelPricesFromStorage = useCallback(async () => {
-    if (modelPricesScopeRef.current !== modelPricesScopeKey) return;
-    const requestId = modelPricesRequestIdRef.current + 1;
-    modelPricesRequestIdRef.current = requestId;
-    const requestScope = modelPricesScopeKey;
-    const hasServiceBase = Boolean(modelPriceServiceBase);
-    const isCurrentRequest = () =>
-      modelPricesRequestIdRef.current === requestId && modelPricesScopeRef.current === requestScope;
-    const publish = (prices: Record<string, ModelPrice>) => {
-      modelPricesLoadedRef.current = true;
-      setModelPricesLoaded(true);
-      lastConfirmedPriceRequestIdRef.current = requestId;
-      confirmedModelPricesRef.current = prices;
-      modelPricesRef.current = prices;
-      setModelPricesState(prices);
-    };
-    const legacyPrices = loadModelPrices();
-    setModelPricesLoading(true);
-    try {
-      if (!hasServiceBase) {
-        // Standalone mode persists per-scope model prices strictly in localStorage;
-        // never drop them as an "authoritative empty" remote response.
-        const scopedFallback = loadModelPriceFallback(requestScope);
-        if (Object.keys(scopedFallback).length > 0) {
-          publish(scopedFallback);
+  const loadModelPricesFromStorage = useCallback(
+    async (options: { silent?: boolean } = {}) => {
+      if (availabilityChecking) return;
+      if (modelPricesScopeRef.current !== modelPricesScopeKey) return;
+      const requestId = modelPricesRequestIdRef.current + 1;
+      modelPricesRequestIdRef.current = requestId;
+      const requestScope = modelPricesScopeKey;
+      const requestSwrScopeKey = buildSwrScopeKey([requestScope]);
+      const hasServiceBase = Boolean(modelPriceServiceBase);
+      const isCurrentRequest = () =>
+        modelPricesRequestIdRef.current === requestId && modelPricesScopeRef.current === requestScope;
+      const publish = (prices: Record<string, ModelPrice>, writeToken?: SwrWriteToken) => {
+        modelPricesLoadedRef.current = true;
+        setModelPricesLoaded(true);
+        lastConfirmedPriceRequestIdRef.current = requestId;
+        confirmedModelPricesRef.current = prices;
+        modelPricesRef.current = prices;
+        setModelPricesState(prices);
+        if (hasServiceBase || !availabilityChecking) {
+          writeSwrSnapshot(requestSwrScopeKey, MODEL_PRICES_SWR_QUERY_KEY, prices, writeToken);
+        }
+      };
+      const legacyPrices = loadModelPrices();
+      if (!options.silent) {
+        setModelPricesLoading(true);
+      }
+      try {
+        if (!hasServiceBase) {
+          // Standalone mode persists per-scope model prices strictly in localStorage;
+          // never drop them as an "authoritative empty" remote response.
+          const scopedFallback = loadModelPriceFallback(requestScope);
+          if (Object.keys(scopedFallback).length > 0) {
+            publish(scopedFallback);
+            clearModelPrices();
+            return;
+          }
+          if (Object.keys(legacyPrices).length > 0) {
+            saveModelPriceFallback(requestScope, legacyPrices);
+            clearModelPrices();
+            publish(legacyPrices);
+            return;
+          }
+          publish({});
+          return;
+        }
+        const swrWriteToken = captureSwrWriteToken(
+          requestSwrScopeKey,
+          MODEL_PRICES_SWR_QUERY_KEY
+        );
+        const response = await getModelPricesFromApi();
+        if (!isCurrentRequest()) return;
+        const apiPrices = response.prices ?? {};
+        if (Object.keys(apiPrices).length > 0) {
+          publish(apiPrices, swrWriteToken);
           clearModelPrices();
+          clearModelPriceFallback(requestScope);
           return;
         }
         if (Object.keys(legacyPrices).length > 0) {
-          saveModelPriceFallback(requestScope, legacyPrices);
+          const migrated = await saveModelPricesToApi(legacyPrices);
+          if (!isCurrentRequest()) return;
+          invalidatePriceCaches();
+          publish(migrated.prices ?? legacyPrices);
           clearModelPrices();
-          publish(legacyPrices);
+          clearModelPriceFallback(requestScope);
           return;
         }
-        publish({});
-        return;
-      }
-      const response = await getModelPricesFromApi();
-      if (!isCurrentRequest()) return;
-      const apiPrices = response.prices ?? {};
-      if (Object.keys(apiPrices).length > 0) {
-        publish(apiPrices);
-        clearModelPrices();
+        // A successful empty result is authoritative for this scope: local edits
+        // left by a failed save must neither override it nor be pushed to the
+        // gateway, so they are dropped here.
         clearModelPriceFallback(requestScope);
-        return;
-      }
-      if (Object.keys(legacyPrices).length > 0) {
-        const migrated = await saveModelPricesToApi(legacyPrices);
+        publish({}, swrWriteToken);
+      } catch {
         if (!isCurrentRequest()) return;
-        publish(migrated.prices ?? legacyPrices);
-        clearModelPrices();
-        clearModelPriceFallback(requestScope);
-        return;
+        // A same-scope failure keeps the last successful snapshot; only scopes
+        // that never loaded fall back to local prices.
+        if (!modelPricesLoadedRef.current) {
+          const scopedFallback = loadModelPriceFallback(requestScope);
+          const fallbackPrices =
+            Object.keys(scopedFallback).length > 0 ? scopedFallback : legacyPrices;
+          confirmedModelPricesRef.current = fallbackPrices;
+          modelPricesRef.current = fallbackPrices;
+          setModelPricesState(fallbackPrices);
+        }
+      } finally {
+        if (isCurrentRequest()) setModelPricesLoading(false);
       }
-      // A successful empty result is authoritative for this scope: local edits
-      // left by a failed save must neither override it nor be pushed to the
-      // gateway, so they are dropped here.
-      clearModelPriceFallback(requestScope);
-      publish({});
-    } catch {
-      if (!isCurrentRequest()) return;
-      // A same-scope failure keeps the last successful snapshot; only scopes
-      // that never loaded fall back to local prices.
-      if (!modelPricesLoadedRef.current) {
-        const scopedFallback = loadModelPriceFallback(requestScope);
-        const fallbackPrices = Object.keys(scopedFallback).length > 0 ? scopedFallback : legacyPrices;
-        confirmedModelPricesRef.current = fallbackPrices;
-        modelPricesRef.current = fallbackPrices;
-        setModelPricesState(fallbackPrices);
-      }
-    } finally {
-      if (isCurrentRequest()) setModelPricesLoading(false);
-    }
-  }, [getModelPricesFromApi, modelPriceServiceBase, modelPricesScopeKey, saveModelPricesToApi]);
+    },
+    [
+      availabilityChecking,
+      getModelPricesFromApi,
+      modelPriceServiceBase,
+      modelPricesScopeKey,
+      saveModelPricesToApi,
+    ]
+  );
 
-  const reloadModelPrices = useCallback(async () => {
-    await loadModelPricesFromStorage();
-  }, [loadModelPricesFromStorage]);
+  const reloadModelPrices = useCallback(
+    async (options?: { silent?: boolean }) => {
+      await loadModelPricesFromStorage(options);
+    },
+    [loadModelPricesFromStorage]
+  );
 
   const loadApiKeyAliases = useCallback(async () => {
     if (availabilityChecking) {
@@ -315,10 +409,17 @@ export function useUsageData({
     }
     const requestId = aliasRequestIdRef.current + 1;
     aliasRequestIdRef.current = requestId;
+    const requestSwrScopeKey = swrScopeKey;
+    const swrWriteToken = captureSwrWriteToken(
+      requestSwrScopeKey,
+      API_KEY_ALIASES_SWR_QUERY_KEY
+    );
     try {
       const response = await getApiKeyAliasesFromApi();
       if (aliasRequestIdRef.current !== requestId) return;
-      setApiKeyAliases(Array.isArray(response.items) ? response.items : []);
+      const items = Array.isArray(response.items) ? response.items : [];
+      writeSwrSnapshot(requestSwrScopeKey, API_KEY_ALIASES_SWR_QUERY_KEY, items, swrWriteToken);
+      setApiKeyAliases(items);
       setApiKeyAliasesError(false);
       setApiKeyAliasesLoaded(true);
     } catch {
@@ -329,7 +430,7 @@ export function useUsageData({
         .getState()
         .showNotification(i18n.t('notification.refresh_failed'), 'error');
     }
-  }, [availabilityChecking, getApiKeyAliasesFromApi]);
+  }, [availabilityChecking, getApiKeyAliasesFromApi, swrScopeKey]);
 
   const loadUsage = useCallback(async () => {
     const requestId = requestIdRef.current + 1;
@@ -369,10 +470,40 @@ export function useUsageData({
   }, [loadUsageEvents, managementKey, usageEventsServiceBase]);
 
   useEffect(() => {
-    void loadModelPricesFromStorage();
-    void loadApiKeyAliases();
+    const pricesSnapshot = !availabilityChecking
+      ? readSwrSnapshot<Record<string, ModelPrice>>(swrScopeKey, MODEL_PRICES_SWR_QUERY_KEY)
+      : null;
+    if (pricesSnapshot && !pricesSnapshot.isStale) {
+      if (!modelPricesLoadedRef.current) {
+        modelPricesLoadedRef.current = true;
+        setModelPricesLoaded(true);
+        confirmedModelPricesRef.current = pricesSnapshot.data;
+        modelPricesRef.current = pricesSnapshot.data;
+        setModelPricesState(pricesSnapshot.data);
+      }
+      setModelPricesLoading(false);
+    } else {
+      void loadModelPricesFromStorage({ silent: Boolean(pricesSnapshot) });
+    }
+    const aliasesSnapshot = !availabilityChecking
+      ? readSwrSnapshot<ApiKeyAlias[]>(swrScopeKey, API_KEY_ALIASES_SWR_QUERY_KEY)
+      : null;
+    if (aliasesSnapshot && !aliasesSnapshot.isStale) {
+      setApiKeyAliases(aliasesSnapshot.data);
+      setApiKeyAliasesError(false);
+      setApiKeyAliasesLoaded(true);
+    } else {
+      void loadApiKeyAliases();
+    }
     void loadUsage();
-  }, [apiBase, loadApiKeyAliases, loadModelPricesFromStorage, loadUsage]);
+  }, [
+    apiBase,
+    availabilityChecking,
+    loadApiKeyAliases,
+    loadModelPricesFromStorage,
+    loadUsage,
+    swrScopeKey,
+  ]);
 
   const setModelPrices = useCallback(
     async (prices: Record<string, ModelPrice>) => {
@@ -408,6 +539,10 @@ export function useUsageData({
           clearModelPrices();
           saveModelPriceFallback(requestScope, prices);
           setModelPricesLoading(false);
+          invalidatePriceCaches();
+          if (!availabilityChecking) {
+            writeSwrSnapshot(buildSwrScopeKey([requestScope]), MODEL_PRICES_SWR_QUERY_KEY, prices);
+          }
           return;
         }
         if (isCurrentRequest()) {
@@ -429,6 +564,12 @@ export function useUsageData({
           setModelPricesState(savedPrices);
           clearModelPrices();
           clearModelPriceFallback(requestScope);
+          invalidatePriceCaches();
+          writeSwrSnapshot(
+            buildSwrScopeKey([requestScope]),
+            MODEL_PRICES_SWR_QUERY_KEY,
+            savedPrices
+          );
         } catch (err) {
           if (isCurrentRequest()) {
             const baseline = confirmedModelPricesRef.current;
@@ -446,7 +587,7 @@ export function useUsageData({
         }
       }
     },
-    [modelPriceServiceBase, modelPricesScopeKey, saveModelPricesToApi]
+    [availabilityChecking, modelPriceServiceBase, modelPricesScopeKey, saveModelPricesToApi]
   );
 
   const syncModelPrices = useCallback(
@@ -472,6 +613,12 @@ export function useUsageData({
         setModelPricesState(syncedPrices);
         clearModelPrices();
         clearModelPriceFallback(requestScope);
+        invalidatePriceCaches();
+        writeSwrSnapshot(
+          buildSwrScopeKey([requestScope]),
+          MODEL_PRICES_SWR_QUERY_KEY,
+          syncedPrices
+        );
         return response;
       } finally {
         if (isCurrentRequest()) setModelPricesLoading(false);

@@ -15,7 +15,7 @@ import { LocalizedPaginationFooter } from '@/components/common/LocalizedPaginati
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
-import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
+import { WorkspaceCardsSkeleton } from '@/components/ui/Skeleton';
 import { Modal } from '@/components/ui/Modal';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import { Select } from '@/components/ui/Select';
@@ -1983,13 +1983,12 @@ export function PluginStorePage({
       {initialLoading || visiblePlugins.length > 0 || !error ? (
         <section className={styles.storeContentSurface}>
           {initialLoading ? (
-            <section className={styles.loadingPanel} aria-busy="true" aria-live="polite">
-              <LoadingSpinner size={22} className={styles.loadingSpinner} />
-              <div className={styles.loadingText}>
-                <strong>{t('plugin_store.loading_title')}</strong>
-                <span>{t('plugin_store.loading_desc')}</span>
-              </div>
-            </section>
+            <WorkspaceCardsSkeleton
+              count={6}
+              columns={3}
+              testId="plugin-store-loading-skeleton"
+              label={t('common.loading')}
+            />
           ) : visiblePlugins.length === 0 ? (
             stats.total === 0 ? (
               <EmptyState

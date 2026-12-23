@@ -62,6 +62,14 @@ import type {
 } from '../model/types';
 import type { MonitoringMetaPayload } from '../model/types';
 import { loadMonitoringMetaPayload } from '../services/monitoringMetaService';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+  type SwrWriteToken,
+} from '@/services/cache/swrCache';
 import { useMonitoringAnalytics } from './useMonitoringAnalytics';
 
 export type {
@@ -102,10 +110,14 @@ export {
   buildRealtimeMonitorRows,
 } from '../model/rowBuilders';
 
+const MONITORING_META_SWR_QUERY_KEY = ['monitoring-meta'] as const;
+
 const MONITORING_EVENTS_PAGE_LIMIT = 500;
 export const MONITORING_EVENTS_RETENTION_LIMIT = 2_000;
 const MONITORING_PRESENTATION_CACHE_LIMIT = 4;
 const EMPTY_MONITORING_ANALYTICS_EVENT_ROWS: MonitoringAnalyticsEventRow[] = [];
+const EMPTY_AUTH_FILES: AuthFileItem[] = [];
+const EMPTY_CHANNELS: MonitoringChannelMeta[] = [];
 
 interface MonitoringEventsPageState {
   scopeKey: string;
@@ -116,6 +128,20 @@ interface MonitoringEventsPageState {
   loadingMore: boolean;
   lastPageKey: string;
 }
+
+interface MonitoringMetaState {
+  scopeKey: string | null;
+  authFiles: AuthFileItem[];
+  authFilesLoaded: boolean;
+  channels: MonitoringChannelMeta[];
+  channelsLoaded: boolean;
+  loading: boolean;
+  error: string;
+}
+
+const isCompleteMonitoringMeta = (
+  payload: MonitoringMetaPayload | null | undefined
+): payload is MonitoringMetaPayload => Boolean(payload?.authFilesLoaded && payload?.channelsLoaded);
 
 export type MonitoringPresentationSnapshot = Pick<
   UseMonitoringDataReturn,
@@ -325,20 +351,39 @@ export function useMonitoringData({
   language,
   suspendAnalytics = false,
 }: UseMonitoringDataParams): UseMonitoringDataReturn {
-  const connectionScopeKeyRef = useRef<string | null>(connectionScopeKey ?? null);
-  const authFilesLoadedRef = useRef(false);
-  const channelsLoadedRef = useRef(false);
+  const currentScopeKey = connectionScopeKey ?? null;
+  const metaSwrScopeKey = useMemo(
+    () => buildSwrScopeKey([currentScopeKey ?? '']),
+    [currentScopeKey]
+  );
+  const scopeFallbackMeta = useMemo<MonitoringMetaState>(() => {
+    const snapshot = readSwrSnapshot<MonitoringMetaPayload>(
+      metaSwrScopeKey,
+      MONITORING_META_SWR_QUERY_KEY
+    );
+    const hasCompleteSnapshot = isCompleteMonitoringMeta(snapshot?.data);
+    return {
+      scopeKey: currentScopeKey,
+      authFiles: snapshot?.data.authFiles ?? EMPTY_AUTH_FILES,
+      authFilesLoaded: Boolean(snapshot?.data.authFilesLoaded),
+      channels: snapshot?.data.channels ?? EMPTY_CHANNELS,
+      channelsLoaded: Boolean(snapshot?.data.channelsLoaded),
+      loading: !hasCompleteSnapshot,
+      error: snapshot?.data.error ?? '',
+    };
+  }, [currentScopeKey, metaSwrScopeKey]);
+  const connectionScopeKeyRef = useRef<string | null>(currentScopeKey);
+  const prevConnectionScopeKeyRef = useRef<string | null>(currentScopeKey);
+  const [metaState, setMetaState] = useState<MonitoringMetaState>(() => scopeFallbackMeta);
+  if (metaState.scopeKey !== currentScopeKey) {
+    setMetaState(scopeFallbackMeta);
+  }
+  const effectiveMeta = metaState.scopeKey === currentScopeKey ? metaState : scopeFallbackMeta;
+  const metaStateRef = useRef<MonitoringMetaState>(effectiveMeta);
   useLayoutEffect(() => {
-    connectionScopeKeyRef.current = connectionScopeKey ?? null;
-    authFilesLoadedRef.current = false;
-    channelsLoadedRef.current = false;
-  }, [connectionScopeKey]);
-  const [authFiles, setAuthFiles] = useState<AuthFileItem[]>([]);
-  const [authFilesLoaded, setAuthFilesLoaded] = useState(false);
-  const [channels, setChannels] = useState<MonitoringChannelMeta[]>([]);
-  const [channelsLoaded, setChannelsLoaded] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+    metaStateRef.current = effectiveMeta;
+  }, [effectiveMeta]);
+  const { authFiles, authFilesLoaded, channels, channelsLoaded, loading, error } = effectiveMeta;
   const [analyticsNowMs, setAnalyticsNowMs] = useState(() => Date.now());
   const [eventsPageState, setEventsPageState] = useState<MonitoringEventsPageState>(() =>
     createEventsPageState()
@@ -350,6 +395,15 @@ export function useMonitoringData({
     }));
   const metaRequestGenerationRef = useRef(0);
 
+  useLayoutEffect(() => {
+    if (prevConnectionScopeKeyRef.current === currentScopeKey) {
+      return;
+    }
+    prevConnectionScopeKeyRef.current = currentScopeKey;
+    connectionScopeKeyRef.current = currentScopeKey;
+    metaRequestGenerationRef.current += 1;
+  }, [currentScopeKey]);
+
   const analyticsBounds = useMemo(() => {
     const bounds = getRangeBounds(timeRange, analyticsNowMs, customTimeRange);
     if (!bounds) return null;
@@ -359,18 +413,101 @@ export function useMonitoringData({
     };
   }, [analyticsNowMs, customTimeRange, timeRange]);
 
+  const applyMetaPayload = useCallback(
+    (
+      payload: MonitoringMetaPayload,
+      requestScopeKey: string | null,
+      swrScopeKey: string,
+      swrWriteToken?: SwrWriteToken
+    ) => {
+      const previous = metaStateRef.current;
+      const snapshot =
+        previous.scopeKey === requestScopeKey
+          ? null
+          : readSwrSnapshot<MonitoringMetaPayload>(swrScopeKey, MONITORING_META_SWR_QUERY_KEY);
+      const baseline: MonitoringMetaState =
+        previous.scopeKey === requestScopeKey
+          ? previous
+          : {
+              scopeKey: requestScopeKey,
+              authFiles: snapshot?.data.authFiles ?? EMPTY_AUTH_FILES,
+              authFilesLoaded: Boolean(snapshot?.data.authFilesLoaded),
+              channels: snapshot?.data.channels ?? EMPTY_CHANNELS,
+              channelsLoaded: Boolean(snapshot?.data.channelsLoaded),
+              loading: !isCompleteMonitoringMeta(snapshot?.data),
+              error: snapshot?.data.error ?? '',
+            };
+      // A refresh that has not loaded one side yet must not blank the rows an
+      // earlier successful response already provides.
+      const replaceAuthFiles = payload.authFilesLoaded || !baseline.authFilesLoaded;
+      const replaceChannels = payload.channelsLoaded || !baseline.channelsLoaded;
+      const nextAuthFiles = replaceAuthFiles ? payload.authFiles : baseline.authFiles;
+      const nextChannels = replaceChannels ? payload.channels : baseline.channels;
+      const nextAuthFilesLoaded = baseline.authFilesLoaded || payload.authFilesLoaded;
+      const nextChannelsLoaded = baseline.channelsLoaded || payload.channelsLoaded;
+      const nextMeta: MonitoringMetaState = {
+        scopeKey: requestScopeKey,
+        authFiles: nextAuthFiles,
+        authFilesLoaded: nextAuthFilesLoaded,
+        channels: nextChannels,
+        channelsLoaded: nextChannelsLoaded,
+        loading: false,
+        error: payload.error,
+      };
+
+      metaStateRef.current = nextMeta;
+      setMetaState(nextMeta);
+
+      if (
+        payload.authFilesLoaded &&
+        payload.channelsLoaded &&
+        nextMeta.authFilesLoaded &&
+        nextMeta.channelsLoaded
+      ) {
+        writeSwrSnapshot<MonitoringMetaPayload>(
+          swrScopeKey,
+          MONITORING_META_SWR_QUERY_KEY,
+          {
+            authFiles: nextMeta.authFiles,
+            authFilesLoaded: nextMeta.authFilesLoaded,
+            channels: nextMeta.channels,
+            channelsLoaded: nextMeta.channelsLoaded,
+            error: nextMeta.error,
+          },
+          swrWriteToken
+        );
+      }
+    },
+    []
+  );
+
   const refreshMeta = useCallback(
     async (showLoading: boolean = true): Promise<MonitoringMetaPayload | null> => {
-      const requestScopeKey = connectionScopeKey ?? null;
+      const requestScopeKey = currentScopeKey;
       if (connectionScopeKeyRef.current !== requestScopeKey) return null;
       const requestGeneration = ++metaRequestGenerationRef.current;
 
       if (showLoading) {
-        setLoading(true);
-        setError('');
+        const previous = metaStateRef.current;
+        const nextLoadingMeta: MonitoringMetaState = {
+          ...(previous.scopeKey === requestScopeKey
+            ? previous
+            : {
+                scopeKey: requestScopeKey,
+                authFiles: EMPTY_AUTH_FILES,
+                authFilesLoaded: false,
+                channels: EMPTY_CHANNELS,
+                channelsLoaded: false,
+              }),
+          loading: true,
+          error: '',
+        };
+        metaStateRef.current = nextLoadingMeta;
+        setMetaState(nextLoadingMeta);
       }
 
-      const payload = await loadMonitoringMetaPayload(config);
+      const swrWriteToken = captureSwrWriteToken(metaSwrScopeKey, MONITORING_META_SWR_QUERY_KEY);
+      const payload = await trackSwrActivity(loadMonitoringMetaPayload(config));
       if (
         connectionScopeKeyRef.current !== requestScopeKey ||
         metaRequestGenerationRef.current !== requestGeneration
@@ -378,18 +515,7 @@ export function useMonitoringData({
         return null;
       }
 
-      // A refresh that has not loaded one side yet must not blank the rows an
-      // earlier successful response already provides.
-      const replaceAuthFiles = payload.authFilesLoaded || !authFilesLoadedRef.current;
-      const replaceChannels = payload.channelsLoaded || !channelsLoadedRef.current;
-      if (replaceAuthFiles) setAuthFiles(payload.authFiles);
-      if (replaceChannels) setChannels(payload.channels);
-      if (payload.authFilesLoaded) authFilesLoadedRef.current = true;
-      if (payload.channelsLoaded) channelsLoadedRef.current = true;
-      setAuthFilesLoaded(authFilesLoadedRef.current);
-      setChannelsLoaded(channelsLoadedRef.current);
-      setError(payload.error);
-      setLoading(false);
+      applyMetaPayload(payload, requestScopeKey, metaSwrScopeKey, swrWriteToken);
       setEventsPageState((previous) =>
         previous.beforeMs === null && previous.beforeId === null && !previous.loadingMore
           ? previous
@@ -398,15 +524,57 @@ export function useMonitoringData({
       setAnalyticsNowMs(Date.now());
       return payload;
     },
-    [config, connectionScopeKey]
+    [applyMetaPayload, config, currentScopeKey, metaSwrScopeKey]
   );
 
   useEffect(() => {
+    const requestScopeKey = currentScopeKey;
+    const snapshot = readSwrSnapshot<MonitoringMetaPayload>(
+      metaSwrScopeKey,
+      MONITORING_META_SWR_QUERY_KEY
+    );
     let cancelled = false;
-    const requestScopeKey = connectionScopeKey ?? null;
     const requestGeneration = ++metaRequestGenerationRef.current;
 
-    loadMonitoringMetaPayload(config).then((payload) => {
+    if (snapshot && !snapshot.isStale && isCompleteMonitoringMeta(snapshot.data)) {
+      const snapshotData = snapshot.data;
+      void Promise.resolve().then(() => {
+        if (
+          cancelled ||
+          connectionScopeKeyRef.current !== requestScopeKey ||
+          metaRequestGenerationRef.current !== requestGeneration
+        ) {
+          return;
+        }
+        setMetaState((previous) => {
+          if (
+            previous.scopeKey === requestScopeKey &&
+            previous.authFilesLoaded &&
+            previous.channelsLoaded &&
+            !previous.loading &&
+            previous.authFiles === snapshotData.authFiles &&
+            previous.channels === snapshotData.channels
+          ) {
+            return previous;
+          }
+          return {
+            scopeKey: requestScopeKey,
+            authFiles: snapshotData.authFiles,
+            authFilesLoaded: snapshotData.authFilesLoaded,
+            channels: snapshotData.channels,
+            channelsLoaded: snapshotData.channelsLoaded,
+            loading: false,
+            error: '',
+          };
+        });
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const swrWriteToken = captureSwrWriteToken(metaSwrScopeKey, MONITORING_META_SWR_QUERY_KEY);
+    trackSwrActivity(loadMonitoringMetaPayload(config)).then((payload) => {
       if (
         cancelled ||
         connectionScopeKeyRef.current !== requestScopeKey ||
@@ -414,20 +582,13 @@ export function useMonitoringData({
       ) {
         return;
       }
-      setAuthFiles(payload.authFiles);
-      authFilesLoadedRef.current = payload.authFilesLoaded;
-      setAuthFilesLoaded(payload.authFilesLoaded);
-      setChannels(payload.channels);
-      channelsLoadedRef.current = payload.channelsLoaded;
-      setChannelsLoaded(payload.channelsLoaded);
-      setError(payload.error);
-      setLoading(false);
+      applyMetaPayload(payload, requestScopeKey, metaSwrScopeKey, swrWriteToken);
     });
 
     return () => {
       cancelled = true;
     };
-  }, [config, connectionScopeKey]);
+  }, [applyMetaPayload, config, currentScopeKey, metaSwrScopeKey]);
 
   const authMetaMap = useMemo(() => buildMonitoringAuthMetaMap(authFiles), [authFiles]);
 

@@ -22,10 +22,12 @@ import {
   notifyPluginResourcesChanged,
 } from '@/features/plugins/pluginResources';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { invalidateGatewayConfigCaches } from '../services/cache/swrInvalidation';
 import { useConfigStore } from '@/stores';
 import { isRecord } from '../utils/helpers';
 import { Modal } from '../components/ui/Modal';
 import { SegmentedTabs, type SegmentedTabItem } from '../components/ui/SegmentedTabs';
+import { ConfigSectionSkeleton } from '../components/ui/Skeleton';
 import { IconRefreshCw, IconSearch } from '../components/ui/icons';
 import { configurationText as c } from '../i18n/configurationWorkspace';
 import { referenceText as r } from '../i18n/configurationReference';
@@ -1224,6 +1226,8 @@ export function FreshGatewayWorkspace({
         return false;
       }
       clearGroupDrafts(group.id);
+      invalidateGatewayConfigCaches();
+      useConfigStore.getState().clearCache();
       await load({ keepDrafts: true });
       return true;
     } catch (error) {
@@ -1261,6 +1265,8 @@ export function FreshGatewayWorkspace({
         return false;
       }
       clearFamilyDraft(family.family);
+      invalidateGatewayConfigCaches();
+      useConfigStore.getState().clearCache();
       await load({ keepDrafts: true });
       return true;
     } catch (error) {
@@ -1321,6 +1327,8 @@ export function FreshGatewayWorkspace({
       setSourceSyncKey((n) => n + 1);
       clearConflictState();
       visualStaleRef.current = true;
+      invalidateGatewayConfigCaches();
+      useConfigStore.getState().clearCache();
       await Promise.all([loadSource(), load({ keepDrafts: true })]);
       return true;
     } catch (error) {
@@ -2601,7 +2609,16 @@ export function FreshGatewayWorkspace({
             );
           })()
         : null}
-      {editorMode === 'source' ? (
+      {loading && !view ? (
+        <div className="workspace-body">
+          <ConfigSectionSkeleton
+            sections={4}
+            rowsPerSection={11}
+            testId="gateway-loading-skeleton"
+            label={c('loading')}
+          />
+        </div>
+      ) : editorMode === 'source' ? (
         <div className="gateway-source-workspace" data-testid="gateway-source-workspace">
           {sourceView && !sourceView.sourceWritable ? (
             <p className="alert alert-warn" data-testid="gateway-source-readonly">
@@ -2990,7 +3007,6 @@ export function FreshGatewayWorkspace({
           }}
         />
       ) : null}
-      {loading && !view ? <p className="detail">{c('loading')}</p> : null}
     </section>
   );
 }

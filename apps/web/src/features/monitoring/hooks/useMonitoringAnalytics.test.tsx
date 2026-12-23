@@ -8,6 +8,11 @@ import {
   type MonitoringAnalyticsResponse,
 } from '@/services/api/usageService';
 import {
+  getActiveSwrFetchCount,
+  invalidateSwr,
+} from '@/services/cache/swrCache';
+import {
+  buildStableAnalyticsCacheKey,
   useMonitoringAnalytics,
   type UseMonitoringAnalyticsReturn,
 } from './useMonitoringAnalytics';
@@ -393,5 +398,165 @@ describe('useMonitoringAnalytics', () => {
       await flushPromises();
     });
     expect(latestResult?.data?.generated_at_ms).toBe(99);
+  });
+
+  it('hits fresh SWR cache immediately on remount with rolling nowMs/fromMs/toMs and same dataScopeKey', async () => {
+    const requests = installDeferredAnalyticsMock();
+    const getLatestResult = (): UseMonitoringAnalyticsReturn | null => latestResult;
+    const unmountHarness = async () => {
+      await act(async () => {
+        renderer?.unmount();
+        renderer = null;
+      });
+      latestResult = null;
+    };
+
+    await act(async () => {
+      renderer = create(
+        <Harness
+          dataScopeKey="range:24h|tab:overview"
+          fromMs={1_000}
+          toMs={10_000}
+          nowMs={10_000}
+          filters={{ models: ['gpt-5'] }}
+          include={{ summary: true, granularity: 'hour' }}
+        />
+      );
+    });
+
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(1);
+    expect(getActiveSwrFetchCount()).toBe(1);
+
+    await act(async () => {
+      requests[0]?.resolve(createResponse(42));
+      await flushPromises();
+    });
+
+    expect(getActiveSwrFetchCount()).toBe(0);
+    expect(getLatestResult()?.loading).toBe(false);
+    expect(getLatestResult()?.data?.generated_at_ms).toBe(42);
+
+    await unmountHarness();
+
+    // Remount within staleTimeMs with rolled window timestamps and a new nowMs.
+    await act(async () => {
+      renderer = create(
+        <Harness
+          dataScopeKey="range:24h|tab:overview"
+          fromMs={6_000}
+          toMs={15_000}
+          nowMs={15_000}
+          filters={{ models: ['gpt-5'] }}
+          include={{ summary: true, granularity: 'hour' }}
+        />
+      );
+      await flushPromises();
+    });
+
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(1);
+    expect(getLatestResult()?.loading).toBe(false);
+    expect(getLatestResult()?.data?.generated_at_ms).toBe(42);
+
+    // Once invalidated, remounting serves cached data and revalidates with the live request timestamps.
+    invalidateSwr('monitoring-analytics');
+    await unmountHarness();
+
+    await act(async () => {
+      renderer = create(
+        <Harness
+          dataScopeKey="range:24h|tab:overview"
+          fromMs={11_000}
+          toMs={20_000}
+          nowMs={20_000}
+          filters={{ models: ['gpt-5'] }}
+          include={{ summary: true, granularity: 'hour' }}
+        />
+      );
+    });
+
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(2);
+    expect(getActiveSwrFetchCount()).toBe(1);
+    expect(getLatestResult()?.data?.generated_at_ms).toBe(42);
+    expect(getAnalyticsMock.mock.calls[1]?.[2]).toMatchObject({
+      from_ms: 11_000,
+      to_ms: 20_000,
+      now_ms: 20_000,
+    });
+
+    await act(async () => {
+      requests[1]?.resolve(createResponse(84));
+      await flushPromises();
+    });
+
+    expect(getActiveSwrFetchCount()).toBe(0);
+    expect(getLatestResult()?.data?.generated_at_ms).toBe(84);
+  });
+
+  it('strips only now_ms when dataScopeKey is absent and keeps non-timestamp request options', () => {
+    const keyA = buildStableAnalyticsCacheKey(
+      {
+        from_ms: 1_000,
+        to_ms: 10_000,
+        now_ms: 10_000,
+        filters: { models: ['gpt-5'] },
+        include: { summary: true, granularity: 'hour' },
+      },
+      undefined
+    );
+    const keyB = buildStableAnalyticsCacheKey(
+      {
+        from_ms: 1_000,
+        to_ms: 10_000,
+        now_ms: 25_000,
+        filters: { models: ['gpt-5'] },
+        include: { summary: true, granularity: 'hour' },
+      },
+      undefined
+    );
+    const keyDifferentBounds = buildStableAnalyticsCacheKey(
+      {
+        from_ms: 2_000,
+        to_ms: 11_000,
+        now_ms: 25_000,
+        filters: { models: ['gpt-5'] },
+        include: { summary: true, granularity: 'hour' },
+      },
+      undefined
+    );
+    const keyDifferentOption = buildStableAnalyticsCacheKey(
+      {
+        from_ms: 1_000,
+        to_ms: 10_000,
+        now_ms: 10_000,
+        filters: { models: ['gpt-5'] },
+        include: { summary: true, granularity: 'day' },
+      },
+      'range:24h'
+    );
+    const keyScopedA = buildStableAnalyticsCacheKey(
+      {
+        from_ms: 1_000,
+        to_ms: 10_000,
+        now_ms: 10_000,
+        filters: { models: ['gpt-5'] },
+        include: { summary: true, granularity: 'hour' },
+      },
+      'range:24h'
+    );
+    const keyScopedB = buildStableAnalyticsCacheKey(
+      {
+        from_ms: 6_000,
+        to_ms: 15_000,
+        now_ms: 15_000,
+        filters: { models: ['gpt-5'] },
+        include: { summary: true, granularity: 'hour' },
+      },
+      'range:24h'
+    );
+
+    expect(keyA).toBe(keyB);
+    expect(keyA).not.toBe(keyDifferentBounds);
+    expect(keyScopedA).toBe(keyScopedB);
+    expect(keyScopedA).not.toBe(keyDifferentOption);
   });
 });
