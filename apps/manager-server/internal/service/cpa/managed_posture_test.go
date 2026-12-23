@@ -675,3 +675,113 @@ func TestKeySnapshotAcceptsSiblingGatewayPluginsForCustomSupervisorBasename(t *t
 		})
 	}
 }
+
+func TestKeySnapshotAcceptsWindowsDriveLetterSupervisorRootsAndRejectsUnsafePaths(t *testing.T) {
+	canonicalManagedKey := "cpamp_sk_" + strings.Repeat("c", 64)
+	winSupervisorRoot := `C:\ProgramData\cpa-manager-plus\data\runtime\supervisor`
+	winAuthDir := `C:\ProgramData\cpa-manager-plus\data\runtime\supervisor\destination\auth`
+	winGatewayPlugins := `C:\ProgramData\cpa-manager-plus\data\runtime\gateway\plugins`
+	winLegacyPlugins := `C:\ProgramData\cpa-manager-plus\data\runtime\supervisor\plugins`
+
+	keyListJSON, err := json.Marshal([]string{canonicalManagedKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildDoc := func(authDir, pluginDir string) string {
+		authJSON, err := json.Marshal(authDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pluginJSON, err := json.Marshal(pluginDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf(`{"config-version":8,"server":{"host":"127.0.0.1","port":8317},"management":{"allow-remote":false,"secret-key":"$2a$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12","disable-control-panel":true,"disable-auto-update-panel":true},"access":{"api-keys":%s},"oauth":{"auth-dir":%s},"plugins":{"enabled":false,"dir":%s},"observability":{"logs":{"logging-to-file":false},"usage":{"usage-statistics-enabled":true}}}`, string(keyListJSON), string(authJSON), string(pluginJSON))
+	}
+
+	var served atomic.Value
+	served.Store(buildDoc(winAuthDir, winGatewayPlugins))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+testManagement() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v8/management/config":
+			_, _ = w.Write([]byte(served.Load().(string)))
+		case "/v8/management/config/access/api-keys":
+			_ = json.NewEncoder(w).Encode([]string{canonicalManagedKey})
+		case "/v8/management/config.yaml":
+			_, _ = w.Write([]byte("config-version: 8\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	transport := NewTransportForEndpoint(server.URL)
+	transport.SetTrustedSupervisorRoots([]string{winSupervisorRoot})
+	transport.SetPostureSelector(func() (DestinationPosture, bool) {
+		return PostureForWithSupervisorRoots("new_managed", []string{winSupervisorRoot})
+	})
+
+	snap, err := transport.KeySnapshot(t.Context(), testManagement())
+	if err != nil || len(snap.Keys) != 1 || snap.Keys[0] != canonicalManagedKey {
+		t.Fatalf("Windows backslash gateway/plugins posture rejected: err=%v snap=%+v", err, snap)
+	}
+	served.Store(buildDoc(winAuthDir, winLegacyPlugins))
+	snap, err = transport.KeySnapshot(t.Context(), testManagement())
+	if err != nil || len(snap.Keys) != 1 {
+		t.Fatalf("Windows legacy supervisor/plugins posture rejected: err=%v snap=%+v", err, snap)
+	}
+	// Lowercase drive letter from config JSON normalizes to uppercase drive letter.
+	served.Store(buildDoc(`c:\ProgramData\cpa-manager-plus\data\runtime\supervisor\destination\auth`, `c:\ProgramData\cpa-manager-plus\data\runtime\gateway\plugins`))
+	snap, err = transport.KeySnapshot(t.Context(), testManagement())
+	if err != nil || len(snap.Keys) != 1 {
+		t.Fatalf("Windows lowercase drive posture rejected: err=%v snap=%+v", err, snap)
+	}
+
+	for name, badDoc := range map[string]string{
+		"traversal auth dir": buildDoc(
+			`C:\ProgramData\cpa-manager-plus\data\runtime\supervisor\foo\..\destination\auth`,
+			winGatewayPlugins,
+		),
+		"duplicate backslash auth dir": buildDoc(
+			`C:\ProgramData\cpa-manager-plus\data\runtime\supervisor\\destination\auth`,
+			winGatewayPlugins,
+		),
+		"trailing backslash auth dir": buildDoc(
+			winAuthDir+`\`,
+			winGatewayPlugins,
+		),
+		"wrong drive letter": buildDoc(
+			`D:\ProgramData\cpa-manager-plus\data\runtime\supervisor\destination\auth`,
+			winGatewayPlugins,
+		),
+		"unc auth dir": buildDoc(
+			`\\server\share\runtime\supervisor\destination\auth`,
+			winGatewayPlugins,
+		),
+		"device prefix auth dir": buildDoc(
+			`\\?\C:\ProgramData\cpa-manager-plus\data\runtime\supervisor\destination\auth`,
+			winGatewayPlugins,
+		),
+		"posix path against windows root": buildDoc(
+			"/data/runtime/supervisor/destination/auth",
+			"/data/runtime/gateway/plugins",
+		),
+		"child-writable gateway destination auth": buildDoc(
+			`C:\ProgramData\cpa-manager-plus\data\runtime\gateway\destination\auth`,
+			winGatewayPlugins,
+		),
+		"foreign windows plugin dir": buildDoc(
+			winAuthDir,
+			`C:\Other\runtime\gateway\plugins`,
+		),
+	} {
+		served.Store(badDoc)
+		if _, err := transport.KeySnapshot(t.Context(), testManagement()); err == nil {
+			t.Fatalf("windows bad posture %q unexpectedly succeeded", name)
+		}
+	}
+}
