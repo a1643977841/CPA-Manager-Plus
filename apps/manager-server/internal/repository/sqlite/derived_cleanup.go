@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
@@ -335,6 +336,27 @@ func runDerivedMaintenance(ctx context.Context, db *sql.DB, initialDelay time.Du
 		}
 	}()
 	for {
+		pendingBackfill, backfillErr := isHistoricalBackfillPending(ctx, db)
+		if backfillErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("[derived-migration] check historical backfill status failed: %v", backfillErr)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			continue
+		}
+		if pendingBackfill {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			continue
+		}
 		processed, held, err := cleanupDerivedUntilIdleOnline(ctx, db)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -368,6 +390,25 @@ func runDerivedMaintenance(ctx context.Context, db *sql.DB, initialDelay time.Du
 		case <-ticker.C:
 		}
 	}
+}
+
+func isHistoricalBackfillPending(ctx context.Context, db *sql.DB) (bool, error) {
+	var status string
+	err := db.QueryRowContext(ctx, `select status from upgrade_historical_backfill where id = 1`).Scan(&status)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			return false, nil
+		}
+		return false, err
+	}
+	parsed := model.UpgradeBackfillStatus(strings.TrimSpace(status))
+	if !parsed.Valid() {
+		return false, fmt.Errorf("invalid upgrade historical backfill status %q", status)
+	}
+	return parsed.IsPending(), nil
 }
 
 func cleanupDerivedUntilIdle(ctx context.Context, db *sql.DB) (int64, error) {
