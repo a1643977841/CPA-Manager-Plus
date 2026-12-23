@@ -104,7 +104,10 @@ import {
   type AuthFilesCredentialMutation,
 } from '@/features/authFiles/hooks/useAuthFilesData';
 import { useAuthFilesOauth } from '@/features/authFiles/hooks/useAuthFilesOauth';
-import { useAuthFilesModels } from '@/features/authFiles/hooks/useAuthFilesModels';
+import {
+  getAuthFileModelsTargetKey,
+  useAuthFilesModels,
+} from '@/features/authFiles/hooks/useAuthFilesModels';
 import { useAuthFileConfigurationEditor } from '@/features/authFiles/hooks/useAuthFileConfigurationEditor';
 import {
   createCredentialInspectionSnapshotScopeKey,
@@ -265,6 +268,8 @@ import { getClaudeResetsRemaining } from '@/utils/quota/claudeReset';
 import {
   buildAccountModelRuleDiff,
   buildAccountModelRuleProjection,
+  getAccountModelExclusionPriority,
+  type AccountModelRuleProjection,
 } from '@/features/accounts/model/accountModelRules';
 import {
   ACCOUNT_SORT_DEFAULT_DIRECTIONS,
@@ -1497,6 +1502,7 @@ export function AccountsPage() {
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
+  const serverVersion = useAuthStore((state) => state.serverVersion);
   const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const pluginsEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
@@ -1583,6 +1589,11 @@ export function AccountsPage() {
   );
   const modelsLoadKeyRef = useRef('');
   const modelRulesLoadKeyRef = useRef('');
+  const settledModelProjectionRef = useRef<{
+    scopeKey: string;
+    projection: AccountModelRuleProjection;
+    count: number | undefined;
+  } | null>(null);
   const connectionFingerprint = useMemo(
     () => createCodexInspectionConnectionFingerprint(apiBase, managementKey) ?? '',
     [apiBase, managementKey]
@@ -1662,13 +1673,14 @@ export function AccountsPage() {
   const {
     modelsLoading,
     modelsRefreshing,
+    modelsLoaded,
     modelsList,
     modelDefinitions,
     modelDefinitionsLoading,
     modelDefinitionsError,
     modelsFileName,
     modelsFileType,
-    modelsSelectionKey,
+    modelsTargetKey,
     modelsError,
     showModels,
     refreshModels,
@@ -5157,19 +5169,19 @@ export function AccountsPage() {
     return files.filter((file) => String(file.name ?? '').trim() === fileName).length;
   }, [files, selectedRow?.fileName]);
   const disableControls = connectionStatus !== 'connected';
+  const selectedModelsTargetKey = selectedRow ? getAuthFileModelsTargetKey(selectedRow.raw) : '';
+  const selectedModelsScopeKey =
+    selectedModelsTargetKey && activeView === 'accounts'
+      ? `${connectionFingerprint}\u0000${selectedModelsTargetKey}`
+      : '';
+  const [savedModelsScope, setSavedModelsScope] = useState('');
   const handleConfigurationSaved = useCallback(() => {
-    if (!selectedRow) return;
-    invalidateModels(selectedRow.raw);
-    if (detailTab === 'models') {
-      void refreshModels(selectedRow.raw);
-    }
-  }, [detailTab, invalidateModels, refreshModels, selectedRow]);
+    // Wait for the reconciliation render before deciding which target to reload.
+    setSavedModelsScope(selectedModelsScopeKey);
+  }, [selectedModelsScopeKey]);
   const configurationEditor = useAuthFileConfigurationEditor({
     file: selectedRow && !selectedRow.runtimeOnly ? selectedRow.raw : null,
-    enabled:
-      activeView === 'accounts' &&
-      (detailTab === 'config' || detailTab === 'models') &&
-      Boolean(selectedRow),
+    enabled: activeView === 'accounts' && Boolean(selectedRow),
     disableControls,
     sourceMemberCount: selectedSourceMemberCount,
     connectionKey: connectionFingerprint,
@@ -5544,19 +5556,30 @@ export function AccountsPage() {
   }, [loadInspectionSummaryAndSynchronize, needsInspectionSummary]);
 
   useEffect(() => {
-    if (activeView !== 'accounts' || detailTab !== 'models' || !selectedRow) {
+    if (activeView !== 'accounts' || !selectedRow) {
       modelsLoadKeyRef.current = '';
       return;
     }
 
-    const loadKey = `${connectionFingerprint ?? ''}\u0000${selectedRow.selectionKey}`;
-    if (modelsLoadKeyRef.current === loadKey) return;
-    modelsLoadKeyRef.current = loadKey;
-    void showModels(selectedRow.raw);
-  }, [activeView, connectionFingerprint, detailTab, selectedRow, showModels]);
+    if (modelsLoadKeyRef.current === selectedModelsScopeKey) return;
+    modelsLoadKeyRef.current = selectedModelsScopeKey;
+    if (detailTab === 'models') {
+      void showModels(selectedRow.raw);
+    } else {
+      void showModels(selectedRow.raw, { silent: true });
+    }
+  }, [activeView, detailTab, selectedModelsScopeKey, selectedRow, showModels]);
 
   useEffect(() => {
-    if (activeView !== 'accounts' || detailTab !== 'models' || !selectedRow) {
+    if (!savedModelsScope) return;
+    setSavedModelsScope('');
+    if (!selectedRow || savedModelsScope !== selectedModelsScopeKey) return;
+    invalidateModels(selectedRow.raw);
+    void refreshModels(selectedRow.raw, { silent: true });
+  }, [invalidateModels, refreshModels, savedModelsScope, selectedModelsScopeKey, selectedRow]);
+
+  useEffect(() => {
+    if (activeView !== 'accounts' || !selectedRow) {
       modelRulesLoadKeyRef.current = '';
       return;
     }
@@ -5568,11 +5591,82 @@ export function AccountsPage() {
   }, [
     activeView,
     connectionFingerprint,
-    detailTab,
     loadOauthExcluded,
     loadOauthModelAlias,
     selectedRow,
   ]);
+
+  const selectedModelsTargetMatches = Boolean(
+    selectedModelsTargetKey && modelsTargetKey === selectedModelsTargetKey
+  );
+  const selectedModelExclusionPriority = useMemo(
+    () => getAccountModelExclusionPriority(serverVersion),
+    [serverVersion]
+  );
+  const selectedModelPreview = useMemo(() => {
+    if (!selectedRow || !selectedModelsTargetMatches) return null;
+    return buildAccountModelRuleProjection({
+      provider: modelsFileType || selectedRow.provider,
+      runtimeModels: modelsList,
+      modelDefinitions,
+      credentialRules: parseExcludedModelsText(
+        configurationEditor.draft?.excludedModelsText ?? ''
+      ),
+      globalRules: oauthState.excludedError === 'ready' ? oauthState.excluded : {},
+      globalRulesKnown: oauthState.excludedError === 'ready',
+      credentialRulesShared: configurationEditor.sharedSourceReadOnly,
+      credentialPrefix: configurationEditor.state?.originalDraft?.prefix ?? '',
+      exclusionPriority: selectedModelExclusionPriority,
+    });
+  }, [
+    configurationEditor.draft?.excludedModelsText,
+    configurationEditor.sharedSourceReadOnly,
+    configurationEditor.state?.originalDraft?.prefix,
+    modelDefinitions,
+    modelsFileType,
+    modelsList,
+    oauthState.excluded,
+    oauthState.excludedError,
+    selectedModelExclusionPriority,
+    selectedModelsTargetMatches,
+    selectedRow,
+  ]);
+  const modelInputsPending = Boolean(
+    !selectedModelsTargetMatches ||
+      modelsLoading ||
+      modelsRefreshing ||
+      modelDefinitionsLoading ||
+      oauthState.excludedError === 'loading' ||
+      (!selectedRow?.runtimeOnly &&
+        (!configurationEditor.state || configurationEditor.state.loading))
+  );
+  const previousModels =
+    settledModelProjectionRef.current?.scopeKey === selectedModelsScopeKey
+      ? settledModelProjectionRef.current
+      : null;
+  const liveModelsCount = selectedModelPreview?.rows.length;
+  const canConfirmEmptyModels =
+    modelsLoaded &&
+    modelsError === null &&
+    modelDefinitionsError !== 'failed' &&
+    oauthState.excludedError !== 'error' &&
+    (selectedRow?.runtimeOnly ||
+      Boolean(configurationEditor.state?.record && !configurationEditor.state.error));
+  const settledModelsCount =
+    liveModelsCount !== 0 || canConfirmEmptyModels ? liveModelsCount : undefined;
+  const selectedModelsTabCount = modelInputsPending ? previousModels?.count : settledModelsCount;
+
+  useEffect(() => {
+    if (!selectedModelsScopeKey) {
+      settledModelProjectionRef.current = null;
+    } else if (!modelInputsPending && selectedModelPreview) {
+      settledModelProjectionRef.current = {
+        scopeKey: selectedModelsScopeKey,
+        projection: selectedModelPreview,
+        count: settledModelsCount,
+      };
+    }
+  }, [modelInputsPending, selectedModelPreview, selectedModelsScopeKey, settledModelsCount]);
 
   const handleAccountCardClick = useCallback(
     (row: AccountRow) => {
@@ -13863,11 +13957,6 @@ export function AccountsPage() {
             (row.provider === CLAUDE_CONFIG.type &&
               typeof effectiveUsedPercent === 'number' &&
               effectiveUsedPercent > 0))));
-    const degradedForecastLabel = !showDegradedForecast
-      ? null
-      : windowUsageData.forecastState === 'recalibrating'
-        ? t('accounts.quota_forecast_state_recalibrating')
-        : t('accounts.quota_forecast_state_insufficient_evidence');
     const degradedForecastDetail = !showDegradedForecast
       ? null
       : windowUsageData.forecastState === 'recalibrating'
@@ -13978,10 +14067,6 @@ export function AccountsPage() {
                 {formatCompactNumber(windowUsageData.currentTokens!)}
               </span>
             </span>
-          ) : !hasForecast && window.description ? (
-            <span className={styles.quotaWindowDescription} title={window.description}>
-              {window.description}
-            </span>
           ) : (
             <span className={styles.quotaSlotEmpty} aria-hidden="true" />
           )}
@@ -14007,14 +14092,6 @@ export function AccountsPage() {
               <span className={styles.quotaWindowTokenPredictedCompact}>
                 {formatCompactNumber(windowUsageData.forecastTokens!)}
               </span>
-            </span>
-          ) : degradedForecastLabel ? (
-            <span
-              className={styles.quotaWindowDescription}
-              data-quota-forecast-state-label={windowUsageData.forecastState}
-              title={degradedForecastDetail ?? degradedForecastLabel}
-            >
-              {degradedForecastLabel}
             </span>
           ) : (
             <span className={styles.quotaSlotEmpty} aria-hidden="true" />
@@ -15453,21 +15530,7 @@ export function AccountsPage() {
       !featureAvailability.requestMonitoringAvailable ||
       !featureAvailability.managerServiceBase ||
       !managementKey;
-    const modelsTargetMatches = modelsSelectionKey === selectedRow.selectionKey;
-    const modelPreview = modelsTargetMatches
-      ? buildAccountModelRuleProjection({
-          provider: modelsFileType || selectedRow.provider,
-          runtimeModels: modelsList,
-          modelDefinitions,
-          credentialRules: parseExcludedModelsText(
-            configurationEditor.draft?.excludedModelsText ?? ''
-          ),
-          globalRules: oauthState.excludedError === 'ready' ? oauthState.excluded : {},
-          globalRulesKnown: oauthState.excludedError === 'ready',
-          credentialRulesShared: configurationEditor.sharedSourceReadOnly,
-          credentialPrefix: configurationEditor.state?.originalDraft?.prefix ?? '',
-        })
-      : null;
+    const modelsTargetMatches = selectedModelsTargetMatches;
     const modelRuleDiff = buildAccountModelRuleDiff(
       configurationEditor.state?.originalDraft?.excludedModelsText ?? '',
       configurationEditor.draft?.excludedModelsText ?? ''
@@ -15499,7 +15562,7 @@ export function AccountsPage() {
       {
         id: 'models',
         label: t('accounts.detail_tab_models'),
-        count: modelPreview?.rows.length || undefined,
+        count: selectedModelsTabCount,
         dirty: isModelsDirty,
         tabDomId: 'accounts-detail-tab-models',
         panelId: 'accounts-detail-tab-panel',
@@ -15604,14 +15667,15 @@ export function AccountsPage() {
           <AccountModelsTab
             key={`${selectedRow.selectionKey}:models`}
             row={selectedRow}
-            disableControls={disableControls}
+            disableControls={disableControls || modelInputsPending}
+            pendingProjection={modelInputsPending ? previousModels?.projection : undefined}
             fileName={getDisplayFileName(
               modelsTargetMatches ? modelsFileName || selectedRow.fileName : selectedRow.fileName
             )}
             fileType={
               modelsTargetMatches ? modelsFileType || selectedRow.provider : selectedRow.provider
             }
-            loading={modelsTargetMatches ? modelsLoading : true}
+            loading={modelInputsPending}
             refreshing={modelsTargetMatches ? modelsRefreshing : false}
             error={modelsTargetMatches ? modelsError : null}
             models={modelsTargetMatches ? modelsList : []}
@@ -15870,7 +15934,7 @@ export function AccountsPage() {
                     loading={configurationSaving}
                     disabled={
                       !configurationEditor.canSave ||
-                      (detailTab === 'models' && selectedRow.disabled)
+                      (detailTab === 'models' && (selectedRow.disabled || modelInputsPending))
                     }
                   >
                     {t('common.save')}
