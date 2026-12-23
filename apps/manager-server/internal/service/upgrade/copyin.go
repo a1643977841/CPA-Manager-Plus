@@ -113,6 +113,14 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
+	historyMode, err := options.effectiveHistoryMode()
+	if err != nil {
+		return Result{}, err
+	}
+	hotWindow, err := options.effectiveHotWindow()
+	if err != nil {
+		return Result{}, err
+	}
 	sourceRoot, err := resolveLegacyRoot(options.LegacyRoot)
 	if err != nil {
 		return Result{}, err
@@ -225,6 +233,11 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 				recorded.SourceFingerprintAfter != marker.SourceFingerprintAfter {
 				return Result{}, unresumable("the target database has no committed row for this copy-in; preserve the target and marker, move unexpected database members out of this data root, then run `cpamp upgrade run`", nil)
 			}
+			if code, detail, compatErr := checkBundleModeCompatibility(bundleDir, historyMode); compatErr != nil {
+				return Result{}, compatErr
+			} else if code != "" {
+				return Result{}, newUpgradeError(UpgradeErrorCode(code), detail, nil)
+			}
 			completed, err := completedResult(ctx, paths, bundleDir, recorded, result, snapshot.DB())
 			if err != nil {
 				return Result{}, err
@@ -257,6 +270,11 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 			return Result{}, copyInCandidateReadError(ctx, err)
 		}
 		if found {
+			if code, detail, compatErr := checkBundleModeCompatibility(bundleDir, historyMode); compatErr != nil {
+				return Result{}, compatErr
+			} else if code != "" {
+				return Result{}, newUpgradeError(UpgradeErrorCode(code), detail, nil)
+			}
 			completed, err := completedResult(ctx, paths, bundleDir, recorded, result, snapshot.DB())
 			if err != nil {
 				return Result{}, err
@@ -266,6 +284,15 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 			}
 			return completed, nil
 		}
+	}
+
+	if historyMode == model.UpgradeHistoryModeDeferred {
+		return copyInDeferred(ctx, options, hotWindow, sourceRoot, targetRoot, bundleDir, paths, result)
+	}
+	if code, detail, compatErr := checkBundleModeCompatibility(bundleDir, model.UpgradeHistoryModeFull); compatErr != nil {
+		return Result{}, compatErr
+	} else if code != "" {
+		return Result{}, newUpgradeError(UpgradeErrorCode(code), detail, nil)
 	}
 
 	if err := ValidateScratchDirWithBackup(options.ScratchDir, sourceRoot, targetRoot, bundleDir); err != nil {
@@ -1267,14 +1294,18 @@ func verifyCompletedMembers(ctx context.Context, paths targetPaths, bundleDir st
 		return newUpgradeError(UpgradeErrorTargetModified,
 			"the recorded copy-in names no backup manifest, so the v2 data root cannot be verified", nil)
 	}
-	manifest, digest, err := verifyRecordedBackup(ctx, bundleDir)
+	verified, err := verifyUpgradeBackup(ctx, bundleDir)
 	if err != nil {
 		return err
 	}
-	if digest != recorded.BackupManifestSHA256 {
+	if verified.ManifestSHA256 != recorded.BackupManifestSHA256 {
 		return newUpgradeError(UpgradeErrorTargetModified,
 			"the backup destination holds a different manifest than the one the copy-in recorded", nil)
 	}
+	if verified.IsThin {
+		return verifyCompletedThinMembers(ctx, paths, verified.ThinManifest)
+	}
+	manifest := verified.FullManifest
 	if err := requireTargetMember(ctx, paths.Root, manifest, "data-key", "the v2 data key does not match the backup"); err != nil {
 		return err
 	}
@@ -1323,6 +1354,11 @@ func runCheckpoint(options Options, phase string) error {
 // digest is over the published manifest bytes: it names exactly one backup
 // description, so a later step can refuse a different one.
 func ensureBackup(ctx context.Context, layout maintenancebundle.Layout, bundleDir string, lock *processlock.Lock, scratchDir string) (maintenancebundle.Manifest, string, error) {
+	if code, detail, compatErr := checkBundleModeCompatibility(bundleDir, model.UpgradeHistoryModeFull); compatErr != nil {
+		return maintenancebundle.Manifest{}, "", compatErr
+	} else if code != "" {
+		return maintenancebundle.Manifest{}, "", newUpgradeError(UpgradeErrorCode(code), detail, nil)
+	}
 	info, err := os.Lstat(bundleDir)
 	if err == nil {
 		if !info.IsDir() {
