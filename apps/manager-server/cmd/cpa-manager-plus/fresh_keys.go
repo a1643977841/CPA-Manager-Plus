@@ -25,6 +25,17 @@ import (
 
 const freshKeysGatewayAdmissionTimeout = 1500 * time.Millisecond
 
+func sameFreshAdmissionGeneration(before, after bootstrap.FreshOperation, afterErr error) bool {
+	if afterErr != nil || after.Validate() != nil || !after.Routing.Committed {
+		return false
+	}
+	beforeState := freshrouting.StateFor(before)
+	afterState := freshrouting.StateFor(after)
+	return after.Strategy.TargetGeneration == before.Strategy.TargetGeneration &&
+		afterState.Generation == beforeState.Generation &&
+		afterState.InstallationID == beforeState.InstallationID
+}
+
 type clientKeyCreateResponse struct {
 	Key           freshkeys.Key   `json:"key"`
 	CreatedSecret string          `json:"createdSecret,omitempty"`
@@ -90,8 +101,9 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 		a.initialClientKey(w, r, op, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/initial-install"))
 	case resource == "api-keys" && r.Method == http.MethodGet:
 		type gatewayAdmissionSample struct {
-			admitted bool
-			stamp    freshkeyapply.ManagedProofStamp
+			admitted        bool
+			stamp           freshkeyapply.ManagedProofStamp
+			postureMismatch *cpa.PostureMismatchError
 		}
 		var (
 			keys            []freshkeys.Key
@@ -146,8 +158,8 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 				defer admitCancel()
 				admitDone = make(chan gatewayAdmissionSample, 1)
 				go func() {
-					admitted, stamp := authority.DefaultInstallCPAAuthorityProvenStamp(admitCtx)
-					admitDone <- gatewayAdmissionSample{admitted: admitted, stamp: stamp}
+					admitted, stamp, mismatch := authority.DefaultInstallCPAAuthorityProvenDetails(admitCtx)
+					admitDone <- gatewayAdmissionSample{admitted: admitted, stamp: stamp, postureMismatch: mismatch}
 				}()
 			}
 			keys, unverified, listStamp, listErr = authority.ObservedKeyListStamped(r.Context(), targetGen)
@@ -166,6 +178,7 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			}
 		}
 		gatewayPending := true
+		var postureMismatch *cpa.PostureMismatchError
 		switch {
 		case admitDone != nil:
 			var admitSample gatewayAdmissionSample
@@ -174,28 +187,26 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			case <-admitCtx.Done():
 			}
 			admitCancel()
+			postureMismatch = admitSample.postureMismatch
 			checkCtx, checkCancel := context.WithTimeout(r.Context(), freshKeysGatewayAdmissionTimeout)
 			afterOp, afterErr := a.current(checkCtx)
 			checkCancel()
-			beforeState := freshrouting.StateFor(op)
-			afterState := freshrouting.StateFor(afterOp)
-			sameGeneration := afterErr == nil &&
-				afterOp.Validate() == nil &&
-				afterOp.Routing.Committed &&
-				afterOp.Strategy.TargetGeneration == op.Strategy.TargetGeneration &&
-				afterState.Generation == beforeState.Generation &&
-				afterState.InstallationID == beforeState.InstallationID
+			sameGeneration := sameFreshAdmissionGeneration(op, afterOp, afterErr)
+			if !sameGeneration {
+				postureMismatch = nil
+			}
 			if !unverified && sameGeneration && listStamp.Valid() {
 				if admitSample.admitted && admitSample.stamp.Matches(listStamp) {
 					gatewayPending = false
+					postureMismatch = nil
 				} else if r.Context().Err() == nil {
 					// Runtime or CPA snapshot rotated between the two parallel reads:
 					// re-probe once under a strict admission deadline and require exact stamp equality.
 					reCtx, reCancel := context.WithTimeout(r.Context(), freshKeysGatewayAdmissionTimeout)
 					reDone := make(chan gatewayAdmissionSample, 1)
 					go func() {
-						reAdmitted, reStamp := authority.DefaultInstallCPAAuthorityProvenStamp(reCtx)
-						reDone <- gatewayAdmissionSample{admitted: reAdmitted, stamp: reStamp}
+						reAdmitted, reStamp, reMismatch := authority.DefaultInstallCPAAuthorityProvenDetails(reCtx)
+						reDone <- gatewayAdmissionSample{admitted: reAdmitted, stamp: reStamp, postureMismatch: reMismatch}
 					}()
 					var reSample gatewayAdmissionSample
 					select {
@@ -203,15 +214,24 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 					case <-reCtx.Done():
 					}
 					reCancel()
-					gatewayPending = !(reSample.admitted && reSample.stamp.Matches(listStamp))
+					reCheckCtx, reCheckCancel := context.WithTimeout(r.Context(), freshKeysGatewayAdmissionTimeout)
+					afterReOp, afterReErr := a.current(reCheckCtx)
+					reCheckCancel()
+					sameAfterRe := sameFreshAdmissionGeneration(op, afterReOp, afterReErr)
+					gatewayPending = !sameAfterRe || !(reSample.admitted && reSample.stamp.Matches(listStamp))
+					if gatewayPending && sameAfterRe {
+						postureMismatch = reSample.postureMismatch
+					} else {
+						postureMismatch = nil
+					}
 				}
 			}
 		case op.Routing.Committed && freshkeyapply.ManagerOwnedStrategy(op.Strategy):
 			probeCtx, probeCancel := context.WithTimeout(r.Context(), freshKeysGatewayAdmissionTimeout)
 			probeDone := make(chan gatewayAdmissionSample, 1)
 			go func() {
-				admitted, admitStamp := a.gatewayAdmissionProvenStamp(probeCtx)
-				probeDone <- gatewayAdmissionSample{admitted: admitted, stamp: admitStamp}
+				admitted, admitStamp, mismatch := a.gatewayAdmissionProvenDetails(probeCtx)
+				probeDone <- gatewayAdmissionSample{admitted: admitted, stamp: admitStamp, postureMismatch: mismatch}
 			}()
 			var probeSample gatewayAdmissionSample
 			select {
@@ -219,7 +239,16 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			case <-probeCtx.Done():
 			}
 			probeCancel()
-			gatewayPending = !probeSample.admitted || unverified || (listStamp.Valid() && !probeSample.stamp.Matches(listStamp))
+			probeCheckCtx, probeCheckCancel := context.WithTimeout(r.Context(), freshKeysGatewayAdmissionTimeout)
+			afterProbeOp, afterProbeErr := a.current(probeCheckCtx)
+			probeCheckCancel()
+			sameAfterProbe := sameFreshAdmissionGeneration(op, afterProbeOp, afterProbeErr)
+			gatewayPending = !sameAfterProbe || !probeSample.admitted || unverified || (listStamp.Valid() && !probeSample.stamp.Matches(listStamp))
+			if gatewayPending && sameAfterProbe {
+				postureMismatch = probeSample.postureMismatch
+			} else {
+				postureMismatch = nil
+			}
 		case op.ProductComplete && op.Routing.Committed &&
 			authority != nil && authority.Profile() == freshkeyapply.ProfileExternal &&
 			authority.Targets(op, freshkeyapply.SurfaceKeyOperation):
@@ -234,7 +263,8 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			RevocationAvailable bool                                    `json:"revocationAvailable"`
 			PresenceUnverified  bool                                    `json:"presenceUnverified"`
 			ExternalUnmanaged   *freshkeyapply.ExternalUnmanagedSummary `json:"externalUnmanaged,omitempty"`
-		}{keys, gatewayPending, authority.KeyOperationsEnabled(), unverified, externalSummary})
+			PostureMismatch     *cpa.PostureMismatchError               `json:"postureMismatch,omitempty"`
+		}{keys, gatewayPending, authority.KeyOperationsEnabled(), unverified, externalSummary, postureMismatch})
 	case strings.HasPrefix(resource, "api-keys/requests/") && r.Method == http.MethodGet:
 		id := strings.TrimPrefix(resource, "api-keys/requests/")
 		key, err := a.keys.Lookup(r.Context(), id)

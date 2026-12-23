@@ -633,6 +633,158 @@ describe('Fresh client key persistence UI', () => {
     expect(view()).not.toContain(k('unavailableHelp'));
   });
 
+  it('surfaces postureMismatch warning when gatewayPending is true and keeps normal pending fallback otherwise', async () => {
+    await mount(
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          keys: [key],
+          gatewayPending: true,
+          revocationAvailable: false,
+          postureMismatch: {
+            field: 'server.port',
+            reason: 'expected 8317 but observed 9000',
+          },
+        })
+      )
+    );
+    const alert = renderer.root.findByProps({ 'data-testid': 'key-posture-mismatch' });
+    expect(alert.props.role).toBe('alert');
+    expect(readText(alert)).toContain(k('postureMismatchTitle'));
+    expect(readText(alert)).toContain(k('postureMismatchHelp'));
+    expect(readText(alert)).toContain('server.port');
+    expect(readText(alert)).toContain('expected 8317 but observed 9000');
+    expect(view()).not.toContain(k('unavailable'));
+
+    // Without postureMismatch, the standard gatewayPending banner remains unchanged.
+    await mount(
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          keys: [key],
+          gatewayPending: true,
+          revocationAvailable: false,
+        })
+      )
+    );
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+    expect(view()).toContain(k('unavailable'));
+    expect(view()).toContain(k('unavailableHelp'));
+
+    // Malformed postureMismatch is ignored safely without breaking the key workspace.
+    await mount(
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          keys: [key],
+          gatewayPending: true,
+          revocationAvailable: false,
+          postureMismatch: { field: '', reason: 'missing field' },
+        })
+      )
+    );
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+    expect(view()).toContain(key.id);
+    expect(view()).toContain(k('unavailable'));
+
+    // When gatewayPending is false, neither banner is shown even if postureMismatch is present.
+    await mount(
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          keys: [key],
+          gatewayPending: false,
+          revocationAvailable: true,
+          postureMismatch: {
+            field: 'server.port',
+            reason: 'stale mismatch',
+          },
+        })
+      )
+    );
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+    expect(view()).not.toContain(k('unavailable'));
+  });
+
+  it('clears stale postureMismatch on reloadToken rebind and keeps it absent on subsequent failure or External blocker', async () => {
+    const context = { basePath: '/console', apiBase: '/console/api/v2', revision: 1 };
+    let keyReads = 0;
+    let resolvePendingRead!: (response: Response) => void;
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const url = String(input);
+      if (url.endsWith('/api-keys')) {
+        keyReads += 1;
+        if (keyReads === 1) {
+          return Promise.resolve(
+            Response.json({
+              keys: [key],
+              gatewayPending: true,
+              revocationAvailable: false,
+              postureMismatch: {
+                field: 'server.port',
+                reason: 'expected 8317 but observed 9000',
+              },
+            })
+          );
+        }
+        if (keyReads === 2) {
+          return new Promise<Response>((resolve) => {
+            resolvePendingRead = resolve;
+          });
+        }
+        return Promise.resolve(
+          Response.json({ code: 'external_management_key_rejected' }, { status: 409 })
+        );
+      }
+      if (url.endsWith('/api-keys/usage-summary')) {
+        return Promise.resolve(
+          Response.json({
+            fromMs: 1,
+            toMs: 2,
+            coverage: { state: 'known', reason: 'observed' },
+            items: [],
+          })
+        );
+      }
+      return Promise.reject(new Error('unexpected url: ' + url));
+    });
+    const client = createPublicApiClient(() => context, fetchMock);
+    const page = (reloadToken: number) => (
+      <FreshApiKeys
+        client={client}
+        credential="admin-test-only"
+        onUnauthorized={unauthorized}
+        onCreationPending={vi.fn()}
+        reloadToken={reloadToken}
+      />
+    );
+    await act(async () => {
+      renderer = create(page(0));
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'key-posture-mismatch' })).toBeDefined();
+
+    // Immediately disappears on reloadToken rebind while the new read is still pending.
+    await act(async () => {
+      renderer.update(page(1));
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+
+    // Stays absent when the post-rebind read fails with 503.
+    await act(async () => {
+      resolvePendingRead(new Response('', { status: 503 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+
+    // Stays absent when the post-rebind read returns a typed External blocker.
+    await act(async () => {
+      renderer.update(page(2));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'external-blocker-key_rejected' })
+    ).toBeDefined();
+  });
+
   it('creates a named key atomically via POST api-keys { requestId, name } without a second PUT and validates control chars', async () => {
     const pending = vi.fn();
     const named = { ...key, name: 'Prod CLI', nameRevision: 1, runtimeState: 'effective_observed' as const };
