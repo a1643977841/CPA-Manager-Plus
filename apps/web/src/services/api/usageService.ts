@@ -1,6 +1,7 @@
 import axios, { type AxiosRequestConfig } from 'axios';
 import type { UsagePayload } from '@/features/monitoring/hooks/useUsageData';
 import type { QuotaModelScope } from '@/types';
+import { clearSwrCache } from '@/services/cache/swrCache';
 import { normalizeApiBase } from '@/utils/connection';
 import { isProxyRedirectFailure, withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
@@ -2194,17 +2195,36 @@ const parseContentDispositionFilename = (value: string): string => {
   return plainMatch?.[1]?.trim() || '';
 };
 
+const runUsageAxiosRequest = async <T>(operation: () => Promise<T>): Promise<T> => {
+  try {
+    return await operation();
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response?.status === 401) {
+      clearSwrCache();
+    }
+    throw error;
+  }
+};
+
 const usageAxios = {
   get: <T = unknown>(url: string, config?: AxiosRequestConfig) =>
-    axios.get<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config)),
+    runUsageAxiosRequest(() => axios.get<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config))),
   post: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
-    axios.post<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+    runUsageAxiosRequest(() =>
+      axios.post<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config))
+    ),
   put: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
-    axios.put<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+    runUsageAxiosRequest(() =>
+      axios.put<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config))
+    ),
   patch: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
-    axios.patch<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+    runUsageAxiosRequest(() =>
+      axios.patch<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config))
+    ),
   delete: <T = unknown>(url: string, config?: AxiosRequestConfig) =>
-    axios.delete<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config)),
+    runUsageAxiosRequest(() =>
+      axios.delete<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config))
+    ),
 };
 
 export const usageServiceApi = {

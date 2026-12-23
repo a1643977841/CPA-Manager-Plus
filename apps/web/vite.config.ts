@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 import { licenseNoticesPlugin } from './build/licenseNoticesPlugin.ts';
@@ -111,6 +111,9 @@ export default defineConfig(({ mode }) => {
           codeSplitting: false,
         },
       },
+    },
+    test: {
+      setupFiles: ['./src/test/setupSwrReset.ts'],
     },
   };
 });

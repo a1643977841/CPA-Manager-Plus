@@ -18,6 +18,7 @@ import { STORAGE_KEY_AUTH } from '@/utils/constants';
 import { obfuscatedStorage } from '@/services/storage/secureStorage';
 import { apiClient } from '@/services/api/client';
 import { usageServiceApi } from '@/services/api/usageService';
+import { clearSwrCache } from '@/services/cache/swrCache';
 import { useConfigStore } from './useConfigStore';
 import { useModelsStore } from './useModelsStore';
 import { useQuotaStore } from './useQuotaStore';
@@ -131,6 +132,7 @@ export const useAuthStore = create<AuthStoreState>()(
             const fallbackBase = normalizeApiBase(
               options?.expectedPanelBase || detectApiBaseFromLocation()
             );
+            clearSwrCache();
             set({
               apiBase: fallbackBase,
               managementKey: '',
@@ -218,6 +220,7 @@ export const useAuthStore = create<AuthStoreState>()(
             serverBuildDate: null,
           });
           useModelsStore.getState().clearCache();
+          clearSwrCache();
 
 
           if (!isValidHeaderCredentialValue(managementKey)) {
@@ -277,6 +280,7 @@ export const useAuthStore = create<AuthStoreState>()(
         restoreSessionPromise = null;
         useConfigStore.getState().clearCache();
         useModelsStore.getState().clearCache();
+        clearSwrCache();
         useQuotaStore.getState().clearQuotaCache();
         useUsageServiceStore.getState().clearUsageServiceConfig();
         apiClient.setConfig({ apiBase: '', managementKey: '' });
@@ -324,6 +328,7 @@ export const useAuthStore = create<AuthStoreState>()(
 
           return true;
         } catch {
+          clearSwrCache();
           set({
             isAuthenticated: false,
             connectionStatus: 'error',
