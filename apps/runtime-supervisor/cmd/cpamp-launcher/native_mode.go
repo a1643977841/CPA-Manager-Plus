@@ -441,6 +441,13 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 			return rollbackPreSupervision(FailureCodeManagerStartupFailed, err, ctrlSrv)
 		}
 	}
+	if err := configureBackfillReader(ctx, &supCfg); err != nil {
+		stopProvenanceLoop()
+		removeNativeChildStateFiles(paths.RunDir)
+		_ = os.Remove(filepath.Join(paths.RunDir, "launcher.drain"))
+		_ = os.Remove(paths.PIDFile)
+		return rollbackPreSupervision(FailureCodeManagerStartupFailed, err, ctrlSrv)
+	}
 	tr, err := RunSupervisorWithSlotTransition(ctx, supCfg)
 	stopProvenanceLoop()
 	stop()
