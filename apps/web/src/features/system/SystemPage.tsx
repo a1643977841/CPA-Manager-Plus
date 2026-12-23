@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { LocalizedText } from '@/i18n/localizedText';
 import { configurationText } from '@/i18n/configurationWorkspace';
 import { Link } from 'react-router-dom';
+import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import {
@@ -92,6 +93,7 @@ function SystemPageContent({
   hasUnsavedChanges = false,
   workspace,
 }: SystemPageProps) {
+  const { refresh: refreshMaintenance } = useDatabaseMaintenance();
   const { t } = useTranslation();
   const { showNotification, showConfirmation } = useNotificationStore();
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
@@ -365,8 +367,9 @@ function SystemPageContent({
 
   const handleHeaderRefreshDatabaseStatus = useCallback(async () => {
     invalidateSwr('runtime-usage-status', databaseScopeKey);
-    await refreshDatabaseStatus();
-  }, [databaseScopeKey, refreshDatabaseStatus]);
+    const [, scopedStatus] = await Promise.all([refreshDatabaseStatus(), refreshMaintenance()]);
+    if (scopedStatus === null) throw new Error(t('usage_service_errors.request_failed'));
+  }, [databaseScopeKey, refreshDatabaseStatus, refreshMaintenance, t]);
 
   const handleClearLoginStorage = () => {
     if (logoutDisabled) return;

@@ -43,6 +43,17 @@ beforeEach(() => {
 });
 
 describe('DatabaseMaintenanceBanner', () => {
+  it('stacks backfill with maintenance and hides completed backfill', () => {
+    const backfill = { status: 'running' as const, totalEvents: 1000, hotCopiedEvents: 100, copiedEvents: 311, skippedDuplicates: 0, percent: 31.1, hotCutoffTimestampMs: 1, updatedAtMs: 1, canRemoveSourceMount: false };
+    mocks.status = { ...degradedStatus(), historicalBackfill: backfill };
+    const markup = renderToStaticMarkup(<DatabaseMaintenanceBanner />);
+    expect(markup).toContain('database_maintenance.title');
+    expect(markup).toContain('database_maintenance.backfill_title');
+    expect(markup).toContain('aria-valuenow="31.1"');
+    mocks.status = { historicalBackfill: { ...backfill, status: 'completed' } };
+    expect(renderToStaticMarkup(<DatabaseMaintenanceBanner />)).toBe('');
+  });
+
   it('renders a warning, formatted counts, offline steps, and the data-safety message', () => {
     mocks.status = degradedStatus();
 
