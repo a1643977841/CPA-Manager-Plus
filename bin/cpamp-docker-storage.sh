@@ -117,6 +117,300 @@ ensure_image_available() {
   fi
 }
 
+parse_upgrade_status_backfill() {
+  local json="$1" parsed=''
+  backfill_present=0; backfill_status=''; backfill_can_remove=0
+  [ -n "$json" ] || fail 'Empty upgrade status JSON output'
+  parsed="$(LC_ALL=C awk '
+  BEGIN {
+    for (i = 1; i <= 255; i++) ord[sprintf("%c", i)] = i
+    for (i = 1; i <= 31; i++) ctrl[sprintf("%c", i)] = 1
+  }
+  function valid_utf8(s, len,   i, b1, b2, b3, b4) {
+    i = 1
+    while (i <= len) {
+      b1 = ord[substr(s, i, 1)]
+      if (b1 == 0) return 0
+      if (b1 <= 127) { i++; continue }
+      if (b1 >= 194 && b1 <= 223) {
+        if (i + 1 > len) return 0
+        b2 = ord[substr(s, i + 1, 1)]
+        if (b2 < 128 || b2 > 191) return 0
+        i += 2; continue
+      }
+      if (b1 >= 224 && b1 <= 239) {
+        if (i + 2 > len) return 0
+        b2 = ord[substr(s, i + 1, 1)]
+        b3 = ord[substr(s, i + 2, 1)]
+        if (b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191) return 0
+        if (b1 == 224 && b2 < 160) return 0
+        if (b1 == 237 && b2 >= 160) return 0
+        i += 3; continue
+      }
+      if (b1 >= 240 && b1 <= 244) {
+        if (i + 3 > len) return 0
+        b2 = ord[substr(s, i + 1, 1)]
+        b3 = ord[substr(s, i + 2, 1)]
+        b4 = ord[substr(s, i + 3, 1)]
+        if (b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 || b4 < 128 || b4 > 191) return 0
+        if (b1 == 240 && b2 < 144) return 0
+        if (b1 == 244 && b2 > 143) return 0
+        i += 4; continue
+      }
+      return 0
+    }
+    return 1
+  }
+  function skip_ws(p,   c) {
+    while (p <= n) {
+      c = substr(buf, p, 1)
+      if (c == " " || c == "\t" || c == "\r" || c == "\n") p++
+      else break
+    }
+    return p
+  }
+  function hex_val(h,   i, d, v) {
+    v = 0
+    h = tolower(h)
+    for (i = 1; i <= 4; i++) {
+      d = index("0123456789abcdef", substr(h, i, 1)) - 1
+      if (d < 0) return -1
+      v = v * 16 + d
+    }
+    return v
+  }
+  function read_str(p,   c, out, hex, code) {
+    if (substr(buf, p, 1) != "\"") return -1
+    p++
+    out = ""
+    while (p <= n) {
+      c = substr(buf, p, 1)
+      if (c == "\"") { tok = out; return p + 1 }
+      if (c in ctrl) return -1
+      if (c == "\\") {
+        p++
+        if (p > n) return -1
+        c = substr(buf, p, 1)
+        if (c == "\"") out = out "\""
+        else if (c == "\\") out = out "\\"
+        else if (c == "/") out = out "/"
+        else if (c == "b") out = out "\b"
+        else if (c == "f") out = out "\f"
+        else if (c == "n") out = out "\n"
+        else if (c == "r") out = out "\r"
+        else if (c == "t") out = out "\t"
+        else if (c == "u") {
+          if (p + 4 > n) return -1
+          hex = substr(buf, p + 1, 4)
+          if (length(hex) != 4 || hex !~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$/) return -1
+          code = hex_val(hex)
+          if (code < 0) return -1
+          if (code >= 32 && code <= 126) out = out sprintf("%c", code)
+          else if (code == 8) out = out "\b"
+          else if (code == 9) out = out "\t"
+          else if (code == 10) out = out "\n"
+          else if (code == 12) out = out "\f"
+          else if (code == 13) out = out "\r"
+          else out = out "\\u" hex
+          p += 4
+        } else {
+          return -1
+        }
+        p++
+        continue
+      }
+      out = out c
+      p++
+    }
+    return -1
+  }
+  function read_prim(p,   c, start) {
+    start = p
+    while (p <= n) {
+      c = substr(buf, p, 1)
+      if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+      p++
+    }
+    if (p == start) return -1
+    tok = substr(buf, start, p - start)
+    if (tok == "true" || tok == "false" || tok == "null") return p
+    if (tok ~ /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) return p
+    return -1
+  }
+  function skip_arr(p, depth,   c) {
+    if (depth > 256 || substr(buf, p, 1) != "[") return -1
+    p = skip_ws(p + 1)
+    if (p > n) return -1
+    if (substr(buf, p, 1) == "]") return p + 1
+    while (1) {
+      p = skip_val(p, depth)
+      if (p < 0) return -1
+      p = skip_ws(p)
+      if (p > n) return -1
+      c = substr(buf, p, 1)
+      if (c == ",") { p = skip_ws(p + 1); continue }
+      if (c == "]") return p + 1
+      return -1
+    }
+  }
+  function skip_obj(p, depth,   c) {
+    if (depth > 256 || substr(buf, p, 1) != "{") return -1
+    p = skip_ws(p + 1)
+    if (p > n) return -1
+    if (substr(buf, p, 1) == "}") return p + 1
+    while (1) {
+      p = skip_ws(p)
+      p = read_str(p); if (p < 0) return -1
+      p = skip_ws(p)
+      if (substr(buf, p, 1) != ":") return -1
+      p = skip_ws(p + 1)
+      p = skip_val(p, depth); if (p < 0) return -1
+      p = skip_ws(p)
+      if (p > n) return -1
+      c = substr(buf, p, 1)
+      if (c == ",") { p = skip_ws(p + 1); continue }
+      if (c == "}") return p + 1
+      return -1
+    }
+  }
+  function skip_val(p, depth,   c) {
+    p = skip_ws(p)
+    if (p > n) return -1
+    c = substr(buf, p, 1)
+    if (c == "\"") return read_str(p)
+    if (c == "{") return skip_obj(p, depth + 1)
+    if (c == "[") return skip_arr(p, depth + 1)
+    return read_prim(p)
+  }
+  { buf = buf $0 "\n" }
+  END {
+    n = length(buf)
+    if (!valid_utf8(buf, n)) exit 2
+    p = skip_ws(1)
+    if (substr(buf, p, 1) != "{") exit 2
+    p = skip_ws(p + 1)
+    bf_present = 0; bf_status = ""; bf_can = 0; seen_bf = 0; seen_status = 0; seen_can = 0
+    if (substr(buf, p, 1) == "}") { p = skip_ws(p + 1) }
+    else {
+      while (1) {
+        p = skip_ws(p)
+        p = read_str(p); if (p < 0) exit 2
+        k = tok
+        p = skip_ws(p)
+        if (substr(buf, p, 1) != ":") exit 2
+        p = skip_ws(p + 1)
+        if (k == "historicalBackfill") {
+          if (seen_bf) exit 2
+          seen_bf = 1
+          if (substr(buf, p, 1) == "{") {
+            bf_present = 1
+            seen_status = 0; seen_can = 0
+            p = skip_ws(p + 1)
+            if (substr(buf, p, 1) == "}") { p++ }
+            else {
+              while (1) {
+                p = skip_ws(p)
+                p = read_str(p); if (p < 0) exit 2
+                sk = tok
+                p = skip_ws(p)
+                if (substr(buf, p, 1) != ":") exit 2
+                p = skip_ws(p + 1)
+                if (sk == "status") {
+                  if (seen_status) exit 2
+                  seen_status = 1
+                  p = read_str(p); if (p < 0) exit 2
+                  bf_status = tok
+                } else if (sk == "canRemoveSourceMount") {
+                  if (seen_can) exit 2
+                  seen_can = 1
+                  p = read_prim(p); if (p < 0) exit 2
+                  if (tok == "true") bf_can = 1
+                  else if (tok == "false") bf_can = 0
+                  else exit 2
+                } else {
+                  p = skip_val(p, 1); if (p < 0) exit 2
+                }
+                p = skip_ws(p)
+                c = substr(buf, p, 1)
+                if (c == ",") { p++; continue }
+                if (c == "}") { p++; break }
+                exit 2
+              }
+            }
+          } else {
+            bf_present = 0
+            p = read_prim(p); if (p < 0 || tok != "null") exit 2
+          }
+        } else {
+          p = skip_val(p, 1); if (p < 0) exit 2
+        }
+        p = skip_ws(p)
+        c = substr(buf, p, 1)
+        if (c == ",") { p++; continue }
+        if (c == "}") { p++; break }
+        exit 2
+      }
+      p = skip_ws(p)
+    }
+    if (p <= n) exit 2
+    if (bf_present) {
+      if (bf_status !~ /^(pending|running|paused|verifying|completed|failed)$/) exit 3
+      if (!seen_can) bf_can = 0
+      if (bf_status != "completed") bf_can = 0
+    } else {
+      bf_status = ""
+      bf_can = 0
+    }
+    printf "%d|%s|%d\n", bf_present, bf_status, bf_can
+  }' <<< "$json")" || fail 'Failed to parse upgrade status JSON historicalBackfill state'
+  IFS='|' read -r backfill_present backfill_status backfill_can_remove <<< "$parsed"
+  case "$backfill_present" in 0|1) ;; *) fail 'Invalid parsed backfill presence flag' ;; esac
+  case "$backfill_can_remove" in 0|1) ;; *) fail 'Invalid parsed backfill detach readiness flag' ;; esac
+}
+
+check_deferred_backfill_gate() {
+  local container_id="$1" container_running="$2" data_volume="$3" target_image="$4"
+  local status_json='' status_err='' status_rc=0 diag_err_file=''
+  diag_err_file="$(mktemp)" || diag_err_file=''
+  if [ -n "$container_id" ] && [ "$container_running" = true ]; then
+    if [ -n "$diag_err_file" ]; then
+      status_json="$(docker exec --user 10002:10002 "$container_id" /bin/sh -ceu 'if [ ! -e /data/usage.sqlite ] && [ ! -L /data/usage.sqlite ]; then printf "%s\n" "{\"recorded\":false}"; exit 0; fi; exec /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite' 2>"$diag_err_file")" || status_rc=$?
+      status_err="$(cat "$diag_err_file" 2>/dev/null || true)"
+      rm -f "$diag_err_file"
+    else
+      status_json="$(docker exec --user 10002:10002 "$container_id" /bin/sh -ceu 'if [ ! -e /data/usage.sqlite ] && [ ! -L /data/usage.sqlite ]; then printf "%s\n" "{\"recorded\":false}"; exit 0; fi; exec /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite' 2>&1)" || status_rc=$?
+      status_err="$status_json"
+    fi
+    if [ "$status_rc" -ne 0 ]; then
+      fail "Failed to inspect deferred historical backfill status on running container $container_id (exit $status_rc)${status_err:+: $status_err}"
+    fi
+  else
+    if [ -n "$diag_err_file" ]; then
+      status_json="$(docker run --rm --network none --user 0:0 \
+        --mount "type=volume,src=$data_volume,dst=/src-data,readonly" \
+        --entrypoint /bin/sh "$target_image" \
+        -ceu 'if [ ! -e /src-data/usage.sqlite ] && [ ! -L /src-data/usage.sqlite ]; then printf "%s\n" "{\"recorded\":false}"; exit 0; fi; exec /usr/local/bin/cpamp upgrade status --json --db-path /src-data/usage.sqlite' 2>"$diag_err_file")" || status_rc=$?
+      status_err="$(cat "$diag_err_file" 2>/dev/null || true)"
+      rm -f "$diag_err_file"
+    else
+      status_json="$(docker run --rm --network none --user 0:0 \
+        --mount "type=volume,src=$data_volume,dst=/src-data,readonly" \
+        --entrypoint /bin/sh "$target_image" \
+        -ceu 'if [ ! -e /src-data/usage.sqlite ] && [ ! -L /src-data/usage.sqlite ]; then printf "%s\n" "{\"recorded\":false}"; exit 0; fi; exec /usr/local/bin/cpamp upgrade status --json --db-path /src-data/usage.sqlite' 2>&1)" || status_rc=$?
+      status_err="$status_json"
+    fi
+    if [ "$status_rc" -ne 0 ]; then
+      fail "Failed to inspect deferred historical backfill status in volume $data_volume (exit $status_rc)${status_err:+: $status_err}"
+    fi
+  fi
+  parse_upgrade_status_backfill "$status_json"
+  if [ "$backfill_present" = 1 ]; then
+    if [ "$backfill_status" != completed ] || [ "$backfill_can_remove" != 1 ]; then
+      fail "Refusing storage migration while deferred historical backfill is incomplete (status=${backfill_status:-unknown}, canRemoveSourceMount=${backfill_can_remove:-0}); wait for backfill completion before migrating storage"
+    fi
+  fi
+}
+
 parse_storage_id_from_json() {
   local json="$1"
   if [[ "$json" =~ \"storageId\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
@@ -475,6 +769,7 @@ cmd_migrate() {
   fi
   ensure_image_available "$target_image" "$pull_image"
   run_storage_check "$target_image" "$target_data_dir" 1 0 '' || fail "$storage_check_error"
+  check_deferred_backfill_gate "$container_id" "$container_running" "$data_volume" "$target_image"
 
   if [ -n "$runtime_volume" ]; then
     docker run --rm --network none --user 0:0 \

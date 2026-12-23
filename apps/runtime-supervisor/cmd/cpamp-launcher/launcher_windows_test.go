@@ -537,3 +537,31 @@ func envSliceToMapForTest(env []string) map[string]string {
 	}
 	return out
 }
+
+func TestBuildWindowsManagerEnvStripsBackfillVars(t *testing.T) {
+	cfg := windowsSupervisorConfig{
+		Paths: nativePathsAndAddrs{
+			HomeDir:            `C:\cpamp`,
+			DataDir:            `C:\cpamp\data`,
+			ManagerAddr:        DefaultManagerAddr,
+			RuntimeAddr:        DefaultRuntimeAddr,
+			RuntimeCPAAddr:     DefaultRuntimeCPAAddr,
+			IngressControlAddr: DefaultIngressAdminAddr,
+			IngressPublicAddr:  DefaultIngressPublicAddr,
+			TokenFile:          `C:\cpamp\run\runtime-token`,
+		},
+		EnvMap: map[string]string{
+			"PATH":                                `C:\Windows\System32`,
+			"CPAMP_BACKFILL_READER_SOCKET":        "/run/cpamp-backfill/reader.sock",
+			"CPAMP_BACKFILL_SOURCE_PATH":          "/upgrade/source/legacy.db",
+			"CPAMP_BACKFILL_ALLOWED_SOURCE_ROOT":  "/upgrade/source",
+			"cpamp_backfill_manager_uid":          "10002",
+		},
+	}
+	envMap := envSliceToMapForTest(buildWindowsManagerEnv(cfg))
+	for k := range envMap {
+		if strings.HasPrefix(strings.ToUpper(k), "CPAMP_BACKFILL_") {
+			t.Fatalf("Windows Manager env leaked backfill variable %s=%q", k, envMap[k])
+		}
+	}
+}

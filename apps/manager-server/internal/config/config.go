@@ -54,6 +54,7 @@ type Config struct {
 	RuntimeDataDir                     string
 	RuntimeJournalPath                 string
 	PublicOrigin                       string
+	BackfillReaderSocket               string
 	CollectorMode                      string
 	Queue                              string
 	PopSide                            string
@@ -223,6 +224,7 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 		RuntimeDataDir:               resolveRuntimeEnvPath(os.Getenv("CPAMP_RUNTIME_DATA_DIR")),
 		RuntimeJournalPath:           resolveRuntimeEnvPath(os.Getenv("CPAMP_RUNTIME_JOURNAL_PATH")),
 		PublicOrigin:                 strings.TrimSpace(os.Getenv("CPAMP_PUBLIC_ORIGIN")),
+		BackfillReaderSocket:         strings.TrimSpace(os.Getenv("CPAMP_BACKFILL_READER_SOCKET")),
 		CollectorMode:                normalizeCollectorMode(env("USAGE_COLLECTOR_MODE", stringFallback(cfgFile.CollectorMode, "auto"))),
 		Queue:                        env("USAGE_RESP_QUEUE", stringFallback(cfgFile.Queue, "usage")),
 		PopSide:                      env("USAGE_RESP_POP_SIDE", stringFallback(cfgFile.PopSide, "right")),

@@ -995,3 +995,35 @@ func TestLoadDataDirEnvPrecedence(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadBackfillReaderSocketFromEnv(t *testing.T) {
+	configDir := t.TempDir()
+	configPath := filepath.Join(configDir, "config.json")
+	if err := os.WriteFile(configPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	t.Run("unset leaves BackfillReaderSocket empty", func(t *testing.T) {
+		t.Setenv("CPAMP_CONFIG", configPath)
+		t.Setenv("CPAMP_BACKFILL_READER_SOCKET", "")
+		cfg, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault: %v", err)
+		}
+		if cfg.BackfillReaderSocket != "" {
+			t.Fatalf("BackfillReaderSocket = %q, want empty", cfg.BackfillReaderSocket)
+		}
+	})
+
+	t.Run("trims CPAMP_BACKFILL_READER_SOCKET", func(t *testing.T) {
+		t.Setenv("CPAMP_CONFIG", configPath)
+		t.Setenv("CPAMP_BACKFILL_READER_SOCKET", "  /run/cpamp-backfill/reader.sock  ")
+		cfg, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault: %v", err)
+		}
+		if cfg.BackfillReaderSocket != "/run/cpamp-backfill/reader.sock" {
+			t.Fatalf("BackfillReaderSocket = %q, want /run/cpamp-backfill/reader.sock", cfg.BackfillReaderSocket)
+		}
+	})
+}
