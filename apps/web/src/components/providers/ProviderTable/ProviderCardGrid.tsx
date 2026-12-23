@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
+import { WorkspaceCardsSkeleton } from '@/components/ui/Skeleton';
 import {
   IconBinary,
   IconCheck,
@@ -265,7 +266,14 @@ export function ProviderCardGrid({
   const resolvedToggleDisabled = toggleDisabled ?? actionsDisabled;
 
   if (loading && rows.length === 0) {
-    return <div className="hint">{t('common.loading')}</div>;
+    return (
+      <WorkspaceCardsSkeleton
+        count={6}
+        columns={3}
+        testId="providers-cards-skeleton"
+        label={t('common.loading')}
+      />
+    );
   }
 
   if (rows.length === 0) {

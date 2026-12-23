@@ -9,6 +9,11 @@
   color: var(--text-primary);
 }
 
+.paginationFooterSlot {
+  min-height: 57px;
+  box-sizing: border-box;
+}
+
 .leadingRow {
   display: flex;
   flex-wrap: wrap;

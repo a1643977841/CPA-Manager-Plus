@@ -43,6 +43,16 @@ test('bin/native/cpampctl.ps1 contains v2 mode, DataDir initialization, strong P
   assert.match(content, /migrate-from-v1-state\.json/);
   assert.match(content, /'upgrade',\s*'preflight'/);
   assert.match(content, /'upgrade',\s*'verify'/);
+  assert.match(content, /'--from-cpa-version'/);
+  assert.match(content, /'--cpa-version'/);
+  assert.match(content, /--from-cpa-version \/ --cpa-version is not supported/);
+  assert.match(content, /'--from-cpa-service'/);
+  assert.match(content, /--from-cpa-service is not supported/);
+  assert.match(content, /'--http-addr'/);
+  assert.match(content, /--http-addr is not supported/);
+  assert.match(content, /\$hasFromCpaVersion\s*=\s*\$true/);
+  assert.match(content, /\$hasFromCpaService\s*=\s*\$true/);
+  assert.match(content, /\$hasHttpAddr\s*=\s*\$true/);
 });
 
 test('macOS cpampctl.sh resolves bin/cpamp-launcher, starts/stops non-root, and generates valid LaunchAgent plist', { skip: process.platform !== 'darwin' }, () => {

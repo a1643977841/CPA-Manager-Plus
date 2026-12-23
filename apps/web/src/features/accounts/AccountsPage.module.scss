@@ -1523,14 +1523,33 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  min-height: 44px;
 }
 
 .accountCardEvidence {
+  position: relative;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-direction: column;
   gap: 6px;
+  min-height: 44px;
+
+  .accountHistoryGrid {
+    height: 44px;
+    min-height: 44px;
+  }
+}
+
+@include desktop {
+  .accountCardEvidence .accountHistoryFootnote {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    text-align: center;
+  }
 }
 
 .accountCardDetailTrigger {
@@ -1576,6 +1595,7 @@
   .accountHistoryGrid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 6px;
+    min-height: 48px;
   }
 
   .accountHistoryMetric {

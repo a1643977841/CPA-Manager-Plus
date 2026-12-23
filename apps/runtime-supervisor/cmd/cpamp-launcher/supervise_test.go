@@ -368,6 +368,7 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 	if mgrEnv["HTTP_ADDR"] != "127.0.0.1:18319" ||
 		mgrEnv["CPAMP_RUNTIME_URL"] != "http://127.0.0.1:9081" ||
 		mgrEnv["CPAMP_RUNTIME_TOKEN_FILE"] != "/data/runtime-secret/token" ||
+		mgrEnv["CPAMP_GATEWAY_URL"] != "http://127.0.0.1:8317" ||
 		mgrEnv["CPAMP_INGRESS_CONTROL_URL"] != "http://127.0.0.1:9082" ||
 		mgrEnv["CPAMP_INGRESS_PUBLIC_URL"] != "http://127.0.0.1:18317" ||
 		mgrEnv["EXAMPLE_PASSTHROUGH"] != "1" ||

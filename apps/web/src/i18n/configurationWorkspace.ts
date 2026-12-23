@@ -1188,10 +1188,10 @@ const messages = {
   modeSource: ['YAML Source', '源码编辑', '原始碼編輯', 'YAML-код'],
   modeSwitchAria: ['Configuration editor mode', '配置编辑模式', '設定編輯模式', 'Режим редактирования'],
   sourceNoticeScope: [
-    'Source mode exposes non-secret gateway settings and unadapted upstream CPA fields. Protected control-plane sections (management, access, api-keys, plugins, server.port, oauth.auth-dir) are stripped and cannot be overwritten here.',
-    '源码模式展示非敏感网关配置以及 CPA 新增但尚未适配可视化表单的前瞻配置项；management、access、api-keys、plugins、server.port、oauth.auth-dir 等受控安全分区已屏蔽保护。',
-    '原始碼模式展示非敏感閘道設定以及 CPA 新增但尚未適配視覺化表單的前瞻設定項；management、access、api-keys、plugins、server.port、oauth.auth-dir 等受控安全分區已遮罩保護。',
-    'Режим исходного кода показывает несекретные настройки шлюза и новые поля CPA до их адаптации в интерфейсе. Защищённые разделы (management, access, api-keys, plugins, server.port, oauth.auth-dir) скрыты.',
+    'Source mode exposes non-secret gateway settings (including server.kv-store tuning, observability, models, credentials, non-path plugins settings) and unadapted upstream CPA fields. Core control-plane, path, and secret boundaries (config-version, management, access, api-keys, server.host/port/tls, server.kv-store.path, oauth.auth-dir, plugins.enabled, plugins.dir, plugins.store-auth) are stripped and cannot be overwritten here.',
+    '源码模式展示非敏感网关配置（含 server.kv-store 调优、observability、models、credentials、非路径类 plugins 配置）以及 CPA 新增但尚未适配可视化表单的前瞻配置项；config-version、management、access、api-keys、server.host/port/tls、server.kv-store.path、oauth.auth-dir、plugins.enabled、plugins.dir、plugins.store-auth 等核心控制面、路径与敏感边界已屏蔽保护。',
+    '原始碼模式展示非敏感閘道設定（含 server.kv-store 調校、observability、models、credentials、非路徑類 plugins 設定）以及 CPA 新增但尚未適配視覺化表單的前瞻設定項；config-version、management、access、api-keys、server.host/port/tls、server.kv-store.path、oauth.auth-dir、plugins.enabled、plugins.dir、plugins.store-auth 等核心控制面、路徑與敏感邊界已遮罩保護。',
+    'Режим исходного кода показывает несекретные настройки шлюза (включая параметры server.kv-store, observability, models, credentials и непутевые настройки plugins) и новые поля CPA до их адаптации в форме. Ключевые границы управления, путей и секретов (config-version, management, access, api-keys, server.host/port/tls, server.kv-store.path, oauth.auth-dir, plugins.enabled, plugins.dir, plugins.store-auth) скрыты и защищены от перезаписи.',
   ],
   sourcePrivateReadOnly: [
     'Private mode fixes writable fields to the 6 basic scalars; YAML source is read-only here.',
@@ -1223,6 +1223,12 @@ const messages = {
   ],
   sourceInvalidYaml: ['Invalid YAML syntax or structure:', 'YAML 语法或结构不合法：', 'YAML 語法或結構不合法：', 'Некорректный синтаксис или структура YAML:'],
   sourceProtectedPath: ['Protected path cannot be modified in source mode:', '禁止在源码模式修改受控安全路径：', '禁止在原始碼模式修改受控安全路徑：', 'Защищённый путь нельзя изменять в режиме кода:'],
+  sourcePluginsManagedOnly: [
+    'Editing plugins settings in source mode requires a managed CPA installation. Nothing was written.',
+    '在源码模式修改 plugins 配置需要托管 CPA 安装模式，未写入任何内容。',
+    '在原始碼模式修改 plugins 設定需要託管 CPA 安裝模式，未寫入任何內容。',
+    'Изменение настроек plugins в режиме кода требует управляемой установки CPA. Ничего не записано.',
+  ],
   sourceNoChanges: ['No semantic configuration changes to save.', '当前源码与服务器配置语义完全一致，无需保存。', '目前原始碼與伺服器設定語意完全一致，無需儲存。', 'Семантических изменений для сохранения нет.'],
   sourcePlaceholder: ['# Scoped gateway YAML configuration', '# 网关配置源码（受控 YAML 视图）', '# 閘道設定原始碼（受控 YAML 檢視）', '# Конфигурация шлюза YAML'],
   sourceLoading: ['Loading YAML editor...', '正在加载源码编辑器…', '正在載入原始碼編輯器…', 'Загрузка редактора YAML...'],

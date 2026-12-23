@@ -8,7 +8,6 @@ import {
   useState,
   type ChangeEvent,
 } from 'react';
-import { createPortal } from 'react-dom';
 import { useLocation, useNavigate } from 'react-router-dom';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
@@ -74,9 +73,10 @@ import {
 } from '@/components/usage/timeRangePresets';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
+import { useIsRouteActive } from '@/router/routeActivity';
 import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
+import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import {
   MonitoringStatusHeader,
   MonitoringStatusSummary,
@@ -273,6 +273,21 @@ const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringU
   return overridden;
 };
 
+const parseMonitoringDrilldownFilters = (search: string) => {
+  const params = new URLSearchParams(search);
+  const minLatencyMs = Number(params.get('min_latency_ms'));
+  return {
+    authFile: params.get('auth_file')?.trim() || '',
+    authIndex: params.get('auth_index')?.trim() || '',
+    clientCategory: params.get('client_category')?.trim() || '',
+    failCode: params.get('fail_code')?.trim() || '',
+    projectId: params.get('project_id')?.trim() || '',
+    requestType: params.get('request_type')?.trim() || '',
+    minLatencyMs: Number.isFinite(minLatencyMs) && minLatencyMs > 0 ? minLatencyMs : undefined,
+    cacheStatus: params.get('cache_status')?.trim() || '',
+  };
+};
+
 export function MonitoringCenterPage() {
   const { t, i18n } = useTranslation();
   const { status: managerStatus } = useDatabaseMaintenance();
@@ -303,10 +318,12 @@ export function MonitoringCenterPage() {
       }),
     [apiBase, managementKey, requestMonitoringAvailability.serviceBase]
   );
+  const isRouteActive = useIsRouteActive();
   const pageTransitionLayer = usePageTransitionLayer();
-  const isCurrentLayer = pageTransitionLayer
-    ? (pageTransitionLayer.isCurrentLayer ?? pageTransitionLayer.status === 'current')
-    : true;
+  const isCurrentLayer =
+    (pageTransitionLayer
+      ? (pageTransitionLayer.isCurrentLayer ?? pageTransitionLayer.status === 'current')
+      : true) && isRouteActive;
   const initialAccountOverviewUiState = useRef(readAccountOverviewUiState());
   const persistedUiStateBaselineRef = useRef<MonitoringCenterUiState>(readMonitoringCenterUiState());
   const urlOverriddenFieldsRef = useRef<Set<PersistedMonitoringUiField>>(
@@ -316,21 +333,9 @@ export function MonitoringCenterPage() {
   const initialMonitoringCenterUiState = useRef(
     buildMonitoringInitialStateFromQuery(location.search, persistedUiStateBaselineRef.current)
   );
+  const lastAppliedSearchRef = useRef(location.search);
   const initialMonitoringDrilldownFilters = useRef(
-    (() => {
-      const params = new URLSearchParams(location.search);
-      const minLatencyMs = Number(params.get('min_latency_ms'));
-      return {
-        authFile: params.get('auth_file')?.trim() || '',
-        authIndex: params.get('auth_index')?.trim() || '',
-        clientCategory: params.get('client_category')?.trim() || '',
-        failCode: params.get('fail_code')?.trim() || '',
-        projectId: params.get('project_id')?.trim() || '',
-        requestType: params.get('request_type')?.trim() || '',
-        minLatencyMs: Number.isFinite(minLatencyMs) && minLatencyMs > 0 ? minLatencyMs : undefined,
-        cacheStatus: params.get('cache_status')?.trim() || '',
-      };
-    })()
+    parseMonitoringDrilldownFilters(location.search)
   );
   const [timeRange, setTimeRange] = useState<MonitoringTimeRange>(
     initialMonitoringCenterUiState.current.timeRange
@@ -564,10 +569,9 @@ export function MonitoringCenterPage() {
       }
       if (!changed) return;
       const nextQuery = params.toString();
-      navigate(
-        { pathname: location.pathname, search: nextQuery ? `?${nextQuery}` : '' },
-        { replace: true }
-      );
+      const nextSearch = nextQuery ? `?${nextQuery}` : '';
+      lastAppliedSearchRef.current = nextSearch;
+      navigate({ pathname: location.pathname, search: nextSearch }, { replace: true });
     },
     [location.pathname, location.search, navigate]
   );
@@ -575,6 +579,51 @@ export function MonitoringCenterPage() {
   const stripApiKeyIdQueryParam = useCallback(() => {
     stripQueryParams('apiKeyId');
   }, [stripQueryParams]);
+
+  const applyMonitoringUrlState = useCallback((search: string) => {
+    const nextUiState = buildMonitoringInitialStateFromQuery(
+      search,
+      persistedUiStateBaselineRef.current
+    );
+    const nextDrilldown = parseMonitoringDrilldownFilters(search);
+    urlOverriddenFieldsRef.current = resolveMonitoringUrlOverrides(search);
+    hasUserMutatedMonitoringUiRef.current = false;
+    focusSnapshotRef.current = null;
+    setFocusedAccountId(null);
+    setTimeRange(nextUiState.timeRange);
+    setCustomStartInput(
+      nextUiState.customStartInput || formatDateTimeLocalInput(getLocalDayStartMs(Date.now()))
+    );
+    setCustomEndInput(nextUiState.customEndInput || formatDateTimeLocalInput(Date.now()));
+    setSearchInput(nextUiState.searchInput);
+    setSelectedAccount(nextUiState.selectedAccount);
+    setSelectedProvider(nextUiState.selectedProvider);
+    setSelectedModel(nextUiState.selectedModel);
+    setSelectedChannel(nextUiState.selectedChannel);
+    setAppliedApiKeyId('');
+    setScopedApiKeySelection(null);
+    setSelectedApiKeyHash(nextUiState.selectedApiKeyHash);
+    setSelectedHeaderTraceId(nextUiState.selectedHeaderTraceId);
+    setSelectedStatus(nextUiState.selectedStatus);
+    setActiveDataTab(nextUiState.activeDataTab);
+    setDrilldownAuthFile(nextDrilldown.authFile);
+    setDrilldownAuthIndex(nextDrilldown.authIndex);
+    setDrilldownClientCategory(nextDrilldown.clientCategory);
+    setDrilldownFailCode(nextDrilldown.failCode);
+    setDrilldownProjectId(nextDrilldown.projectId);
+    setDrilldownRequestType(nextDrilldown.requestType);
+    setDrilldownMinLatencyMs(nextDrilldown.minLatencyMs);
+    setDrilldownCacheStatus(nextDrilldown.cacheStatus);
+    setRealtimePage(1);
+  }, []);
+
+  useEffect(() => {
+    if (!isRouteActive || location.search === lastAppliedSearchRef.current) {
+      return;
+    }
+    lastAppliedSearchRef.current = location.search;
+    applyMonitoringUrlState(location.search);
+  }, [applyMonitoringUrlState, isRouteActive, location.search]);
 
   useEffect(() => {
     if (!apiKeyIdParam) {
@@ -776,7 +825,11 @@ export function MonitoringCenterPage() {
     []
   );
 
+  const lastAutoRefreshAtRef = useRef<number | null>(null);
+  const previousCurrentLayerRef = useRef(isCurrentLayer);
+
   const refreshAll = useCallback(async () => {
+    lastAutoRefreshAtRef.current = Date.now();
     const [, metaPayload] = await Promise.all([
       loadApiKeyAliases(),
       refreshMeta(false),
@@ -794,7 +847,7 @@ export function MonitoringCenterPage() {
   }, [loadApiKeyAliases, loadHeaderSnapshots, refreshMeta]);
 
   useEffect(() => {
-    if (!connectionFingerprint) return;
+    if (!isCurrentLayer || !connectionFingerprint) return;
     let hasNewRevision = false;
     Object.entries(credentialMutationRevisions).forEach(([key, event]) => {
       if (event.connectionFingerprint !== connectionFingerprint) return;
@@ -927,6 +980,7 @@ export function MonitoringCenterPage() {
     connectionFingerprint,
     credentialMutationRefreshKick,
     credentialMutationRevisions,
+    isCurrentLayer,
     refreshMeta,
   ]);
 
@@ -962,6 +1016,27 @@ export function MonitoringCenterPage() {
       ? Number(autoRefreshMs)
       : null
   );
+  useEffect(() => {
+    const becameCurrentLayer = isCurrentLayer && !previousCurrentLayerRef.current;
+    previousCurrentLayerRef.current = isCurrentLayer;
+    if (!isCurrentLayer) return;
+    const now = Date.now();
+    if (lastAutoRefreshAtRef.current === null) {
+      lastAutoRefreshAtRef.current = now;
+      return;
+    }
+    const refreshIntervalMs = Number(autoRefreshMs);
+    if (
+      becameCurrentLayer &&
+      documentVisible &&
+      connectionStatus === 'connected' &&
+      refreshIntervalMs > 0 &&
+      now - lastAutoRefreshAtRef.current >= refreshIntervalMs
+    ) {
+      lastAutoRefreshAtRef.current = now;
+      void refreshAll().catch(() => {});
+    }
+  }, [autoRefreshMs, connectionStatus, documentVisible, isCurrentLayer, refreshAll]);
 
   useEffect(() => {
     if (!isCurrentLayer || !requestMonitoringAvailability.serviceBase) return;
@@ -1598,22 +1673,35 @@ export function MonitoringCenterPage() {
     stripQueryParams,
   ]);
 
-  const renderMonitoringEmptyState = () => (
-    <EmptyState
-      variant="canvas"
-      title={hasActiveDataFilter ? t('monitoring.no_filtered_data') : t('monitoring.no_data')}
-      footer={
-        !hasActiveDataFilter ? (
-          <details className={styles.emptyStateDetails}>
-            <summary className={styles.emptyStateSummary}>
-              {t('monitoring.empty_diagnostics_link')}
-            </summary>
-            <span className={styles.emptyStateBody}>{t('monitoring.empty_diagnostics_body')}</span>
-          </details>
-        ) : null
-      }
-    />
-  );
+  const renderMonitoringEmptyState = () => {
+    if (overallLoading && !hasMonitoringDisplayData) {
+      return (
+        <WorkspaceTableSkeleton
+          rows={17}
+          columns={6}
+          testId="monitoring-loading-skeleton"
+          label={t('common.loading')}
+        />
+      );
+    }
+
+    return (
+      <EmptyState
+        variant="canvas"
+        title={hasActiveDataFilter ? t('monitoring.no_filtered_data') : t('monitoring.no_data')}
+        footer={
+          !hasActiveDataFilter ? (
+            <details className={styles.emptyStateDetails}>
+              <summary className={styles.emptyStateSummary}>
+                {t('monitoring.empty_diagnostics_link')}
+              </summary>
+              <span className={styles.emptyStateBody}>{t('monitoring.empty_diagnostics_body')}</span>
+            </details>
+          ) : null
+        }
+      />
+    );
+  };
 
   const handleTimeRangeChange = useCallback(
     (range: UsageVisibleTimeRange) => {
@@ -2494,28 +2582,8 @@ export function MonitoringCenterPage() {
     );
   }
 
-  const showLoadingOverlay =
-    isCurrentLayer &&
-    overallLoading &&
-    !hasMonitoringDisplayData &&
-    (!monitoringScopeTransitioning || !hasMonitoringPresentationSnapshot);
-  const loadingOverlayNode = showLoadingOverlay ? (
-    <div className={styles.loadingOverlay} aria-busy="true">
-      <div className={styles.loadingOverlayContent}>
-        <LoadingSpinner size={28} />
-        <span>{t('common.loading')}</span>
-      </div>
-    </div>
-  ) : null;
-
   return (
     <div className={styles.page}>
-      {loadingOverlayNode
-        ? typeof document !== 'undefined' && document.body
-          ? createPortal(loadingOverlayNode, document.body)
-          : loadingOverlayNode
-        : null}
-
       <MonitoringStatusHeader
         showLoadingOverlay={false}
         monitoringUnavailable={monitoringUnavailable}
@@ -2814,7 +2882,7 @@ export function MonitoringCenterPage() {
       />
 
       <UsageImportProgressModal
-        open={Boolean(usageImportTask)}
+        open={Boolean(usageImportTask) && isCurrentLayer}
         progress={usageImportTask?.progress ?? null}
         busy={usageImportCancelling}
         onPause={handleUsageImportPause}

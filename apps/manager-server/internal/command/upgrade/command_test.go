@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,10 +12,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2183,5 +2187,154 @@ func TestCommandPreflightPrintsUnexpectedTablesTextAndJSON(t *testing.T) {
 	}
 	if len(report.UnexpectedTables) != 1 || report.UnexpectedTables[0] != "ext_custom_audit_log" {
 		t.Fatalf("json preflight UnexpectedTables = %v, want [ext_custom_audit_log]", report.UnexpectedTables)
+	}
+}
+
+const statusLiveWriterReadyLine = "CPAMP_STATUS_LIVE_WRITER_READY"
+
+func runStatusLiveWriterChild() {
+	databasePath := os.Getenv("CPAMP_TEST_STATUS_LIVE_WRITER_DB")
+	writer, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open writer: %v\n", err)
+		os.Exit(1)
+	}
+	writer.SetMaxOpenConns(1)
+	if _, err := writer.Exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE status_live_probe (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO status_live_probe (val) VALUES ('seed')`); err != nil {
+		_ = writer.Close()
+		fmt.Fprintf(os.Stderr, "seed WAL writer: %v\n", err)
+		os.Exit(1)
+	}
+	lock, err := processlock.Acquire(databasePath)
+	if err != nil {
+		_ = writer.Close()
+		fmt.Fprintf(os.Stderr, "acquire process lock: %v\n", err)
+		os.Exit(1)
+	}
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				_, _ = writer.Exec(`INSERT INTO status_live_probe (val) VALUES ('tick')`)
+			}
+		}
+	}()
+	fmt.Println(statusLiveWriterReadyLine)
+	buf := make([]byte, 1)
+	_, _ = os.Stdin.Read(buf)
+	close(stop)
+	<-stopped
+	_ = lock.Close()
+	_ = writer.Close()
+}
+
+func TestStatusUsesLiveReadOnlyAgainstLockedWALWriter(t *testing.T) {
+	if os.Getenv("CPAMP_TEST_STATUS_LIVE_WRITER_CHILD") == "1" {
+		runStatusLiveWriterChild()
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("live read-only direct open requires Unix ownership and O_RDWR shm checks")
+	}
+	_, databasePath := newManagerDatabase(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestStatusUsesLiveReadOnlyAgainstLockedWALWriter$")
+	cmd.Env = append(
+		os.Environ(),
+		"CPAMP_TEST_STATUS_LIVE_WRITER_CHILD=1",
+		"CPAMP_TEST_STATUS_LIVE_WRITER_DB="+databasePath,
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	var childStderr bytes.Buffer
+	cmd.Stderr = &childStderr
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		t.Fatalf("start child WAL writer: %v", err)
+	}
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- cmd.Wait() }()
+	var stopped atomic.Bool
+	halt := func() {
+		if stopped.CompareAndSwap(false, true) {
+			_ = stdin.Close()
+			select {
+			case <-waitDone:
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				<-waitDone
+			}
+		}
+	}
+	t.Cleanup(halt)
+	ready := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			if strings.TrimSpace(scanner.Text()) == statusLiveWriterReadyLine {
+				ready <- nil
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			ready <- err
+			return
+		}
+		ready <- errors.New("child status writer exited before signaling ready")
+	}()
+	select {
+	case err := <-ready:
+		if err != nil {
+			halt()
+			t.Fatalf("child status writer failed: %v; stderr=%s", err, childStderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		halt()
+		t.Fatalf("timed out waiting for child status writer; stderr=%s", childStderr.String())
+	}
+
+	var fallbackCalls atomic.Int32
+	original := openSnapshot
+	openSnapshot = func(context.Context, string, string) (*upgradeservice.Snapshot, error) {
+		fallbackCalls.Add(1)
+		return nil, errors.New("snapshot fallback must not be called for locked WAL database")
+	}
+	t.Cleanup(func() { openSnapshot = original })
+
+	scratchDir := t.TempDir()
+	code, stdoutStr, stderr := run(t, "status", "--json", "--db-path", databasePath, "--scratch-dir", scratchDir)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr)
+	}
+	var output statusOutput
+	if err := json.Unmarshal([]byte(stdoutStr), &output); err != nil {
+		t.Fatalf("decode status: %v; stdout: %s", err, stdoutStr)
+	}
+	if !output.Recorded || output.Operation == nil || output.Operation.Stage != model.UpgradeStageCopyIn {
+		t.Fatalf("status = %+v, want recorded copy_in operation", output)
+	}
+	if got := fallbackCalls.Load(); got != 0 {
+		t.Fatalf("snapshot fallback calls = %d, want 0", got)
+	}
+	entries, err := os.ReadDir(scratchDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("scratchDir retained entries: %v err=%v", entries, err)
 	}
 }

@@ -207,6 +207,7 @@ type Snapshot struct {
 	db             *sql.DB
 	immutablePath  string
 	immutableStamp immutableSnapshotStamp
+	cleanup        func()
 	sharedLock     *processlock.Lock
 }
 
@@ -789,6 +790,11 @@ func (s *Snapshot) Close() error {
 	if s.dir != "" {
 		err = errors.Join(err, os.RemoveAll(s.dir))
 		s.dir = ""
+	}
+	if s.cleanup != nil {
+		cleanup := s.cleanup
+		s.cleanup = nil
+		cleanup()
 	}
 	s.bytes = 0
 	return err

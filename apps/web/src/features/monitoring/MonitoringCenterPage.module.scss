@@ -1295,10 +1295,21 @@
 }
 
 .errorBox {
-  margin-top: 8px;
-  border-color: color-mix(in srgb, var(--data-red-base) 28%, var(--border-color));
-  background: color-mix(in srgb, var(--data-red-base) 10%, var(--bg-primary));
-  color: var(--error-color);
+  position: fixed;
+  right: var(--app-gap);
+  bottom: calc(var(--app-gap) + var(--page-floating-dock-height, 0px) + env(safe-area-inset-bottom));
+  z-index: 1550;
+  box-sizing: border-box;
+  width: min(560px, calc(100vw - 2 * var(--app-gap)));
+  margin: 0;
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-lg);
+  border-color: var(--data-badge-danger-border);
+  background:
+    linear-gradient(var(--data-badge-danger-bg), var(--data-badge-danger-bg)),
+    var(--app-surface-strong);
+  backdrop-filter: var(--glass-backdrop-filter);
+  color: var(--data-badge-danger-text);
 }
 
 .callout {
