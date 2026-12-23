@@ -73,6 +73,19 @@ function extractErrorOperation(err: PublicApiError): KeyOperation | null {
   return res.operation;
 }
 
+interface PostureMismatch {
+  field: string;
+  reason: string;
+}
+
+function validPostureMismatch(raw: unknown): PostureMismatch | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const v = raw as Record<string, unknown>;
+  if (typeof v.field !== 'string' || typeof v.reason !== 'string') return null;
+  if (!v.field.trim() || !v.reason.trim()) return null;
+  return { field: v.field, reason: v.reason };
+}
+
 // ExternalUnmanagedSummary is the read-only count of unmanaged keys the user's
 // External CPA carries. It carries masked previews only, never a plaintext key.
 interface ExternalUnmanagedSummary {
@@ -275,6 +288,7 @@ export function FreshApiKeys({
   const keysRef = useRef<Key[] | null>(keys);
   keysRef.current = keys;
   const [gatewayPending, setGatewayPending] = useState(true);
+  const [postureMismatch, setPostureMismatch] = useState<PostureMismatch | null>(null);
   const [presenceUnverified, setPresenceUnverified] = useState(false);
   const [externalUnmanaged, setExternalUnmanaged] = useState<ExternalUnmanagedSummary | null>(null);
   const [adoptOpen, setAdoptOpen] = useState(false);
@@ -535,6 +549,7 @@ export function FreshApiKeys({
     setAdoptOpen(false);
     setAdoptError('');
     setExternalUnmanaged(null);
+    setPostureMismatch(null);
     reportPending();
   }
 
@@ -719,6 +734,7 @@ export function FreshApiKeys({
         revocationAvailable: boolean;
         presenceUnverified?: boolean;
         externalUnmanaged?: unknown;
+        postureMismatch?: unknown;
       }>('api-keys', auth);
       if (!alive.current || readEpoch.current !== epoch || ownerEpoch.current !== ownerAtStart)
         return;
@@ -739,6 +755,9 @@ export function FreshApiKeys({
       }
       setKeys(result.keys);
       setGatewayPending(result.gatewayPending);
+      setPostureMismatch(
+        result.gatewayPending ? validPostureMismatch(result.postureMismatch) : null
+      );
       setRevocationAvailable(result.revocationAvailable);
       setPresenceUnverified(!!result.presenceUnverified);
       const nextUnmanaged =
@@ -937,6 +956,8 @@ export function FreshApiKeys({
       }
       setKeys(null);
       setUsage(null);
+      setGatewayPending(true);
+      setPostureMismatch(null);
       setPresenceUnverified(false);
       setExternalUnmanaged(null);
       // Retire any in-flight adopt and clear its refs BEFORE reportPending so
@@ -991,6 +1012,7 @@ export function FreshApiKeys({
     setAdoptError('');
     setAdoptNotice('');
     setExternalUnmanaged(null);
+    setPostureMismatch(null);
     if (adoptOwnsMutationRef.current) {
       // The retired adopt no longer owns the mutation lock; release it so the
       // new rebind target is not left locked.
@@ -3818,15 +3840,34 @@ export function FreshApiKeys({
             onRevoke={(id) => openRevocationFor(id, 'revoke')}
           />
         </WorkspaceListPanel>
-        {keys !== null && gatewayPending && (
-          <aside className="key-gateway-note">
-            <FullWebIcon name="shield" />
-            <div>
-              <strong>{k('unavailable')}</strong>
-              <p>{k('unavailableHelp')}</p>
-            </div>
-          </aside>
-        )}
+        {keys !== null &&
+          gatewayPending &&
+          (postureMismatch ? (
+            <aside
+              role="alert"
+              className="key-gateway-note key-notice-warning"
+              data-testid="key-posture-mismatch"
+            >
+              <FullWebIcon name="alert" />
+              <div>
+                <strong>{k('postureMismatchTitle')}</strong>
+                <p>{k('postureMismatchHelp')}</p>
+                <p>
+                  <code>{postureMismatch.field}</code>
+                  {' — '}
+                  <span>{postureMismatch.reason}</span>
+                </p>
+              </div>
+            </aside>
+          ) : (
+            <aside className="key-gateway-note">
+              <FullWebIcon name="shield" />
+              <div>
+                <strong>{k('unavailable')}</strong>
+                <p>{k('unavailableHelp')}</p>
+              </div>
+            </aside>
+          ))}
       </div>
       <div
         id="key-workspace-panel-access"

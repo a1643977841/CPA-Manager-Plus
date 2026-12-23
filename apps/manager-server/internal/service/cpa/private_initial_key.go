@@ -198,13 +198,24 @@ func (t *Transport) InstallOne(ctx context.Context, proof TargetProof, managemen
 		return unknown, ErrProofUnavailable
 	}
 	status, full, err := t.request(ctx, http.MethodGet, "/v8/management/config", managementKey, nil)
-	validSeed := posture.matches(full) && proof.ProviderSeed == (PrivateProviderSeed{})
+	if err != nil || status != http.StatusOK {
+		return unknown, ErrSourceConflict
+	}
 	if t.providerSeed != nil {
 		seed, sourceErr := t.providerSeed()
-		validSeed = sourceErr == nil && seed == proof.ProviderSeed && privateProviderConfig(full, seed, "")
-	}
-	if err != nil || status != http.StatusOK || !validSeed {
-		return unknown, ErrSourceConflict
+		if sourceErr != nil || seed != proof.ProviderSeed || !privateProviderConfig(full, seed, "") {
+			return unknown, ErrSourceConflict
+		}
+	} else {
+		if proof.ProviderSeed != (PrivateProviderSeed{}) {
+			return unknown, ErrSourceConflict
+		}
+		if ok, field, reason := posture.diagnose(full); !ok {
+			if posture.managed {
+				return unknown, recordPostureMismatch(field, reason)
+			}
+			return unknown, ErrSourceConflict
+		}
 	}
 	status, current, err := t.request(ctx, http.MethodGet, "/v8/management/config/access/api-keys", managementKey, nil)
 	if err != nil || status != http.StatusOK || !emptyStringList(current) {
@@ -279,6 +290,19 @@ var privateProofPosture = proofPosture{}
 // Supervisor-owned plugin root, and keeps its own Gateway auth directory.
 var managedProofPosture = proofPosture{managed: true, host: "0.0.0.0", allowRemote: true, usageStatistics: true}
 
+// validDestinationHost reports whether boundHost matches a listen host the
+// Runtime Supervisor writes for this proofPosture.
+func (p proofPosture) validDestinationHost(boundHost string) bool {
+	host := p.host
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if boundHost == host {
+		return true
+	}
+	return p.managed && (boundHost == "127.0.0.1" || boundHost == "::1")
+}
+
 // validDestinationBind reports whether (boundHost, allowRemote) matches a
 // bind posture the Runtime Supervisor writes for this proofPosture.
 func (p proofPosture) validDestinationBind(boundHost string, allowRemote bool) bool {
@@ -315,19 +339,33 @@ func looksLikeBcrypt(value string) bool {
 	return true
 }
 
-// matches accepts only the exact expected posture with an empty client-key
-// list. Authentication of the read itself already proves that the persisted
-// management digest belongs to the presented credential.
+// matches reports whether data satisfies the expected posture.
 func (p proofPosture) matches(data []byte) bool {
+	ok, _, _ := p.diagnose(data)
+	return ok
+}
+
+// diagnose validates data against the expected posture and returns the first
+// failing invariant's field and reason on mismatch.
+func (p proofPosture) diagnose(data []byte) (bool, string, string) {
 	if p.deny {
-		return false
+		return false, "posture", "destination posture denied"
 	}
 	if p.adopt {
-		return p.matchesAdopt(data)
+		return p.diagnoseAdopt(data)
 	}
 	if p.managed {
-		return p.matchesManaged(data)
+		return p.diagnoseManaged(data)
 	}
+	if !p.matchesPrivate(data) {
+		return false, "seed", "private proof seed mismatch"
+	}
+	return true, "", ""
+}
+
+// matchesPrivate accepts only the exact strict private S1 disposable empty
+// seed posture.
+func (p proofPosture) matchesPrivate(data []byte) bool {
 	host := p.host
 	if host == "" {
 		host = "127.0.0.1"

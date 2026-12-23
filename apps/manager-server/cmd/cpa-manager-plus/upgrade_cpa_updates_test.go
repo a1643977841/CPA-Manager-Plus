@@ -1732,6 +1732,20 @@ func TestUpgradeCompletedGatewayConfigParityAndSourceMode(t *testing.T) {
 		if code != http.StatusConflict || !strings.Contains(string(raw), "payload_rules_read_only") {
 			t.Fatalf("External POST /gateway/config/source touching payload rules = %d %s, want 409 payload_rules_read_only", code, raw)
 		}
+
+		// Plugins in source mode are blocked on External with 409 plugin_managed_only.
+		savePluginsSrcBody, _ := json.Marshal(map[string]any{
+			"requestId": strings.Repeat("8", 32),
+			"expected": map[string]any{
+				"generation": srcView.Generation,
+				"baseline":   srcView.Baseline,
+			},
+			"yaml": "plugins:\n  configs:\n    sample:\n      mode: fast\nserver:\n  debug: true\n",
+		})
+		code, raw = callExt(http.MethodPost, "/ext-console/api/v2/gateway/config/source", savePluginsSrcBody)
+		if code != http.StatusConflict || !strings.Contains(string(raw), freshconfig.ReasonPluginManagedOnly) {
+			t.Fatalf("External POST /gateway/config/source touching plugins = %d %s, want 409 %s", code, raw, freshconfig.ReasonPluginManagedOnly)
+		}
 	})
 }
 

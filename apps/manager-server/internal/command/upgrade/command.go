@@ -1083,16 +1083,19 @@ func layoutMismatch(detail string) error {
 		ErrUsage, upgradeservice.CodeTargetLayoutMismatch, detail)
 }
 
-// withStatusSnapshot reads the Manager database through a snapshot, retrying a
-// bounded number of times across open -> fn -> close when the read raced a live
+// withStatusSnapshot reads the Manager database using a controlled read-only
+// direct open when an active Manager holds processlock LOCK_EX on a writable
+// WAL database, and otherwise reads through a snapshot retrying a bounded
+// number of times across open -> fn -> close when the read raced a live
 // writer. Every other failure is returned at once: a missing database or an
 // unusable scratch directory does not get better by waiting.
 //
 // This is the one place retries are allowed. Preflight stays fail-closed — a
 // legacy source that is still being written must be stopped, never polled.
 func withStatusSnapshot(ctx context.Context, path string, scratchDir string, fn func(*upgradeservice.Snapshot) error) error {
-	return upgradeservice.WithSnapshotRetry(ctx, openSnapshot, path, scratchDir, fn)
+	return upgradeservice.WithLiveReadOrSnapshotRetry(ctx, openSnapshot, path, scratchDir, fn)
 }
+
 // codedFailure prefixes a failure with the shared upgrade code vocabulary so the
 // operator sees upgrade_snapshot_failed instead of a bare exit code.
 func codedFailure(code string, cause error) error {

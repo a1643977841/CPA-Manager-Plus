@@ -1,17 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +25,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	settingrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/setting"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
@@ -33,6 +37,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	upgradeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 )
 
 func runAccessForTest(t *testing.T, args ...string) (string, string, error) {
@@ -1569,6 +1574,536 @@ func TestAccessShowCancelledContextReturnsCanceledWithoutHint(t *testing.T) {
 		}
 		if stdout.Len() != 0 || strings.Contains(stdout.String(), accessIngressQueryFailureHint) {
 			t.Fatalf("cancelled probe must not print output or the query-failure hint:\n%s", stdout.String())
+		}
+	})
+}
+
+const accessShowLiveWriterReadyLine = "CPAMP_ACCESS_SHOW_LIVE_WRITER_READY"
+
+func runAccessShowLiveWriterChild() {
+	dbPath := os.Getenv("CPAMP_TEST_ACCESS_SHOW_LIVE_WRITER_DB")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open writer: %v\n", err)
+		os.Exit(1)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE access_live_probe (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO access_live_probe (val) VALUES ('seed')`); err != nil {
+		_ = db.Close()
+		fmt.Fprintf(os.Stderr, "seed WAL writer: %v\n", err)
+		os.Exit(1)
+	}
+	lock, err := processlock.Acquire(dbPath)
+	if err != nil {
+		_ = db.Close()
+		fmt.Fprintf(os.Stderr, "acquire process lock: %v\n", err)
+		os.Exit(1)
+	}
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				_, _ = db.Exec(`INSERT INTO access_live_probe (val) VALUES ('tick')`)
+			}
+		}
+	}()
+	fmt.Println(accessShowLiveWriterReadyLine)
+	buf := make([]byte, 1)
+	_, _ = os.Stdin.Read(buf)
+	close(stop)
+	<-stopped
+	_ = lock.Close()
+	_ = db.Close()
+}
+
+func TestAccessShowUsesLiveReadOnlyAgainstLockedWALWriter(t *testing.T) {
+	if os.Getenv("CPAMP_TEST_ACCESS_SHOW_LIVE_WRITER_CHILD") == "1" {
+		runAccessShowLiveWriterChild()
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("live read-only direct open requires Unix ownership and O_RDWR shm checks")
+	}
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "http://127.0.0.1:1")
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	scratchDir := t.TempDir()
+	t.Setenv("TMPDIR", scratchDir)
+
+	dbPath, db, _ := seedSyntheticUpgradeStore(
+		t,
+		model.UpgradeStageComplete,
+		model.UpgradeTargetManaged,
+		"/live-console",
+		"/live-inference",
+		true,
+		true,
+		"",
+	)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close seeded DB before launching child writer: %v", err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestAccessShowUsesLiveReadOnlyAgainstLockedWALWriter$")
+	cmd.Env = append(
+		os.Environ(),
+		"CPAMP_TEST_ACCESS_SHOW_LIVE_WRITER_CHILD=1",
+		"CPAMP_TEST_ACCESS_SHOW_LIVE_WRITER_DB="+dbPath,
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	var childStderr bytes.Buffer
+	cmd.Stderr = &childStderr
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		t.Fatalf("start child WAL writer: %v", err)
+	}
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- cmd.Wait() }()
+	var stopped atomic.Bool
+	halt := func() {
+		if stopped.CompareAndSwap(false, true) {
+			_ = stdin.Close()
+			select {
+			case <-waitDone:
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				<-waitDone
+			}
+		}
+	}
+	t.Cleanup(halt)
+	ready := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			if strings.TrimSpace(scanner.Text()) == accessShowLiveWriterReadyLine {
+				ready <- nil
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			ready <- err
+			return
+		}
+		ready <- errors.New("child access show writer exited before signaling ready")
+	}()
+	select {
+	case err := <-ready:
+		if err != nil {
+			halt()
+			t.Fatalf("child access show writer failed: %v; stderr=%s", err, childStderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		halt()
+		t.Fatalf("timed out waiting for child access show writer; stderr=%s", childStderr.String())
+	}
+
+	var fallbackCalls atomic.Int32
+	origOpener := accessShowOpenSnapshot
+	accessShowOpenSnapshot = func(context.Context, string, string) (*upgradeservice.Snapshot, error) {
+		fallbackCalls.Add(1)
+		return nil, errors.New("snapshot fallback must not be called for locked WAL database")
+	}
+	t.Cleanup(func() { accessShowOpenSnapshot = origOpener })
+
+	out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+	if err != nil {
+		t.Fatalf("runAccess failed against locked live WAL writer: %v", err)
+	}
+	if !strings.Contains(out, "/live-console") || !strings.Contains(out, "/live-inference") {
+		t.Fatalf("expected live routes in output, got:\n%s", out)
+	}
+	if got := fallbackCalls.Load(); got != 0 {
+		t.Fatalf("snapshot fallback calls = %d, want 0", got)
+	}
+	entries, err := os.ReadDir(scratchDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("scratchDir retained entries: %v err=%v", entries, err)
+	}
+}
+
+func TestAccessShowDistinguishesSnapshotFailureCauses(t *testing.T) {
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "http://127.0.0.1:1")
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	dbPath, _, _ := seedSyntheticUpgradeStore(
+		t,
+		model.UpgradeStageComplete,
+		model.UpgradeTargetManaged,
+		"/cause-console",
+		"/cause-inference",
+		true,
+		true,
+		"",
+	)
+	const prefix = "cannot read a consistent Manager database snapshot"
+
+	cases := []struct {
+		name     string
+		openErr  error
+		wantPart string
+	}{
+		{
+			name:     "source_changed",
+			openErr:  fmt.Errorf("%w: writer active", upgradeservice.ErrSourceChanged),
+			wantPart: prefix + ": database changed during snapshot retries; retry when the Manager writer is quieter",
+		},
+		{
+			name:     "snapshot_failed",
+			openErr:  fmt.Errorf("%w: permission denied", upgradeservice.ErrSnapshotFailed),
+			wantPart: prefix + ": temporary snapshot setup failed (",
+		},
+		{
+			name:     "other_error",
+			openErr:  errors.New("disk offline"),
+			wantPart: prefix + "; check the database path, permissions and temporary space",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := accessShowOpenSnapshot
+			accessShowOpenSnapshot = func(context.Context, string, string) (*upgradeservice.Snapshot, error) {
+				return nil, tc.openErr
+			}
+			t.Cleanup(func() { accessShowOpenSnapshot = orig })
+
+			_, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+			if err == nil {
+				t.Fatalf("expected runAccess to fail for %s", tc.name)
+			}
+			if !strings.HasPrefix(err.Error(), prefix) {
+				t.Fatalf("error %q missing required prefix %q", err.Error(), prefix)
+			}
+			if !strings.Contains(err.Error(), tc.wantPart) {
+				t.Fatalf("error %q missing %q", err.Error(), tc.wantPart)
+			}
+			if tc.name == "snapshot_failed" {
+				if !strings.Contains(err.Error(), "permission denied") {
+					t.Fatalf("snapshot_failed error %q missing root cause", err.Error())
+				}
+				if strings.Contains(err.Error(), upgradeservice.ErrSnapshotFailed.Error()) {
+					t.Fatalf("snapshot_failed error %q retained duplicate ErrSnapshotFailed prefix", err.Error())
+				}
+			}
+		})
+	}
+}
+
+func TestAccessShowExternalURLPropagatesDBError(t *testing.T) {
+	const extURL = "https://external-prop.example:8443/custom"
+	dbPath, db, protector := seedSyntheticUpgradeStore(
+		t,
+		model.UpgradeStageComplete,
+		model.UpgradeTargetExternal,
+		"/ext-prop-console",
+		"",
+		true,
+		false,
+		extURL,
+	)
+	sealedKey, err := protector.ProtectString(strings.Repeat("k", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSettingsConnectionRows(t, db, &model.ManagerConfig{
+		CPAConnection: model.ManagerCPAConnectionConfig{
+			CPABaseURL:    extURL,
+			ManagementKey: sealedKey,
+		},
+	}, nil)
+	if _, err := db.Exec(`PRAGMA journal_mode=DELETE`); err != nil {
+		t.Fatalf("switch to rollback journal: %v", err)
+	}
+	op, found, err := upgradeservice.ReadRecordFrom(t.Context(), db)
+	if err != nil || !found {
+		t.Fatalf("ReadRecordFrom = (%v, %t, %v)", op, found, err)
+	}
+	binding, bound, err := upgradeoperation.New(db).ExternalBinding(t.Context())
+	if err != nil || !bound {
+		t.Fatalf("ExternalBinding = (%v, %t, %v)", binding, bound, err)
+	}
+
+	writerConn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatalf("acquire writer conn: %v", err)
+	}
+	if _, err := writerConn.ExecContext(t.Context(), `BEGIN EXCLUSIVE`); err != nil {
+		_ = writerConn.Close()
+		t.Fatalf("acquire exclusive lock: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = writerConn.ExecContext(context.Background(), `ROLLBACK`)
+		_ = writerConn.Close()
+	})
+	busyRO, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?mode=ro&_pragma=busy_timeout(0)")
+	if err != nil {
+		t.Fatalf("open busy ro handle: %v", err)
+	}
+	busyRO.SetMaxOpenConns(1)
+	defer func() { _ = busyRO.Close() }()
+
+	if _, err := fencedUpgradeExternalBaseURL(t.Context(), busyRO, op, binding, bound); !sqliteutil.IsBusyError(err) {
+		t.Fatalf("fencedUpgradeExternalBaseURL busy err = %v, want SQLITE_BUSY", err)
+	}
+	if _, err := readSavedAccessRoutes(t.Context(), busyRO); !sqliteutil.IsBusyError(err) {
+		t.Fatalf("readSavedAccessRoutes busy err = %v, want SQLITE_BUSY", err)
+	}
+	if err := busyRO.Close(); err != nil {
+		t.Fatalf("close busyRO: %v", err)
+	}
+	if _, err := fencedUpgradeExternalBaseURL(t.Context(), busyRO, op, binding, bound); err == nil || !strings.Contains(err.Error(), "database is closed") {
+		t.Fatalf("fencedUpgradeExternalBaseURL closed err = %v, want database is closed", err)
+	}
+}
+
+func TestAccessShowTransientReadRoutesBusyFallsBackAndDeterministicReturnsErrVerify(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("live read-only direct open requires Unix ownership and O_RDWR shm checks")
+	}
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "http://127.0.0.1:1")
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	scratchDir := t.TempDir()
+	t.Setenv("TMPDIR", scratchDir)
+
+	t.Run("transient_sqlite_busy_falls_back_to_snapshot", func(t *testing.T) {
+		dbPath, db, _ := seedSyntheticUpgradeStore(
+			t,
+			model.UpgradeStageComplete,
+			model.UpgradeTargetManaged,
+			"/busy-fallback-console",
+			"/busy-fallback-inference",
+			true,
+			true,
+			"",
+		)
+		if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE busy_probe (id INTEGER PRIMARY KEY); INSERT INTO busy_probe VALUES (1)`); err != nil {
+			t.Fatalf("seed WAL: %v", err)
+		}
+		lock, err := processlock.Acquire(dbPath)
+		if err != nil {
+			t.Fatalf("acquire lock: %v", err)
+		}
+		t.Cleanup(func() { _ = lock.Close() })
+
+		var fallbackCalls int
+		origOpen := accessShowOpenSnapshot
+		accessShowOpenSnapshot = func(ctx context.Context, path, scratch string) (*upgradeservice.Snapshot, error) {
+			fallbackCalls++
+			return origOpen(ctx, path, scratch)
+		}
+		t.Cleanup(func() { accessShowOpenSnapshot = origOpen })
+
+		var readCalls int
+		origRead := accessShowReadSavedRoutes
+		accessShowReadSavedRoutes = func(ctx context.Context, roDB *sql.DB) (savedAccessRoutes, error) {
+			readCalls++
+			if readCalls == 1 {
+				return savedAccessRoutes{}, errors.New("database is locked (SQLITE_BUSY)")
+			}
+			return origRead(ctx, roDB)
+		}
+		t.Cleanup(func() { accessShowReadSavedRoutes = origRead })
+
+		out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		if err != nil {
+			t.Fatalf("runAccess failed: %v", err)
+		}
+		if !strings.Contains(out, "/busy-fallback-console") || !strings.Contains(out, "/busy-fallback-inference") {
+			t.Fatalf("expected fallback routes in output, got:\n%s", out)
+		}
+		if fallbackCalls != 1 || readCalls != 2 {
+			t.Fatalf("fallbackCalls=%d readCalls=%d, want 1, 2", fallbackCalls, readCalls)
+		}
+	})
+
+	t.Run("deterministic_failure_returns_clean_err_verify", func(t *testing.T) {
+		dbPath, _, _ := seedSyntheticUpgradeStore(
+			t,
+			model.UpgradeStageComplete,
+			model.UpgradeTargetManaged,
+			"/det-console",
+			"/det-inference",
+			true,
+			true,
+			"",
+		)
+		origRead := accessShowReadSavedRoutes
+		accessShowReadSavedRoutes = func(context.Context, *sql.DB) (savedAccessRoutes, error) {
+			return savedAccessRoutes{}, errors.New("invalid completed upgrade routing")
+		}
+		t.Cleanup(func() { accessShowReadSavedRoutes = origRead })
+
+		_, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		if err == nil || err.Error() != "cannot verify the saved routing record" {
+			t.Fatalf("err = %v, want exact 'cannot verify the saved routing record'", err)
+		}
+	})
+}
+
+func TestAccessShowDroppedSettingsTableHidesExternalURLWithoutVerifyError(t *testing.T) {
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "http://127.0.0.1:1")
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+
+	const extURL = "https://external-dropped-settings.example:8443/custom"
+	dbPath, db, _ := seedSyntheticUpgradeStore(
+		t,
+		model.UpgradeStageComplete,
+		model.UpgradeTargetExternal,
+		"/dropped-settings-console",
+		"",
+		true,
+		false,
+		extURL,
+	)
+	if _, err := db.Exec(`drop table settings`); err != nil {
+		t.Fatalf("drop settings table: %v", err)
+	}
+
+	op, found, err := upgradeservice.ReadRecordFrom(t.Context(), db)
+	if err != nil || !found {
+		t.Fatalf("ReadRecordFrom = (%v, %t, %v)", op, found, err)
+	}
+	binding, bound, err := upgradeoperation.New(db).ExternalBinding(t.Context())
+	if err != nil || !bound {
+		t.Fatalf("ExternalBinding = (%v, %t, %v)", binding, bound, err)
+	}
+	gotURL, err := fencedUpgradeExternalBaseURL(t.Context(), db, op, binding, bound)
+	if err != nil || gotURL != "" {
+		t.Fatalf("fencedUpgradeExternalBaseURL(dropped settings) = (%q, %v), want (\"\", nil)", gotURL, err)
+	}
+
+	out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+	if err != nil {
+		t.Fatalf("runAccess failed on dropped settings table: %v", err)
+	}
+	if !strings.Contains(out, "Management console: /dropped-settings-console\n") {
+		t.Fatalf("expected saved console route in output, got:\n%s", out)
+	}
+	if !strings.Contains(out, "External CPA: use the directly reachable CPA address; no local inference prefix.\n") {
+		t.Fatalf("expected External CPA fallback line in output, got:\n%s", out)
+	}
+	if strings.Contains(out, "external-dropped-settings.example") || strings.Contains(out, "Configured External CPA base") {
+		t.Fatalf("expected external URL to be hidden when settings table is absent, got:\n%s", out)
+	}
+}
+
+func TestReadSavedAccessRoutesSingleConnNoDeadlock(t *testing.T) {
+	openSingleConnRO := func(t *testing.T, dbPath string) *sql.DB {
+		t.Helper()
+		roDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(1000)")
+		if err != nil {
+			t.Fatalf("open single-conn ro handle: %v", err)
+		}
+		roDB.SetMaxOpenConns(1)
+		roDB.SetMaxIdleConns(1)
+		t.Cleanup(func() { _ = roDB.Close() })
+		return roDB
+	}
+
+	t.Run("completed_external_upgrade_store", func(t *testing.T) {
+		const extURL = "https://external-single-conn.example:8443/custom"
+		dbPath, db, protector := seedSyntheticUpgradeStore(
+			t,
+			model.UpgradeStageComplete,
+			model.UpgradeTargetExternal,
+			"/single-conn-ext",
+			"",
+			true,
+			false,
+			extURL,
+		)
+		sealedKey, err := protector.ProtectString(strings.Repeat("k", 64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedSettingsConnectionRows(t, db, &model.ManagerConfig{
+			CPAConnection: model.ManagerCPAConnectionConfig{
+				CPABaseURL:    extURL,
+				ManagementKey: sealedKey,
+			},
+		}, nil)
+
+		roDB := openSingleConnRO(t, dbPath)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		saved, err := readSavedAccessRoutes(ctx, roDB)
+		if err != nil {
+			t.Fatalf("readSavedAccessRoutes(external, maxOpenConns=1): %v", err)
+		}
+		if saved.control != "/single-conn-ext" || !saved.external || saved.externalURL != extURL || saved.committed == nil {
+			t.Fatalf("unexpected external saved routes: %+v", saved)
+		}
+	})
+
+	t.Run("completed_managed_upgrade_store", func(t *testing.T) {
+		dbPath, _, _ := seedSyntheticUpgradeStore(
+			t,
+			model.UpgradeStageComplete,
+			model.UpgradeTargetManaged,
+			"/single-conn-managed",
+			"/single-conn-infer",
+			true,
+			true,
+			"",
+		)
+
+		roDB := openSingleConnRO(t, dbPath)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		saved, err := readSavedAccessRoutes(ctx, roDB)
+		if err != nil {
+			t.Fatalf("readSavedAccessRoutes(managed, maxOpenConns=1): %v", err)
+		}
+		if saved.control != "/single-conn-managed" || saved.inference != "/single-conn-infer" || saved.external || saved.committed == nil {
+			t.Fatalf("unexpected managed saved routes: %+v", saved)
+		}
+	})
+
+	t.Run("fresh_store", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "manager.sqlite")
+		paths := legacypreflight.DefaultPaths(dbPath)
+		paths.Config = filepath.Join(dir, "config.json")
+		opened, err := fresh.Open(t.Context(), paths, fresh.OpenOptions{Initialize: true, AdminKey: strategyTestAdmin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = opened.Close() })
+
+		if _, err := freshstore.New(opened.DB).Update(t.Context(), opened.Record.Operation.Identity, opened.Record.Operation.Revision, func(r *freshstore.Record) error {
+			r.Operation.Routing.DraftControlBasePath = "/fresh-single-conn-admin"
+			r.Operation.Routing.DraftInferenceBasePath = "/fresh-single-conn-api"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		roDB := openSingleConnRO(t, dbPath)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		saved, err := readSavedAccessRoutes(ctx, roDB)
+		if err != nil {
+			t.Fatalf("readSavedAccessRoutes(fresh, maxOpenConns=1): %v", err)
+		}
+		if saved.control != "/fresh-single-conn-admin" || saved.inference != "/fresh-single-conn-api" || saved.external {
+			t.Fatalf("unexpected fresh saved routes: %+v", saved)
 		}
 	})
 }

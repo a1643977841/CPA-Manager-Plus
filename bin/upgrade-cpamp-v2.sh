@@ -563,7 +563,18 @@ release_state_lock() {
     state_dir_uncommitted=0
   fi
 }
+diag_err_file=''
+trim_diagnostic_stderr() {
+  local err_file="$1" summary=''
+  [ -s "$err_file" ] || return 0
+  summary="$(head -c 4096 < "$err_file" | tr '\r\n\t' '   ' | tr -d '\000-\010\013\014\016-\037\177' | sed -e 's/  */ /g' -e 's/^ //' -e 's/ $//')"
+  if [ "${#summary}" -gt 400 ]; then
+    summary="${summary:0:400}..."
+  fi
+  printf '%s' "$summary"
+}
 cleanup_on_exit() {
+  [ -z "${diag_err_file:-}" ] || rm -f "$diag_err_file" 2>/dev/null || true
   cleanup_mount_probe
   release_state_lock
 }
@@ -3121,8 +3132,28 @@ parse_cpa_host_port() {
   return 0
 }
 probe_external_cpa_from_container() {
-  local container_ref="$1" access_out line url='' local_route=0 local_active=0
-  access_out="$(docker exec "$container_ref" /usr/local/bin/cpamp access show --db-path /data/usage.sqlite)" || return 1
+  local container_ref="$1" access_out access_err='' line url='' local_route=0 local_active=0
+  diag_err_file="$(mktemp)" || diag_err_file=''
+  if [ -n "$diag_err_file" ]; then
+    if ! access_out="$(docker exec --user 10002:10002 "$container_ref" /usr/local/bin/cpamp access show --db-path /data/usage.sqlite 2>"$diag_err_file")"; then
+      access_err="$(trim_diagnostic_stderr "$diag_err_file")"
+      rm -f "$diag_err_file"
+      diag_err_file=''
+      if [ -n "$access_err" ]; then
+        printf 'access show failed in container %s: %s\n' "$container_ref" "$access_err" >&2
+      else
+        printf 'access show failed in container %s (no stderr output)\n' "$container_ref" >&2
+      fi
+      return 1
+    fi
+    rm -f "$diag_err_file"
+    diag_err_file=''
+  else
+    if ! access_out="$(docker exec --user 10002:10002 "$container_ref" /usr/local/bin/cpamp access show --db-path /data/usage.sqlite)"; then
+      printf 'access show failed in container %s\n' "$container_ref" >&2
+      return 1
+    fi
+  fi
   while IFS= read -r line; do
     case "$line" in
       'Configured External CPA base (direct): '*)
@@ -3158,7 +3189,7 @@ probe_external_cpa_from_container() {
   return 1
 }
 wait_for_target_readiness() {
-  local probe_container="$1" attempt status_json status_control_path candidate_path route_json
+  local probe_container="$1" attempt status_json status_rc status_err status_err_captured=0 last_status_err='' last_status_rc=0 last_status_err_captured=0 status_control_path candidate_path route_json
   ready=0; ready_surface=''; active_control_path=''
   local target_json_re='"target"[[:space:]]*:[[:space:]]*"([^"]*)"'
   local ctrl_json_re='"controlBasePath"[[:space:]]*:[[:space:]]*"([^"]*)"'
@@ -3171,8 +3202,30 @@ wait_for_target_readiness() {
       ready=1; ready_surface=bootstrap; break
     fi
     if docker exec "$probe_container" wget -qO /dev/null http://127.0.0.1:18317/health >/dev/null 2>&1; then
-      status_json="$(docker exec "$probe_container" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite 2>/dev/null || true)"
-      if [[ "$status_json" =~ $recorded_true_re ]] &&
+      status_rc=0
+      status_err=''
+      status_err_captured=0
+      diag_err_file="$(mktemp)" || diag_err_file=''
+      if [ -n "$diag_err_file" ]; then
+        status_err_captured=1
+        status_json="$(docker exec --user 10002:10002 "$probe_container" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite 2>"$diag_err_file")" || status_rc=$?
+        status_err="$(trim_diagnostic_stderr "$diag_err_file")"
+        rm -f "$diag_err_file"
+        diag_err_file=''
+      else
+        status_json="$(docker exec --user 10002:10002 "$probe_container" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite)" || status_rc=$?
+      fi
+      if [ "$status_rc" -eq 0 ]; then
+        last_status_err=''
+        last_status_rc=0
+        last_status_err_captured=0
+      else
+        last_status_rc="$status_rc"
+        last_status_err="$status_err"
+        last_status_err_captured="$status_err_captured"
+      fi
+      if [ "$status_rc" -eq 0 ] &&
+         [[ "$status_json" =~ $recorded_true_re ]] &&
          [[ "$status_json" =~ $stage_complete_re ]] &&
          [[ "$status_json" =~ $routing_committed_re ]]; then
         status_control_path=''
@@ -3200,6 +3253,15 @@ wait_for_target_readiness() {
     [ "$(inspect "$probe_container" '{{.State.Running}}')" = true ] || break
     sleep 2
   done
+  if [ "$ready" != 1 ] && [ "$last_status_rc" -ne 0 ]; then
+    if [ -n "$last_status_err" ]; then
+      printf 'Last upgrade status stderr (exit %s) in container %s: %s\n' "$last_status_rc" "$probe_container" "$last_status_err" >&2
+    elif [ "$last_status_err_captured" -eq 1 ]; then
+      printf 'Last upgrade status exited with status %s in container %s (no stderr output)\n' "$last_status_rc" "$probe_container" >&2
+    else
+      printf 'Last upgrade status exited with status %s in container %s\n' "$last_status_rc" "$probe_container" >&2
+    fi
+  fi
 }
 verify_handoff_rollback_member() {
   local cid="$1" mount_spec
@@ -3519,11 +3581,31 @@ if [ "$handoff_compose" = 1 ]; then
     target_identity
     [ "$(inspect "$target_id" '{{.State.Running}}')" = true ] ||
       fail 'Upgrade target container is not running; resume normal upgrade first before Compose handoff'
-    handoff_status_json="$(docker exec "$target_id" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite 2>/dev/null || true)"
+    handoff_status_rc=0
+    handoff_status_err=''
+    diag_err_file="$(mktemp)" || diag_err_file=''
+    if [ -n "$diag_err_file" ]; then
+      handoff_status_json="$(docker exec --user 10002:10002 "$target_id" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite 2>"$diag_err_file")" || handoff_status_rc=$?
+      handoff_status_err="$(trim_diagnostic_stderr "$diag_err_file")"
+      rm -f "$diag_err_file"
+      diag_err_file=''
+    else
+      handoff_status_json="$(docker exec --user 10002:10002 "$target_id" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite)" || handoff_status_rc=$?
+    fi
+    if [ "$handoff_status_rc" -ne 0 ]; then
+      if [ -n "$handoff_status_err" ]; then
+        fail "Failed to inspect upgrade status before Compose handoff (exit $handoff_status_rc): $handoff_status_err"
+      fi
+      fail "Failed to inspect upgrade status before Compose handoff (exit $handoff_status_rc)"
+    fi
     [[ "$handoff_status_json" =~ \"recorded\"[[:space:]]*:[[:space:]]*true ]] &&
       [[ "$handoff_status_json" =~ \"stage\"[[:space:]]*:[[:space:]]*\"complete\" ]] &&
-      [[ "$handoff_status_json" =~ \"routingCommitted\"[[:space:]]*:[[:space:]]*true ]] ||
-      fail 'Upgrade has not completed reconciliation and activation yet; finish in the Upgrade UI before Compose handoff'
+      [[ "$handoff_status_json" =~ \"routingCommitted\"[[:space:]]*:[[:space:]]*true ]] || {
+        if [ -n "$handoff_status_err" ]; then
+          fail "Upgrade has not completed reconciliation and activation yet; finish in the Upgrade UI before Compose handoff ($handoff_status_err)"
+        fi
+        fail 'Upgrade has not completed reconciliation and activation yet; finish in the Upgrade UI before Compose handoff'
+      }
     run_storage_check_probe "$target_data_dir" expect-storage-id "$target_storage_id"
     probe_external_cpa_from_container "$target_id" || fail 'Cannot verify CPA routing and reachability before Compose handoff'
     confirm 'Type HANDOFF to stop the temporary upgrade container and hand off to Docker Compose:' HANDOFF

@@ -1366,10 +1366,15 @@ func (u *upgradeKeyWorkspace) serveList(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	gatewayPending := false
+	var postureMismatch *cpa.PostureMismatchError
 	if !isExternal {
 		admitCtx, cancel := context.WithTimeout(r.Context(), freshKeysGatewayAdmissionTimeout)
-		gatewayPending = !authority.DefaultInstallCPAAuthorityProven(admitCtx)
+		admitted, _, mismatch := authority.DefaultInstallCPAAuthorityProvenDetails(admitCtx)
 		cancel()
+		gatewayPending = !admitted
+		if gatewayPending {
+			postureMismatch = mismatch
+		}
 	}
 	writeFreshJSON(w, struct {
 		Keys                []freshkeys.Key                         `json:"keys"`
@@ -1377,7 +1382,8 @@ func (u *upgradeKeyWorkspace) serveList(w http.ResponseWriter, r *http.Request, 
 		RevocationAvailable bool                                    `json:"revocationAvailable"`
 		PresenceUnverified  bool                                    `json:"presenceUnverified"`
 		ExternalUnmanaged   *freshkeyapply.ExternalUnmanagedSummary `json:"externalUnmanaged,omitempty"`
-	}{keys, gatewayPending, authority.KeyOperationsEnabled(), unverified, summary})
+		PostureMismatch     *cpa.PostureMismatchError               `json:"postureMismatch,omitempty"`
+	}{keys, gatewayPending, authority.KeyOperationsEnabled(), unverified, summary, postureMismatch})
 }
 
 // serveAdoptExternal is the Upgrade host's one-click adopt route, sharing the
