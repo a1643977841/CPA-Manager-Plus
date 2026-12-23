@@ -32,6 +32,7 @@ import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import { ChartCardSkeleton, WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import {
   IconBinary,
   IconCopy,
@@ -60,6 +61,7 @@ import {
   buildModelKeyDistribution,
   buildMonitoringDetailUrl,
   buildOptionValues,
+  buildUsageSummary,
   computeRowAverageCostPerCall,
   computeRowCacheHitRate,
   summarizeAnomalies,
@@ -2354,9 +2356,11 @@ function ApiKeyContextTable({ locale, rows }: { locale: string; rows: UsageApiKe
 function ProviderOverviewPanel({
   rows,
   onOpen,
+  loading = false,
 }: {
   rows: UsageProviderRow[];
   onOpen: (row: UsageProviderRow) => void;
+  loading?: boolean;
 }) {
   const { t } = useTranslation();
   const pricingUnavailable = useContext(PricingUnavailableContext);
@@ -2377,10 +2381,14 @@ function ProviderOverviewPanel({
   return (
     <div className={styles.tableWrap}>
       {visibleRows.length === 0 ? (
-        <div className={styles.inlineEmpty}>
-          <IconInbox size={22} />
-          <span>{t('usage_analytics.empty_title')}</span>
-        </div>
+        loading ? (
+          <WorkspaceTableSkeleton rows={3} columns={5} label={t('common.loading')} />
+        ) : (
+          <div className={styles.inlineEmpty}>
+            <IconInbox size={22} />
+            <span>{t('usage_analytics.empty_title')}</span>
+          </div>
+        )
       ) : (
         <table className={`${styles.compactTable} ${styles.providerOverviewTable}`}>
           <thead>
@@ -2892,7 +2900,16 @@ function UsageAnalyticsPageInner() {
       </label>
     </>
   );
-  const noData = !usage.loading && !usage.error && !hasUsageData(usage.summary, usage.timeline);
+  const effectiveSummary = useMemo(
+    () => usage.summary ?? buildUsageSummary(undefined),
+    [usage.summary]
+  );
+  const isInitialLoading =
+    usage.loading &&
+    (!usage.summary || !hasUsageData(usage.summary, usage.timeline)) &&
+    usage.timeline.length === 0 &&
+    !usage.error;
+  const noData = !usage.loading && !usage.error && !hasUsageData(effectiveSummary, usage.timeline);
   const rankRowLimit = 8;
   const credentialRankRowLimit = 10;
   const apiKeyRankContext =
@@ -2962,7 +2979,7 @@ function UsageAnalyticsPageInner() {
         locale: i18n.language,
         pricingUnavailable,
         reasoningTokens: overviewReasoningTokens,
-        summary: usage.summary,
+        summary: effectiveSummary,
         summaryDelta: usage.summaryDelta,
         t,
       }),
@@ -2972,7 +2989,7 @@ function UsageAnalyticsPageInner() {
       pricingUnavailable,
       t,
       usage.anomalyPoints.length,
-      usage.summary,
+      effectiveSummary,
       usage.summaryDelta,
     ]
   );
@@ -2993,10 +3010,10 @@ function UsageAnalyticsPageInner() {
         locale: i18n.language,
         modelRows: usage.modelRows,
         pricingUnavailable,
-        summary: usage.summary,
+        summary: effectiveSummary,
         t,
       }),
-    [i18n.language, pricingUnavailable, t, usage.modelRows, usage.summary]
+    [effectiveSummary, i18n.language, pricingUnavailable, t, usage.modelRows]
   );
   const apiKeySummaryCards = useMemo(
     () =>
@@ -3005,7 +3022,7 @@ function UsageAnalyticsPageInner() {
         keyAnomalyCount: usage.keyAnomalies.length,
         locale: i18n.language,
         pricingUnavailable,
-        summary: usage.summary,
+        summary: effectiveSummary,
         t,
       }),
     [
@@ -3014,7 +3031,7 @@ function UsageAnalyticsPageInner() {
       t,
       usage.apiKeyRows,
       usage.keyAnomalies.length,
-      usage.summary,
+      effectiveSummary,
     ]
   );
   const credentialSummaryCards = useMemo(
@@ -3032,7 +3049,7 @@ function UsageAnalyticsPageInner() {
         anomalyLabel: t('usage_analytics.anomaly_credentials'),
         locale: i18n.language,
         pricingUnavailable,
-        summary: usage.summary,
+        summary: effectiveSummary,
         t,
       }),
     [
@@ -3042,7 +3059,7 @@ function UsageAnalyticsPageInner() {
       t,
       usage.allCredentialRows.length,
       usage.credentialRows.length,
-      usage.summary,
+      effectiveSummary,
     ]
   );
   const heatmapSummaryCards = useMemo(
@@ -3050,10 +3067,10 @@ function UsageAnalyticsPageInner() {
       buildUsageHeatmapSummaryCards({
         locale: i18n.language,
         pricingUnavailable,
-        summary: usage.summary,
+        summary: effectiveSummary,
         t,
       }),
-    [i18n.language, pricingUnavailable, t, usage.summary]
+    [effectiveSummary, i18n.language, pricingUnavailable, t]
   );
   const toggleMetric = (key: UsageMetricKey) => {
     if (pricingUnavailable && key === 'estimatedCost') return;
@@ -3315,16 +3332,27 @@ function UsageAnalyticsPageInner() {
                 <p>{t('usage_analytics.overview_trend_hint')}</p>
               </div>
             </div>
-            <UsageLineChart
-              timeline={usage.timeline}
-              selectedMetrics={DEFAULT_SELECTED_METRICS}
-              selectedBucket={usage.selectedBucket}
-              onSelectBucket={usage.selectBucket}
-            />
+            {isInitialLoading ? (
+              <ChartCardSkeleton
+                variant="chart"
+                bare
+                height={240}
+                testId="usage-analytics-chart-skeleton"
+                label={t('common.loading')}
+              />
+            ) : (
+              <UsageLineChart
+                timeline={usage.timeline}
+                selectedMetrics={DEFAULT_SELECTED_METRICS}
+                selectedBucket={usage.selectedBucket}
+                onSelectBucket={usage.selectBucket}
+              />
+            )}
           </section>
 
           <AnomalyPointsPanel
             rows={overviewAnomalySummary}
+            loading={isInitialLoading}
             onOpen={(row) => navigate(buildMonitoringDetailUrl(row, usage.filters))}
             onViewAll={() => usage.setActiveTab('trends')}
           />
@@ -3333,11 +3361,13 @@ function UsageAnalyticsPageInner() {
             <OverviewCard
               title={t('usage_analytics.model_overview_title')}
               rows={usage.modelRows}
+              loading={isInitialLoading}
               onViewAll={() => usage.setActiveTab('models')}
             />
             <OverviewCard
               title={t('usage_analytics.api_key_overview_title')}
               rows={usage.apiKeyRows}
+              loading={isInitialLoading}
               onViewAll={() => usage.setActiveTab('apiKeys')}
             />
           </section>
@@ -3349,7 +3379,11 @@ function UsageAnalyticsPageInner() {
                 <p>{t('usage_analytics.provider_overview_hint')}</p>
               </div>
             </div>
-            <ProviderOverviewPanel rows={usage.providerRows} onOpen={openProviderDetails} />
+            <ProviderOverviewPanel
+              rows={usage.providerRows}
+              loading={isInitialLoading}
+              onOpen={openProviderDetails}
+            />
           </section>
 
           {usage.selectedBucket ? (
@@ -3393,12 +3427,22 @@ function UsageAnalyticsPageInner() {
               })}
             </div>
             <div className={styles.chartCanvas}>
-              <UsageLineChart
-                timeline={usage.timeline}
-                selectedMetrics={displayState.selectedMetrics}
-                selectedBucket={usage.selectedBucket}
-                onSelectBucket={usage.selectBucket}
-              />
+              {isInitialLoading ? (
+                <ChartCardSkeleton
+                  variant="chart"
+                  bare
+                  height={240}
+                  testId="usage-analytics-chart-skeleton"
+                  label={t('common.loading')}
+                />
+              ) : (
+                <UsageLineChart
+                  timeline={usage.timeline}
+                  selectedMetrics={displayState.selectedMetrics}
+                  selectedBucket={usage.selectedBucket}
+                  onSelectBucket={usage.selectBucket}
+                />
+              )}
             </div>
           </section>
 
@@ -3467,7 +3511,11 @@ function UsageAnalyticsPageInner() {
                   <h2>{t('usage_analytics.health_trend_title')}</h2>
                 </div>
               </div>
-              <HealthTrendChart timeline={usage.timeline} />
+              {isInitialLoading ? (
+                <ChartCardSkeleton variant="chart" bare height={240} label={t('common.loading')} />
+              ) : (
+                <HealthTrendChart timeline={usage.timeline} />
+              )}
             </div>
             <div className={styles.panel}>
               <div className={styles.panelHeader}>
@@ -3476,7 +3524,11 @@ function UsageAnalyticsPageInner() {
                   <p>{t('usage_analytics.token_structure_hint')}</p>
                 </div>
               </div>
-              <TokenStructureChart timeline={usage.timeline} />
+              {isInitialLoading ? (
+                <ChartCardSkeleton variant="chart" bare height={240} label={t('common.loading')} />
+              ) : (
+                <TokenStructureChart timeline={usage.timeline} />
+              )}
             </div>
           </section>
 
@@ -3497,17 +3549,26 @@ function UsageAnalyticsPageInner() {
             <div className={styles.trendEntityGrid}>
               <div className={styles.trendEntityChart}>
                 <h3>{t('usage_analytics.model_compare_title')}</h3>
-                <EntityTrendChart series={usage.modelTrendSeries} metric={usage.trendMetric} />
+                {isInitialLoading && usage.modelTrendSeries.length === 0 ? (
+                  <ChartCardSkeleton variant="chart" bare height={240} label={t('common.loading')} />
+                ) : (
+                  <EntityTrendChart series={usage.modelTrendSeries} metric={usage.trendMetric} />
+                )}
               </div>
               <div className={styles.trendEntityChart}>
                 <h3>{t('usage_analytics.api_key_compare_title')}</h3>
-                <EntityTrendChart series={usage.apiKeyTrendSeries} metric={usage.trendMetric} />
+                {isInitialLoading && usage.apiKeyTrendSeries.length === 0 ? (
+                  <ChartCardSkeleton variant="chart" bare height={240} label={t('common.loading')} />
+                ) : (
+                  <EntityTrendChart series={usage.apiKeyTrendSeries} metric={usage.trendMetric} />
+                )}
               </div>
             </div>
           </section>
 
           <AnomalyPointsPanel
             rows={usage.anomalyPoints}
+            loading={isInitialLoading}
             onOpen={(row) => navigate(buildMonitoringDetailUrl(row, usage.filters))}
           />
         </>
@@ -3534,12 +3595,16 @@ function UsageAnalyticsPageInner() {
                 </Button>
               ) : null}
             </div>
-            <RankTable
-              rows={visibleModelRows}
-              type="model"
-              selectedId={usage.selectedModel?.id}
-              onSelect={(row) => usage.setSelectedModelId(row.id)}
-            />
+            {isInitialLoading && visibleModelRows.length === 0 ? (
+              <WorkspaceTableSkeleton rows={5} columns={5} label={t('common.loading')} />
+            ) : (
+              <RankTable
+                rows={visibleModelRows}
+                type="model"
+                selectedId={usage.selectedModel?.id}
+                onSelect={(row) => usage.setSelectedModelId(row.id)}
+              />
+            )}
           </section>
           <section className={styles.dualChartGrid}>
             <div className={styles.panel}>
@@ -3559,15 +3624,23 @@ function UsageAnalyticsPageInner() {
                   items={trendMetricItems}
                 />
               </div>
-              <EntityTrendChart
-                series={usage.modelTrendSeries}
-                metric={usage.trendMetric}
-                highlightId={usage.selectedModel?.id}
-              />
+              {isInitialLoading && usage.modelTrendSeries.length === 0 ? (
+                <ChartCardSkeleton variant="chart" bare height={240} label={t('common.loading')} />
+              ) : (
+                <EntityTrendChart
+                  series={usage.modelTrendSeries}
+                  metric={usage.trendMetric}
+                  highlightId={usage.selectedModel?.id}
+                />
+              )}
             </div>
             <div className={styles.panel}>
               <h2>{t('usage_analytics.cost_share_title')}</h2>
-              <CostShareChart rows={usage.modelRows} />
+              {isInitialLoading && usage.modelRows.length === 0 ? (
+                <ChartCardSkeleton variant="list" bare lines={4} height={176} label={t('common.loading')} />
+              ) : (
+                <CostShareChart rows={usage.modelRows} />
+              )}
             </div>
           </section>
           {usage.selectedModel ? (
@@ -3633,18 +3706,22 @@ function UsageAnalyticsPageInner() {
                   />
                 </div>
               </div>
-              <RankTable
-                rows={visibleApiKeyRows}
-                type="apiKey"
-                selectedId={usage.selectedApiKey?.apiKeyHash}
-                onSelect={(row) => {
-                  const apiKeyHash = getSelectableApiKeyHash(row.apiKeyHash);
-                  if (apiKeyHash) usage.setSelectedApiKeyHash(apiKeyHash);
-                }}
-                onCopyApiKey={(row) => {
-                  if (row.apiKeyCopyValue) void handleCopyApiKey(row.apiKeyCopyValue);
-                }}
-              />
+              {isInitialLoading && visibleApiKeyRows.length === 0 ? (
+                <WorkspaceTableSkeleton rows={5} columns={5} label={t('common.loading')} />
+              ) : (
+                <RankTable
+                  rows={visibleApiKeyRows}
+                  type="apiKey"
+                  selectedId={usage.selectedApiKey?.apiKeyHash}
+                  onSelect={(row) => {
+                    const apiKeyHash = getSelectableApiKeyHash(row.apiKeyHash);
+                    if (apiKeyHash) usage.setSelectedApiKeyHash(apiKeyHash);
+                  }}
+                  onCopyApiKey={(row) => {
+                    if (row.apiKeyCopyValue) void handleCopyApiKey(row.apiKeyCopyValue);
+                  }}
+                />
+              )}
             </div>
             <div className={styles.panel}>
               <div className={`${styles.panelHeader} ${styles.trendEntityHeader}`}>
@@ -3660,11 +3737,15 @@ function UsageAnalyticsPageInner() {
                   items={trendMetricItems}
                 />
               </div>
-              <EntityTrendChart
-                series={usage.selectedApiKeyTrendSeries}
-                metric={usage.trendMetric}
-                highlightId={usage.selectedApiKey?.apiKeyHash || usage.selectedApiKey?.id}
-              />
+              {isInitialLoading && usage.selectedApiKeyTrendSeries.length === 0 ? (
+                <ChartCardSkeleton variant="chart" bare height={240} label={t('common.loading')} />
+              ) : (
+                <EntityTrendChart
+                  series={usage.selectedApiKeyTrendSeries}
+                  metric={usage.trendMetric}
+                  highlightId={usage.selectedApiKey?.apiKeyHash || usage.selectedApiKey?.id}
+                />
+              )}
             </div>
             {usage.selectedApiKey ? (
               <DetailPanel
@@ -3696,20 +3777,24 @@ function UsageAnalyticsPageInner() {
                   {t('usage_analytics.view_exception_combinations')}
                 </button>
               </div>
-              <KeyAnomalyTable
-                canOpen={(row) => Boolean(getSelectableApiKeyHash(row.row.apiKeyHash))}
-                rows={usage.keyAnomalies}
-                locale={i18n.language}
-                onOpen={(row) => {
-                  const target = buildApiKeyMonitoringUrl(
-                    row.row.apiKeyHash || '',
-                    row.reasonKey === 'usage_analytics.anomaly_reason_error_rate'
-                      ? 'failed'
-                      : usage.filters.status
-                  );
-                  if (target) navigate(target);
-                }}
-              />
+              {isInitialLoading && usage.keyAnomalies.length === 0 ? (
+                <WorkspaceTableSkeleton rows={5} columns={5} label={t('common.loading')} />
+              ) : (
+                <KeyAnomalyTable
+                  canOpen={(row) => Boolean(getSelectableApiKeyHash(row.row.apiKeyHash))}
+                  rows={usage.keyAnomalies}
+                  locale={i18n.language}
+                  onOpen={(row) => {
+                    const target = buildApiKeyMonitoringUrl(
+                      row.row.apiKeyHash || '',
+                      row.reasonKey === 'usage_analytics.anomaly_reason_error_rate'
+                        ? 'failed'
+                        : usage.filters.status
+                    );
+                    if (target) navigate(target);
+                  }}
+                />
+              )}
             </div>
           </section>
         </>
@@ -3731,12 +3816,16 @@ function UsageAnalyticsPageInner() {
                   </p>
                 </div>
               </div>
-              <RankTable
-                rows={visibleCredentialRows}
-                type="credential"
-                selectedId={usage.selectedCredential?.id}
-                onSelect={(row) => usage.setSelectedCredentialId(row.id)}
-              />
+              {isInitialLoading && visibleCredentialRows.length === 0 ? (
+                <WorkspaceTableSkeleton rows={5} columns={5} label={t('common.loading')} />
+              ) : (
+                <RankTable
+                  rows={visibleCredentialRows}
+                  type="credential"
+                  selectedId={usage.selectedCredential?.id}
+                  onSelect={(row) => usage.setSelectedCredentialId(row.id)}
+                />
+              )}
             </div>
             <div className={styles.panel}>
               <div className={`${styles.panelHeader} ${styles.trendEntityHeader}`}>
@@ -3752,13 +3841,17 @@ function UsageAnalyticsPageInner() {
                   items={trendMetricItems}
                 />
               </div>
-              <EntityTrendChart
-                series={usage.credentialTrendSeries}
-                metric={usage.trendMetric}
-                loading={usage.credentialTrendLoading}
-                loaded={usage.credentialTrendLoaded}
-                error={usage.credentialTrendError}
-              />
+              {isInitialLoading && usage.credentialTrendSeries.length === 0 ? (
+                <ChartCardSkeleton variant="chart" bare height={240} label={t('common.loading')} />
+              ) : (
+                <EntityTrendChart
+                  series={usage.credentialTrendSeries}
+                  metric={usage.trendMetric}
+                  loading={usage.credentialTrendLoading}
+                  loaded={usage.credentialTrendLoaded}
+                  error={usage.credentialTrendError}
+                />
+              )}
             </div>
             {usage.selectedCredential ? (
               <DetailPanel
@@ -3805,21 +3898,25 @@ function UsageAnalyticsPageInner() {
                   <span>{t('usage_analytics.credential_warning_selected_only')}</span>
                 </label>
               </div>
-              <KeyAnomalyTable
-                rows={visibleCredentialAnomalies}
-                locale={i18n.language}
-                type="credential"
-                onOpen={(row) =>
-                  navigate(
-                    buildCredentialMonitoringUrl(
-                      row.row,
-                      row.reasonKey === 'usage_analytics.anomaly_reason_error_rate'
-                        ? 'failed'
-                        : usage.filters.status
+              {isInitialLoading && visibleCredentialAnomalies.length === 0 ? (
+                <WorkspaceTableSkeleton rows={5} columns={5} label={t('common.loading')} />
+              ) : (
+                <KeyAnomalyTable
+                  rows={visibleCredentialAnomalies}
+                  locale={i18n.language}
+                  type="credential"
+                  onOpen={(row) =>
+                    navigate(
+                      buildCredentialMonitoringUrl(
+                        row.row,
+                        row.reasonKey === 'usage_analytics.anomaly_reason_error_rate'
+                          ? 'failed'
+                          : usage.filters.status
+                      )
                     )
-                  )
-                }
-              />
+                  }
+                />
+              )}
             </div>
           </section>
         </>
@@ -3862,13 +3959,23 @@ function UsageAnalyticsPageInner() {
                 />
               </div>
             </div>
-            <UsageHeatmapChart
-              metric={usage.heatmapMetric}
-              points={usage.heatmap}
-              scaleMode={usage.heatmapScaleMode}
-              selectedCell={usage.selectedHeatmapCell}
-              onSelect={usage.selectHeatmapCell}
-            />
+            {isInitialLoading && usage.heatmap.length === 0 ? (
+              <ChartCardSkeleton
+                variant="chart"
+                bare
+                height={240}
+                testId="usage-analytics-chart-skeleton"
+                label={t('common.loading')}
+              />
+            ) : (
+              <UsageHeatmapChart
+                metric={usage.heatmapMetric}
+                points={usage.heatmap}
+                scaleMode={usage.heatmapScaleMode}
+                selectedCell={usage.selectedHeatmapCell}
+                onSelect={usage.selectHeatmapCell}
+              />
+            )}
           </section>
           <section className={styles.heatmapWorkspace}>
             {usage.selectedHeatmapCell ? (
@@ -3888,12 +3995,24 @@ function UsageAnalyticsPageInner() {
                 onSelectDate={usage.selectHeatmapDate}
               />
             ) : (
-              <HeatmapHighlightsPanel
-                highlights={usage.heatmapHighlights}
-                selectedCell={usage.selectedHeatmapCell}
-                timeZone={usage.browserTimeZone}
-                onSelect={usage.selectHeatmapCell}
-              />
+              isInitialLoading && usage.heatmap.length === 0 ? (
+                <div className={styles.panel}>
+                  <ChartCardSkeleton
+                    variant="list"
+                    bare
+                    lines={4}
+                    height={176}
+                    label={t('common.loading')}
+                  />
+                </div>
+              ) : (
+                <HeatmapHighlightsPanel
+                  highlights={usage.heatmapHighlights}
+                  selectedCell={usage.selectedHeatmapCell}
+                  timeZone={usage.browserTimeZone}
+                  onSelect={usage.selectHeatmapCell}
+                />
+              )
             )}
           </section>
         </>
@@ -3906,10 +4025,12 @@ function UsageAnalyticsPageInner() {
 function OverviewCard({
   title,
   rows,
+  loading = false,
   onViewAll,
 }: {
   title: string;
   rows: UsageRankRow[];
+  loading?: boolean;
   onViewAll: () => void;
 }) {
   const { t } = useTranslation();
@@ -3921,17 +4042,23 @@ function OverviewCard({
           {t('usage_analytics.view_all')}
         </button>
       </div>
-      <CostRankChart rows={rows} title={title} />
+      {loading && rows.length === 0 ? (
+        <ChartCardSkeleton variant="list" bare lines={4} height={176} label={t('common.loading')} />
+      ) : (
+        <CostRankChart rows={rows} title={title} />
+      )}
     </div>
   );
 }
 
 function AnomalyPointsPanel({
   rows,
+  loading = false,
   onOpen,
   onViewAll,
 }: {
   rows: UsageServerAnomaly[];
+  loading?: boolean;
   onOpen: (row: UsageServerAnomaly) => void;
   onViewAll?: () => void;
 }) {
@@ -3951,10 +4078,14 @@ function AnomalyPointsPanel({
         ) : null}
       </div>
       {rows.length === 0 ? (
-        <div className={styles.inlineEmpty}>
-          <IconInbox size={22} />
-          <span>{t('usage_analytics.anomaly_none')}</span>
-        </div>
+        loading ? (
+          <WorkspaceTableSkeleton rows={3} columns={5} label={t('common.loading')} />
+        ) : (
+          <div className={styles.inlineEmpty}>
+            <IconInbox size={22} />
+            <span>{t('usage_analytics.anomaly_none')}</span>
+          </div>
+        )
       ) : (
         <div className={styles.tableWrap}>
           <table className={styles.anomalyTable}>

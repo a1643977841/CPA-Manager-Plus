@@ -35,6 +35,11 @@ import { Modal } from '@/components/ui/Modal';
 import { Select } from '@/components/ui/Select';
 import { MultiSelect } from '@/components/ui/MultiSelect';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import {
+  MetricSummaryGridSkeleton,
+  WorkspaceCardsSkeleton,
+  WorkspaceTableSkeleton,
+} from '@/components/ui/Skeleton';
 import { SortControl } from '@/components/ui/SortControl';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
@@ -89,6 +94,7 @@ import {
 } from '@/hooks';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
+import { useIsRouteActive } from '@/router/routeActivity';
 import {
   getAuthFileIcon,
   parseExcludedModelsText,
@@ -184,6 +190,13 @@ import {
   loadAccountCredentialEvidenceBoundaryState,
   saveAccountCredentialEvidenceBoundaryState,
 } from '@/features/accounts/model/accountCredentialEvidenceStorage';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
 import {
   acknowledgeAccountCredentialMutationMarkers,
   createAccountCredentialMutationBaseline,
@@ -531,6 +544,14 @@ const MAX_CONCURRENT_QUOTA_REFRESH_PROVIDERS = 3;
 const MAX_CONCURRENT_ACCOUNT_HISTORY_REQUESTS = 2;
 const PASSIVE_ACCOUNTS_EVIDENCE_REFRESH_MS = 60_000;
 const CREDENTIAL_EVIDENCE_UNIQUE_FILE_NAME_BOUNDARY_PREFIX = 'unique-file-name\u0000';
+const ACCOUNT_HISTORY_SWR_PREFIX = 'accounts-history-map';
+
+type ScopedAccountHistory = {
+  item: MonitoringAccountHistoryItem;
+  identitySignature: string;
+};
+
+type AccountHistorySwrEntries = Array<[string, ScopedAccountHistory]>;
 const CREDENTIAL_EVIDENCE_SOURCE_FILE_BOUNDARY_PREFIX = 'source-file\u0000';
 const CREDENTIAL_EVIDENCE_PROVIDER_BOUNDARY_PREFIX = 'provider\u0000';
 const ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES = new Set(['pro', 'ultra', 'ultra-lite']);
@@ -1469,6 +1490,7 @@ export function AccountsPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
+  const isRouteActive = useIsRouteActive();
   const showNotification = useNotificationStore((state) => state.showNotification);
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
   const hideConfirmation = useNotificationStore((state) => state.hideConfirmation);
@@ -1685,6 +1707,8 @@ export function AccountsPage() {
     () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
   );
   const previousDocumentVisibleRef = useRef(documentVisible);
+  const previousRouteActiveRef = useRef(isRouteActive);
+  const lastPassiveRefreshAtRef = useRef<number | null>(null);
   const [healthMode, setHealthMode] = useState<CredentialHealthInspectionMode>(
     () => initialWorkspaceUrlState.healthMode
   );
@@ -1791,13 +1815,36 @@ export function AccountsPage() {
     () => initialWorkspaceUrlState.pageSize
   );
   const [usageRows, setUsageRows] = useState<UsageValueRow[]>([]);
-  type ScopedAccountHistory = {
-    item: MonitoringAccountHistoryItem;
-    identitySignature: string;
-  };
+  const accountHistorySwrScopeKey = buildSwrScopeKey([
+    apiBase,
+    featureAvailability.managerServiceBase,
+    managementKey,
+    connectionFingerprint,
+  ]);
+  const accountHistorySwrQueryKey = useMemo(
+    () => [ACCOUNT_HISTORY_SWR_PREFIX, featureAvailability.managerServiceBase ?? ''] as const,
+    [featureAvailability.managerServiceBase]
+  );
+  const canUseAccountHistorySwrCache = Boolean(
+    featureAvailability.requestMonitoringAvailable &&
+      featureAvailability.managerServiceBase &&
+      managementKey &&
+      connectionFingerprint
+  );
+  const accountHistorySwrScopeKeyRef = useRef(
+    canUseAccountHistorySwrCache ? accountHistorySwrScopeKey : ''
+  );
   const [accountHistoryByRowKey, setAccountHistoryByRowKey] = useState<
     Map<string, ScopedAccountHistory>
-  >(() => new Map());
+  >(() => {
+    if (!canUseAccountHistorySwrCache) return new Map();
+    const snapshot = readSwrSnapshot<AccountHistorySwrEntries>(
+      accountHistorySwrScopeKey,
+      accountHistorySwrQueryKey
+    );
+    return snapshot?.data?.length ? new Map(snapshot.data) : new Map();
+  });
+  const accountHistoryByRowKeyRef = useRef(accountHistoryByRowKey);
   const [accountHistoryLoading, setAccountHistoryLoading] = useState(false);
   const [accountHistoryErrorsByRowKey, setAccountHistoryErrorsByRowKey] = useState<
     Map<string, string>
@@ -2105,6 +2152,7 @@ export function AccountsPage() {
   // would restore the accounts URL and strand the legacy redirect.
   const accountsRoutePathnameRef = useRef(location.pathname);
   const hasProcessedInitialWorkspaceLocationRef = useRef(false);
+  const lastAppliedLocationSearchRef = useRef<string | null>(null);
   const currentHashHistoryStateRef = useRef<unknown>(
     typeof window === 'undefined' ? null : window.history?.state
   );
@@ -2180,7 +2228,7 @@ export function AccountsPage() {
   }, []);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (!isRouteActive || typeof window === 'undefined') return undefined;
     const bump = () => setCooldownLockTick((current) => current + 1);
     const handleStorage = (event: StorageEvent) => {
       if (event.key === null || event.key.startsWith('cpamp:codex-reset')) {
@@ -2193,7 +2241,7 @@ export function AccountsPage() {
       window.removeEventListener('storage', handleStorage);
       window.removeEventListener('focus', bump);
     };
-  }, []);
+  }, [isRouteActive]);
 
   useLayoutEffect(() => {
     const previousConnectionFingerprint = oauthEditorConnectionFingerprintRef.current;
@@ -2712,6 +2760,13 @@ export function AccountsPage() {
       setHistoryRefreshing(false);
       return;
     }
+    const prevAccountHistorySwrScopeKey = accountHistorySwrScopeKeyRef.current;
+    accountHistorySwrScopeKeyRef.current = canUseAccountHistorySwrCache
+      ? accountHistorySwrScopeKey
+      : '';
+    if (prevAccountHistorySwrScopeKey) {
+      invalidateSwr(ACCOUNT_HISTORY_SWR_PREFIX, prevAccountHistorySwrScopeKey);
+    }
     quotaCooldownRequestIdRef.current += 1;
     accountHistoryAutoAbortRef.current?.abort();
     accountHistoryAutoAbortRef.current = null;
@@ -2755,6 +2810,7 @@ export function AccountsPage() {
     setQuotaCooldowns(new Map());
     setAccountActionCandidates([]);
     setHeaderSnapshotLoadedKey('');
+    accountHistoryByRowKeyRef.current = new Map();
     setAccountHistoryByRowKey((current) => (current.size === 0 ? current : new Map()));
     setAccountHistoryLoading(false);
     setAccountHistoryErrorsByRowKey((current) => (current.size === 0 ? current : new Map()));
@@ -2781,6 +2837,8 @@ export function AccountsPage() {
     setDetailEventsError('');
     setSuppressedInspectionResultKeys(readCompletedAccountReauthResultKeys(connectionFingerprint));
   }, [
+    accountHistorySwrScopeKey,
+    canUseAccountHistorySwrCache,
     connectionFingerprint,
     featureAvailability.checking,
     featureAvailability.managerServiceBase,
@@ -2832,11 +2890,16 @@ export function AccountsPage() {
         ? Promise.resolve()
         : synchronizedDirectReauth || synchronizedExternalArtifacts
           ? Promise.resolve()
-          : loadFiles(),
+          : loadFiles({ force: true }),
       loadHeaderSnapshots(),
     ]);
+    if (canUseAccountHistorySwrCache && activeCredentialEvidenceScopeKeyRef.current === refreshScopeKey) {
+      invalidateSwr(ACCOUNT_HISTORY_SWR_PREFIX, accountHistorySwrScopeKey);
+    }
     setAccountHistoryAutoRefreshRevision((current) => current + 1);
   }, [
+    accountHistorySwrScopeKey,
+    canUseAccountHistorySwrCache,
     credentialEvidenceScopeKey,
     loadFiles,
     loadHeaderSnapshots,
@@ -2871,6 +2934,7 @@ export function AccountsPage() {
   const canPassivelyRefreshAuthFilesRef = useRef(canPassivelyRefreshAuthFiles);
   canPassivelyRefreshAuthFilesRef.current = canPassivelyRefreshAuthFiles;
   const refreshPassiveAccountsEvidence = useCallback(async () => {
+    lastPassiveRefreshAtRef.current = Date.now();
     const refreshScopeKey = credentialEvidenceScopeKey;
     const refreshId = ++passiveAccountsRefreshIdRef.current;
     const isCurrentPassiveRefresh = () =>
@@ -2941,15 +3005,57 @@ export function AccountsPage() {
   useEffect(() => {
     const regainedVisibility = documentVisible && !previousDocumentVisibleRef.current;
     previousDocumentVisibleRef.current = documentVisible;
-    if (!regainedVisibility || activeView !== 'accounts' || !canPassivelyRefreshAccounts) return;
+    if (
+      !isRouteActive ||
+      !regainedVisibility ||
+      activeView !== 'accounts' ||
+      !canPassivelyRefreshAccounts
+    ) {
+      return;
+    }
     void refreshPassiveAccountsEvidence();
-  }, [activeView, canPassivelyRefreshAccounts, documentVisible, refreshPassiveAccountsEvidence]);
+  }, [
+    activeView,
+    canPassivelyRefreshAccounts,
+    documentVisible,
+    isRouteActive,
+    refreshPassiveAccountsEvidence,
+  ]);
+
+  useEffect(() => {
+    const regainedRouteActivity = isRouteActive && !previousRouteActiveRef.current;
+    previousRouteActiveRef.current = isRouteActive;
+    if (!isRouteActive) return;
+    const now = Date.now();
+    if (lastPassiveRefreshAtRef.current === null) {
+      lastPassiveRefreshAtRef.current = now;
+      return;
+    }
+    if (
+      !regainedRouteActivity ||
+      !documentVisible ||
+      activeView !== 'accounts' ||
+      !canPassivelyRefreshAccounts
+    ) {
+      return;
+    }
+    if (now - lastPassiveRefreshAtRef.current < PASSIVE_ACCOUNTS_EVIDENCE_REFRESH_MS) {
+      return;
+    }
+    void refreshPassiveAccountsEvidence();
+  }, [
+    activeView,
+    canPassivelyRefreshAccounts,
+    documentVisible,
+    isRouteActive,
+    refreshPassiveAccountsEvidence,
+  ]);
 
   useInterval(
     () => {
       void refreshPassiveAccountsEvidence();
     },
-    activeView === 'accounts' && documentVisible && canPassivelyRefreshAccounts
+    isRouteActive && activeView === 'accounts' && documentVisible && canPassivelyRefreshAccounts
       ? PASSIVE_ACCOUNTS_EVIDENCE_REFRESH_MS
       : null
   );
@@ -6247,21 +6353,30 @@ export function AccountsPage() {
   );
 
   useEffect(() => {
+    if (!isRouteActive) return;
     const pendingSearches = pendingWorkspaceSearchesRef.current;
     const echoIndex = pendingSearches.indexOf(location.search);
     if (echoIndex >= 0) {
       // A URL this page wrote from its own state. The state may already be newer
       // (fast typing), so re-applying this older URL would drop the latest input.
       pendingSearches.splice(0, echoIndex + 1);
+      lastAppliedLocationSearchRef.current = location.search;
       return;
     }
     pendingSearches.length = 0;
+    if (
+      hasProcessedInitialWorkspaceLocationRef.current &&
+      lastAppliedLocationSearchRef.current === location.search
+    ) {
+      return;
+    }
     const fallback = hasProcessedInitialWorkspaceLocationRef.current
       ? DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
       : initialWorkspaceUiState;
     hasProcessedInitialWorkspaceLocationRef.current = true;
+    lastAppliedLocationSearchRef.current = location.search;
     applyWorkspaceUrlState(location.search, fallback);
-  }, [applyWorkspaceUrlState, initialWorkspaceUiState, location.search]);
+  }, [applyWorkspaceUrlState, initialWorkspaceUiState, isRouteActive, location.search]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -6270,7 +6385,7 @@ export function AccountsPage() {
 
   useEffect(() => {
     // Write URL state back only while this page still owns the route.
-    if (location.pathname !== accountsRoutePathnameRef.current) return;
+    if (!isRouteActive || location.pathname !== accountsRoutePathnameRef.current) return;
     if (syncingWorkspaceLocationRef.current) {
       syncingWorkspaceLocationRef.current = false;
       return;
@@ -6288,10 +6403,10 @@ export function AccountsPage() {
     lastWorkspaceNavigationRef.current = nextSearch;
     pendingWorkspaceSearchesRef.current.push(nextSearch);
     navigate({ pathname: location.pathname, search: nextSearch }, { replace: true });
-  }, [location.pathname, location.search, navigate, workspaceUrlState]);
+  }, [isRouteActive, location.pathname, location.search, navigate, workspaceUrlState]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
+    if (!isRouteActive || typeof window === 'undefined') return undefined;
     const syncWorkspaceFromHash = () => {
       if (configurationEditor.dirty || configurationEditor.state?.saving) return;
       applyWorkspaceUrlState(
@@ -6301,10 +6416,16 @@ export function AccountsPage() {
     };
     window.addEventListener('hashchange', syncWorkspaceFromHash);
     return () => window.removeEventListener('hashchange', syncWorkspaceFromHash);
-  }, [applyWorkspaceUrlState, configurationEditor.dirty, configurationEditor.state?.saving]);
+  }, [
+    applyWorkspaceUrlState,
+    configurationEditor.dirty,
+    configurationEditor.state?.saving,
+    isRouteActive,
+  ]);
 
   useEffect(() => {
     if (
+      !isRouteActive ||
       typeof window === 'undefined' ||
       !window.history ||
       typeof window.history.replaceState !== 'function'
@@ -6360,6 +6481,7 @@ export function AccountsPage() {
     configurationEditor.dirty,
     configurationSaving,
     confirmConfigurationDiscard,
+    isRouteActive,
     location.hash,
     location.pathname,
     location.search,
@@ -7430,6 +7552,9 @@ export function AccountsPage() {
       const mergeResult = targetEntries !== undefined;
       const controllerRef = mergeResult ? accountHistoryTargetAbortRef : accountHistoryAutoAbortRef;
       const managerServiceBase = featureAvailability.managerServiceBase;
+      const capturedSwrScopeKey = accountHistorySwrScopeKey;
+      const capturedSwrQueryKey = accountHistorySwrQueryKey;
+      const capturedCanUseSwrCache = canUseAccountHistorySwrCache;
       const outcomes = new Map<string, AccountHistoryLoadOutcome>();
       if (!mergeResult) {
         const activeRowKeys = new Set(entries.map((entry) => entry.rowKey));
@@ -7437,6 +7562,11 @@ export function AccountsPage() {
           accountHistoryRequestVersionsRef.current,
           activeRowKeys
         );
+        const retainedHistory = retainAccountHistoryRowKeys(
+          accountHistoryByRowKeyRef.current,
+          activeRowKeys
+        );
+        accountHistoryByRowKeyRef.current = retainedHistory;
         setAccountHistoryByRowKey((current) => retainAccountHistoryRowKeys(current, activeRowKeys));
         setAccountHistoryErrorsByRowKey((current) =>
           retainAccountHistoryRowKeys(current, activeRowKeys)
@@ -7465,6 +7595,7 @@ export function AccountsPage() {
         // A temporary monitoring capability check must not blank already loaded
         // history. Connection changes are cleared by the connection-scope effect.
         if (!mergeResult && entries.length === 0) {
+          accountHistoryByRowKeyRef.current = new Map();
           setAccountHistoryByRowKey((current) => (current.size === 0 ? current : new Map()));
         }
         setAccountHistoryLoading(accountHistoryPendingRequestsRef.current.size > 0);
@@ -7496,6 +7627,9 @@ export function AccountsPage() {
         entries.forEach((entry) => next.delete(entry.rowKey));
         return next.size === current.size ? current : next;
       });
+      const swrWriteToken = capturedCanUseSwrCache
+        ? captureSwrWriteToken(capturedSwrScopeKey, capturedSwrQueryKey)
+        : undefined;
       try {
         const batches = buildAccountHistoryTargetBatches(entries);
         const batchResults = await mapWithConcurrency(
@@ -7535,37 +7669,50 @@ export function AccountsPage() {
             (item, rowKey) => nextHistory.set(rowKey, item)
           );
         });
-        setAccountHistoryByRowKey((current) => {
-          const merged = mergeResult
-            ? new Map(current)
-            : new Map<string, ScopedAccountHistory>();
-          entries.forEach((entry) => {
-            const requestVersion = requestVersions.get(entry.rowKey);
-            if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
-              if (!mergeResult) {
-                const currentItem = current.get(entry.rowKey);
-                if (currentItem) merged.set(entry.rowKey, currentItem);
-              }
-              return;
+        const currentHistory = accountHistoryByRowKeyRef.current;
+        const merged = mergeResult
+          ? new Map(currentHistory)
+          : new Map<string, ScopedAccountHistory>();
+        entries.forEach((entry) => {
+          const requestVersion = requestVersions.get(entry.rowKey);
+          if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
+            if (!mergeResult) {
+              const currentItem = currentHistory.get(entry.rowKey);
+              if (currentItem) merged.set(entry.rowKey, currentItem);
             }
-            if (failedRows.has(entry.rowKey)) {
-              if (!mergeResult) {
-                const currentItem = current.get(entry.rowKey);
-                if (currentItem) merged.set(entry.rowKey, currentItem);
-              }
-              return;
+            return;
+          }
+          if (failedRows.has(entry.rowKey)) {
+            if (!mergeResult) {
+              const currentItem = currentHistory.get(entry.rowKey);
+              if (currentItem) merged.set(entry.rowKey, currentItem);
             }
-            merged.delete(entry.rowKey);
-            const nextItem = nextHistory.get(entry.rowKey);
-            if (nextItem) {
-              merged.set(entry.rowKey, {
-                item: nextItem,
-                identitySignature: accountHistoryIdentityByRowKey.get(entry.rowKey) ?? '',
-              });
-            }
-          });
-          return merged;
+            return;
+          }
+          merged.delete(entry.rowKey);
+          const nextItem = nextHistory.get(entry.rowKey);
+          if (nextItem) {
+            merged.set(entry.rowKey, {
+              item: nextItem,
+              identitySignature: accountHistoryIdentityByRowKey.get(entry.rowKey) ?? '',
+            });
+          }
         });
+        accountHistoryByRowKeyRef.current = merged;
+        setAccountHistoryByRowKey(merged);
+        if (
+          capturedCanUseSwrCache &&
+          merged.size > 0 &&
+          isMountedRef.current &&
+          accountHistorySwrScopeKeyRef.current === capturedSwrScopeKey
+        ) {
+          writeSwrSnapshot<AccountHistorySwrEntries>(
+            capturedSwrScopeKey,
+            capturedSwrQueryKey,
+            Array.from(merged.entries()),
+            swrWriteToken
+          );
+        }
         setAccountHistoryErrorsByRowKey((current) => {
           const next = new Map(current);
           entries.forEach((entry) => {
@@ -7628,7 +7775,10 @@ export function AccountsPage() {
     [
       accountHistoryAutoContextKey,
       accountHistoryIdentityByRowKey,
+      accountHistorySwrQueryKey,
+      accountHistorySwrScopeKey,
       accountHistoryTargets,
+      canUseAccountHistorySwrCache,
       featureAvailability.checking,
       featureAvailability.managerServiceBase,
       featureAvailability.requestMonitoringAvailable,
@@ -9264,6 +9414,9 @@ export function AccountsPage() {
         };
         setHistoryRefreshing(true);
         try {
+          if (canUseAccountHistorySwrCache) {
+            invalidateSwr(ACCOUNT_HISTORY_SWR_PREFIX, accountHistorySwrScopeKey);
+          }
           const outcomes = await loadAccountHistory(buildAccountHistoryTargetEntries([row]));
           if (!isCurrentContext()) return;
           if (row.provider === CODEX_CONFIG.type) {
@@ -9292,6 +9445,8 @@ export function AccountsPage() {
       return refreshPromise;
     },
     [
+      accountHistorySwrScopeKey,
+      canUseAccountHistorySwrCache,
       connectionFingerprint,
       featureAvailability.checking,
       featureAvailability.managerServiceBase,
@@ -13118,7 +13273,7 @@ export function AccountsPage() {
   );
 
   const renderMobileFilterPanel = () => {
-    if (!isMobileFiltersOpen || typeof document === 'undefined') return null;
+    if (!isRouteActive || !isMobileFiltersOpen || typeof document === 'undefined') return null;
 
     return createPortal(
       <div className={styles.mobileFilterLayer}>
@@ -14190,7 +14345,7 @@ export function AccountsPage() {
 
     return (
       <WorkspaceListPanel<AccountsLayoutMode>
-        showHeader={paged && rows.length > 0}
+        showHeader={paged && (rows.length > 0 || initialLoading)}
         headerClassName={
           !isSelectionMode && !hasSelection ? styles.accountsHeaderIdle : undefined
         }
@@ -14244,7 +14399,15 @@ export function AccountsPage() {
           ariaLabel: t('accounts.view_mode_switcher', { defaultValue: '视图模式' }),
           hidden: viewSwitcherHidden,
         }}
-        empty={rowsToRender.length === 0}
+        loading={initialLoading && !hasLoaded}
+        loadingFallback={
+          effectiveLayoutMode === 'grid' ? (
+            <WorkspaceCardsSkeleton count={6} columns={3} testId="accounts-list-skeleton" />
+          ) : (
+            <WorkspaceTableSkeleton rows={8} columns={6} testId="accounts-list-skeleton" />
+          )
+        }
+        empty={!initialLoading && rowsToRender.length === 0}
         emptyFallback={renderAccountEmptyState()}
         footer={
           paged && filteredRows.length > 0 ? (
@@ -15609,7 +15772,7 @@ export function AccountsPage() {
     return (
       <Drawer
         key={selectedRow.selectionKey}
-        open
+        open={isRouteActive}
         onClose={closeAccountDetail}
         onBeforeClose={confirmConfigurationDiscard}
         closeDisabled={configurationSaving}
@@ -15806,15 +15969,20 @@ export function AccountsPage() {
 
   const renderAccountsOverview = () => (
     <>
-      {hasLoaded ? <AccountMetricsGrid metrics={metrics} /> : null}
-      {error ? <div className={styles.errorBox}>{error}</div> : null}
-      {initialLoading ? (
-        <div className={styles.loadingPanel}>
-          <LoadingSpinner />
-        </div>
-      ) : hasLoaded ? (
-        renderAccountCards()
+      {hasLoaded ? (
+        <AccountMetricsGrid metrics={metrics} />
+      ) : initialLoading ? (
+        <section className={styles.metricsSection} aria-label={t('accounts.metrics_label')}>
+          <MetricSummaryGridSkeleton
+            count={6}
+            columns={6}
+            className={styles.metricsGrid}
+            testId="accounts-metrics-skeleton"
+          />
+        </section>
       ) : null}
+      {error ? <div className={styles.errorBox}>{error}</div> : null}
+      {initialLoading || hasLoaded ? renderAccountCards() : null}
       {renderDetailDrawer()}
     </>
   );
@@ -16082,7 +16250,7 @@ export function AccountsPage() {
         onSaved={reloadOauthRules}
       />
       <Modal
-        open={batchPriorityOpen}
+        open={batchPriorityOpen && isRouteActive}
         onClose={() => {
           if (!batchFieldsUpdating) setBatchPriorityOpen(false);
         }}
@@ -16138,7 +16306,7 @@ export function AccountsPage() {
         onSuccess={handleCodexReauthSuccess}
       />
       <CodexResetCreditModal
-        open={codexResetModalState !== null}
+        open={codexResetModalState !== null && isRouteActive}
         phase={codexResetModalState?.phase ?? 'confirming'}
         accountName={codexResetModalState?.displayName ?? ''}
         availableCount={codexResetModalState?.availableCount ?? null}

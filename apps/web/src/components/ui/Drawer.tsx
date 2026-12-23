@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { useIsRouteActive } from '@/router/routeActivity';
 import { IconX } from './icons';
 import {
   acquireOverlayScrollLock,
@@ -57,16 +58,23 @@ export function Drawer({
   const { t } = useTranslation();
   const titleId = useId();
   const resolvedCloseLabel = closeLabel || t('common.close');
+  const isRouteActive = useIsRouteActive();
+  const effectiveOpen = open && isRouteActive;
   const [phase, setPhase] = useState<DrawerPhase>('closed');
+  if (!isRouteActive && phase !== 'closed') {
+    setPhase('closed');
+  }
   const phaseRef = useRef<DrawerPhase>(phase);
   phaseRef.current = phase;
+  const isRouteActiveRef = useRef(isRouteActive);
+  isRouteActiveRef.current = isRouteActive;
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeRequestPendingRef = useRef(false);
   const closeRequestTokenRef = useRef(0);
   const internalCloseCompletedRef = useRef(false);
-  const previousOpenRef = useRef(open);
-  const openRef = useRef(open);
-  openRef.current = open;
+  const previousOpenRef = useRef(effectiveOpen);
+  const openRef = useRef(effectiveOpen);
+  openRef.current = effectiveOpen;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const onBeforeCloseRef = useRef(onBeforeClose);
@@ -97,14 +105,20 @@ export function Drawer({
   useEffect(() => {
     let cancelled = false;
 
-    if (previousOpenRef.current !== open) {
-      previousOpenRef.current = open;
+    if (previousOpenRef.current !== effectiveOpen) {
+      previousOpenRef.current = effectiveOpen;
       closeRequestTokenRef.current += 1;
       closeRequestPendingRef.current = false;
       overlayPointerIdsRef.current.clear();
     }
 
-    if (open) {
+    if (!isRouteActive) {
+      internalCloseCompletedRef.current = false;
+      if (closeTimerRef.current !== null) {
+        globalThis.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    } else if (effectiveOpen) {
       internalCloseCompletedRef.current = false;
       if (closeTimerRef.current !== null) {
         globalThis.clearTimeout(closeTimerRef.current);
@@ -133,7 +147,7 @@ export function Drawer({
     return () => {
       cancelled = true;
     };
-  }, [open, startClose]);
+  }, [effectiveOpen, isRouteActive, startClose]);
 
   useEffect(() => {
     return () => {
@@ -196,9 +210,9 @@ export function Drawer({
     overlayPointerIdsRef.current.delete(event.pointerId);
   }, []);
 
-  const isVisible = phase !== 'closed';
-  const isClosing = phase === 'closing';
-  const isActive = open || isVisible;
+  const isVisible = isRouteActive && phase !== 'closed';
+  const isClosing = isRouteActive && phase === 'closing';
+  const isActive = effectiveOpen || isVisible;
 
   useEffect(() => {
     if (!isActive) return;
@@ -212,14 +226,14 @@ export function Drawer({
     return () => {
       const target = previouslyFocusedRef.current;
       previouslyFocusedRef.current = null;
-      if (typeof target?.focus === 'function') {
+      if (isRouteActiveRef.current && typeof target?.focus === 'function') {
         target.focus();
       }
     };
   }, [isActive]);
 
   useEffect(() => {
-    if (!open || typeof document === 'undefined' || typeof window === 'undefined') return;
+    if (!effectiveOpen || typeof document === 'undefined' || typeof window === 'undefined') return;
 
     const focusTimer = globalThis.setTimeout(() => {
       if (typeof panelRef.current?.focus === 'function') {
@@ -228,7 +242,7 @@ export function Drawer({
     }, 0);
 
     return () => globalThis.clearTimeout(focusTimer);
-  }, [open]);
+  }, [effectiveOpen]);
 
   const drawerTokenRef = useRef<symbol | null>(null);
 
@@ -258,7 +272,7 @@ export function Drawer({
         }
         event.preventDefault();
         event.stopImmediatePropagation?.();
-        if (isClosing || !open) return;
+        if (isClosing || !effectiveOpen) return;
         void handleClose();
         return;
       }
@@ -267,7 +281,7 @@ export function Drawer({
 
       const token = drawerTokenRef.current;
       if (!token || hasOpenModal() || !isTopmostDrawer(token)) return;
-      if (isClosing || !open) {
+      if (isClosing || !effectiveOpen) {
         event.preventDefault();
         return;
       }
@@ -315,7 +329,7 @@ export function Drawer({
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [getFocusableElements, handleClose, isActive, isClosing, open]);
+  }, [effectiveOpen, getFocusableElements, handleClose, isActive, isClosing]);
   if (!isVisible) return null;
 
   const overlayClass = [

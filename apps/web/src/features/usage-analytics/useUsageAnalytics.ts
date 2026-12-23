@@ -9,6 +9,7 @@ import { readString } from '@/features/monitoring/model/base';
 import type { MonitoringChannelMeta } from '@/features/monitoring/model/types';
 import { loadMonitoringMetaPayload } from '@/features/monitoring/services/monitoringMetaService';
 import { useAuthStore, useConfigStore } from '@/stores';
+import { useIsRouteActive } from '@/router/routeActivity';
 import type { AuthFileItem } from '@/types/authFile';
 import type { CredentialInfo } from '@/types/sourceInfo';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
@@ -97,6 +98,7 @@ export function useUsageAnalytics(language?: string) {
   const config = useConfigStore((state) => state.config);
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
+  const isRouteActive = useIsRouteActive();
   const { apiKeyAliases, apiKeyAliasesLoaded, apiKeyAliasesError, loadApiKeyAliases } =
     useUsageData({
       loadUsageEvents: false,
@@ -190,6 +192,7 @@ export function useUsageAnalytics(language?: string) {
   // Re-sync runtime state from externally changed URL params (for example browser
   // back/forward) before the state->URL effect runs in the same commit.
   useEffect(() => {
+    if (!isRouteActive) return;
     if (currentSearch === prevSearchRef.current) return;
     prevSearchRef.current = currentSearch;
     if (currentSearch === pendingWrittenSearchRef.current) {
@@ -207,11 +210,12 @@ export function useUsageAnalytics(language?: string) {
       apiKeyHash: getSelectableApiKeyHash(parsed.filters.apiKeyHash) || 'all',
     });
     setActiveTabState(parsed.activeTab);
-  }, [applyFiltersState, currentSearch, searchParams]);
+  }, [applyFiltersState, currentSearch, isRouteActive, searchParams]);
 
   // Reflect state changes into the URL. Skip when the commit just synced from an
   // external URL change so browser back/forward is never clobbered.
   useEffect(() => {
+    if (!isRouteActive) return;
     const skipWrite = skipNextUrlWriteRef.current;
     skipNextUrlWriteRef.current = false;
     if (skipWrite || !apiKeyResolutionSettled) return;
@@ -223,7 +227,14 @@ export function useUsageAnalytics(language?: string) {
     }
     pendingWrittenSearchRef.current = nextSearch;
     setSearchParams(nextParams, { replace: true });
-  }, [activeTabState, apiKeyResolutionSettled, currentSearch, filters, setSearchParams]);
+  }, [
+    activeTabState,
+    apiKeyResolutionSettled,
+    currentSearch,
+    filters,
+    isRouteActive,
+    setSearchParams,
+  ]);
   useEffect(() => {
     if (!apiKeyIdParam) {
       setAppliedApiKeyId('');
@@ -1085,10 +1096,21 @@ export function useUsageAnalytics(language?: string) {
     setSelectedApiKeyHash(getSelectableApiKeyHash(hash));
   }, []);
 
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const handledRefreshNonceRef = useRef(0);
+
   const refresh = useCallback(() => {
     setNowMs(Date.now());
+    setRefreshNonce((prev) => prev + 1);
     void loadApiKeyAliases();
     void loadMonitoringMeta();
+  }, [loadApiKeyAliases, loadMonitoringMeta]);
+
+  useEffect(() => {
+    if (refreshNonce === 0 || refreshNonce === handledRefreshNonceRef.current) {
+      return;
+    }
+    handledRefreshNonceRef.current = refreshNonce;
     void analytics.refresh({ force: true });
     void filterSelectorsAnalytics.refresh({ force: true });
     if (selectedApiKeyTimelineAnalytics.enabled) {
@@ -1104,16 +1126,26 @@ export function useUsageAnalytics(language?: string) {
       void heatmapDateAnalytics.refresh({ force: true });
     }
   }, [
+    refreshNonce,
     analytics,
     apiKeyTrendAnalytics,
     filterSelectorsAnalytics,
     heatmapDateAnalytics,
-    loadApiKeyAliases,
-    loadMonitoringMeta,
     selectedApiKeyTimelineAnalytics,
     selectedCredentialTimelineAnalytics,
     selectedHeatmapDate,
   ]);
+
+  const wasRouteActiveRef = useRef(isRouteActive);
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+  useEffect(() => {
+    const wasActive = wasRouteActiveRef.current;
+    wasRouteActiveRef.current = isRouteActive;
+    if (!wasActive && isRouteActive) {
+      refreshRef.current();
+    }
+  }, [isRouteActive]);
 
   return {
     filters,

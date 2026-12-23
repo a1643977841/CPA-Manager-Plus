@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RouteActivityContext } from '@/router/routeActivity';
 import {
   useMonitoringAnalytics,
   type UseMonitoringAnalyticsParams,
@@ -1633,5 +1634,63 @@ describe('useUsageAnalytics request orchestration', () => {
     expect(
       JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}').activeTab
     ).toBe('trends');
+  });
+
+  it('skips URL updates while inactive and refreshes time bounds and analytics on reactivation', async () => {
+    const renderWithActivity = async (active: boolean) => {
+      await act(async () => {
+        renderer?.update(
+          <RouteActivityContext.Provider value={active}>
+            <MemoryRouter initialEntries={['/usage-analytics?tab=overview&model=gpt-4o']}>
+              <Harness />
+              <LocationBridge />
+            </MemoryRouter>
+          </RouteActivityContext.Provider>
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await act(async () => {
+      renderer?.unmount();
+      renderer = create(
+        <RouteActivityContext.Provider value={true}>
+          <MemoryRouter initialEntries={['/usage-analytics?tab=overview&model=gpt-4o']}>
+            <Harness />
+            <LocationBridge />
+          </MemoryRouter>
+        </RouteActivityContext.Provider>
+      );
+      await Promise.resolve();
+    });
+
+    const initialNowMs = lastParams((params) => Boolean(params.include?.summary))?.nowMs ?? 0;
+    await renderWithActivity(false);
+    mainRefresh.mockClear();
+    selectorRefresh.mockClear();
+
+    await act(async () => {
+      latestResult?.setFilters({ model: 'claude' });
+      await Promise.resolve();
+    });
+    expect(latestLocationSearch).toContain('model=gpt-4o');
+    expect(latestLocationSearch).not.toContain('model=claude');
+
+    await act(async () => {
+      navigateTo?.({ pathname: '/usage-analytics', search: '?tab=overview&model=gemini' });
+      await Promise.resolve();
+    });
+    expect(latestLocationSearch).toBe('?tab=overview&model=gemini');
+    expect(latestResult?.filters.model).toBe('claude');
+
+    vi.setSystemTime(Date.now() + 60_000);
+    await renderWithActivity(true);
+
+    expect(mainRefresh).toHaveBeenCalledWith({ force: true });
+    expect(selectorRefresh).toHaveBeenCalledWith({ force: true });
+    expect(lastParams((params) => Boolean(params.include?.summary))?.nowMs).toBe(
+      initialNowMs + 60_000
+    );
+    expect(latestResult?.filters.model).toBe('gemini');
   });
 });

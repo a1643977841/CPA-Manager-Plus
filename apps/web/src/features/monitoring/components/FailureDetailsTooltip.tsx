@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsRouteActive } from '@/router/routeActivity';
 import { IconCopy } from '@/components/ui/icons';
 import styles from './FailureDetailsTooltip.module.scss';
 
@@ -99,6 +100,7 @@ export function FailureDetailsTooltip({
   tooltipId,
   onCopy,
 }: FailureDetailsTooltipProps) {
+  const isRouteActive = useIsRouteActive();
   const generatedTooltipId = useId();
   const resolvedTooltipId = tooltipId ?? `${generatedTooltipId}-failure-tooltip`;
   const triggerRef = useRef<HTMLSpanElement | null>(null);
@@ -106,9 +108,12 @@ export function FailureDetailsTooltip({
   const closeTimerRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
+  if (!isRouteActive && open) {
+    setOpen(false);
+  }
   const [tooltipPosition, setTooltipPosition] = useState<TooltipPosition | null>(null);
   const isBrowser = typeof document !== 'undefined';
-
+  const effectiveOpen = open && isRouteActive;
   const clearCloseTimer = useCallback(() => {
     if (closeTimerRef.current === null || typeof window === 'undefined') return;
     window.clearTimeout(closeTimerRef.current);
@@ -135,10 +140,11 @@ export function FailureDetailsTooltip({
   }, [updateTooltipPosition]);
 
   const showTooltip = useCallback(() => {
+    if (!isRouteActive) return;
     clearCloseTimer();
     updateTooltipPosition();
     setOpen(true);
-  }, [clearCloseTimer, updateTooltipPosition]);
+  }, [clearCloseTimer, isRouteActive, updateTooltipPosition]);
 
   const requestHideTooltip = useCallback(() => {
     clearCloseTimer();
@@ -183,7 +189,14 @@ export function FailureDetailsTooltip({
   }, [clearCloseTimer]);
 
   useEffect(() => {
-    if (!open || typeof window === 'undefined') return undefined;
+    if (!effectiveOpen || typeof window === 'undefined') {
+      clearCloseTimer();
+      if (rafRef.current !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      return undefined;
+    }
 
     scheduleTooltipPositionUpdate();
     window.addEventListener('resize', scheduleTooltipPositionUpdate);
@@ -205,13 +218,13 @@ export function FailureDetailsTooltip({
       window.removeEventListener('scroll', scheduleTooltipPositionUpdate, true);
       document.removeEventListener('pointerdown', handlePointerDown);
     };
-  }, [open, scheduleTooltipPositionUpdate]);
+  }, [clearCloseTimer, effectiveOpen, scheduleTooltipPositionUpdate]);
 
   const placement = tooltipPosition?.placement ?? 'below';
   const tooltipClassName = [
     styles.tooltip,
     placement === 'above' ? styles.tooltipAbove : styles.tooltipBelow,
-    open ? styles.tooltipOpen : '',
+    effectiveOpen ? styles.tooltipOpen : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -256,7 +269,7 @@ export function FailureDetailsTooltip({
       tabIndex={0}
       aria-describedby={resolvedTooltipId}
       aria-label={ariaLabel}
-      aria-expanded={open}
+      aria-expanded={effectiveOpen}
       onMouseEnter={showTooltip}
       onMouseLeave={requestHideTooltip}
       onFocus={showTooltip}
@@ -266,7 +279,7 @@ export function FailureDetailsTooltip({
     >
       {children}
       {!isBrowser ? tooltip : null}
-      {isBrowser && open ? createPortal(tooltip, document.body) : null}
+      {isBrowser && effectiveOpen ? createPortal(tooltip, document.body) : null}
     </span>
   );
 }

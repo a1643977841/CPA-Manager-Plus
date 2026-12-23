@@ -15,6 +15,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/DropdownMenu';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
+import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
   IconCheck,
@@ -1150,7 +1151,14 @@ export function ProviderTable({
   const handleOpenModels = onOpenModels ?? onEdit;
   const resolvedToggleDisabled = toggleDisabled ?? actionsDisabled;
   if (loading && rows.length === 0) {
-    return <div className="hint">{t('common.loading')}</div>;
+    return (
+      <WorkspaceTableSkeleton
+        rows={6}
+        columns={5}
+        testId="providers-table-skeleton"
+        label={t('common.loading')}
+      />
+    );
   }
 
   if (rows.length === 0) {

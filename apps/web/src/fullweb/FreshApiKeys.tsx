@@ -44,6 +44,7 @@ import {
   type KeyOperationResult,
 } from './freshKeyMetadata';
 import { blockerOf, type ExternalBlocker } from './externalState';
+import { invalidateApiKeyCaches } from '../services/cache/swrInvalidation';
 import { copyToClipboard } from '../utils/clipboard';
 import { FreshExternalBlocker } from './FreshExternalBlocker';
 import {
@@ -641,6 +642,7 @@ export function FreshApiKeys({
       adoptOpenRef.current = false;
       setAdoptOpen(false);
       updateBlocker(null);
+      invalidateApiKeyCaches();
       if (parsed.adoptedCount > 0) {
         setAdoptNotice(k('adoptSuccess').replace('{count}', String(parsed.adoptedCount)));
       } else if (parsed.alreadyManagedCount > 0) {
@@ -1485,6 +1487,7 @@ export function FreshApiKeys({
       gatewayPending && !revocationAvailable && settled.runtimeState === 'not_applied';
     const isReady = settled.runtimeState === 'effective_observed' || isPreStrategy;
     mutationRev.current += 1;
+    invalidateApiKeyCaches();
     setKeys((previous) => [...(previous || []).filter((key) => key.id !== settled.id), settled]);
     setCreatedKeyId(settled.id);
     setPending('');
@@ -2535,6 +2538,9 @@ export function FreshApiKeys({
     createSecretMode === 'custom' &&
     createCustomSecret.length > 0 &&
     !createSecretValidation.valid;
+  const showFloatingError = Boolean(error && !createOpen && !pending && !recoveryKey);
+  const showFloatingAdoptError = Boolean(adoptError && !adoptOpen);
+  const showFloatingPresenceUnverified = Boolean(presenceUnverified && !operationPending);
   return (
     <section className="key-workspace" aria-labelledby="client-key-title" aria-busy={busy}>
       <h1 id="client-key-title" className="sr-only">
@@ -2768,22 +2774,42 @@ export function FreshApiKeys({
           onDismiss={() => updateBlocker(null)}
         />
       )}
-      {error && !createOpen && !pending && !recoveryKey && (
-        <p role="alert" className="key-notice key-notice-warning">
-          <FullWebIcon name="alert" />
-          <span>{error}</span>
-        </p>
+      {(showFloatingError || showFloatingAdoptError || showFloatingPresenceUnverified) && (
+        <div className="key-notice-floating-stack">
+          {showFloatingError && (
+            <p role="alert" className="key-notice key-notice-warning key-notice-floating">
+              <FullWebIcon name="alert" />
+              <span>{error}</span>
+            </p>
+          )}
+          {showFloatingAdoptError && (
+            <p
+              role="alert"
+              className="key-notice key-notice-warning key-notice-floating"
+              data-testid="adopt-page-error"
+            >
+              <FullWebIcon name="alert" />
+              <span>{adoptError}</span>
+            </p>
+          )}
+          {showFloatingPresenceUnverified && (
+            <p
+              role="status"
+              className="key-notice key-notice-warning key-notice-floating"
+              data-testid="keys-presence-unverified"
+            >
+              <FullWebIcon name="alert" />
+              <span>
+                <strong>{k('presenceUnverifiedTitle')}</strong> — {k('presenceUnverifiedHelp')}
+              </span>
+            </p>
+          )}
+        </div>
       )}
       {adoptNotice && !adoptOpen && (
         <p role="status" className="key-notice key-notice-success" data-testid="adopt-success-notice">
           <FullWebIcon name="check" />
           <span>{adoptNotice}</span>
-        </p>
-      )}
-      {adoptError && !adoptOpen && (
-        <p role="alert" className="key-notice key-notice-warning" data-testid="adopt-page-error">
-          <FullWebIcon name="alert" />
-          <span>{adoptError}</span>
         </p>
       )}
       {(() => {
@@ -2901,18 +2927,6 @@ export function FreshApiKeys({
           : pendingOp?.targetId || '';
         return (
           <>
-            {presenceUnverified && !operationPending && (
-              <p
-                role="status"
-                className="key-notice key-notice-warning"
-                data-testid="keys-presence-unverified"
-              >
-                <FullWebIcon name="alert" />
-                <span>
-                  <strong>{k('presenceUnverifiedTitle')}</strong> — {k('presenceUnverifiedHelp')}
-                </span>
-              </p>
-            )}
             {showPendingOperationBanner && (
               <div
                 className="key-notice key-notice-warning key-pending-banner"
@@ -3897,6 +3911,7 @@ export function FreshApiKeys({
           }}
           onSaved={(key) => {
             mutationRev.current += 1;
+            invalidateApiKeyCaches();
             setKeys((previous) => (previous || []).map((item) => (item.id === key.id ? key : item)));
           }}
           onClose={() => {
@@ -3953,6 +3968,7 @@ export function FreshApiKeys({
         }}
         onSaved={(updated) => {
           mutationRev.current += 1;
+          invalidateApiKeyCaches();
           setKeys((previous) =>
             (previous || []).map((item) => (item.id === updated.id ? updated : item))
           );
@@ -4008,7 +4024,10 @@ export function FreshApiKeys({
             setOperationPending(value || regeneratePendingRef.current);
             reportPending();
           }}
-          onChanged={() => void refresh(true)}
+          onChanged={() => {
+            invalidateApiKeyCaches();
+            void refresh(true);
+          }}
         />
       )}
       {revocationAvailable && keys && (
@@ -4049,6 +4068,7 @@ export function FreshApiKeys({
           }}
           onChanged={() => {
             regenerateChangedRef.current = true;
+            invalidateApiKeyCaches();
             void refresh(true);
           }}
           onClose={() => {

@@ -30,6 +30,7 @@ import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/DropdownMen
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
+import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
@@ -1336,11 +1337,12 @@ function InstalledPluginsView({
           hint={data ? data.pluginsDir || 'plugins' : undefined}
           loading={loading && !data}
           loadingFallback={
-            <div className={styles.list} aria-busy="true">
-              {Array.from({ length: 4 }, (_, index) => (
-                <div key={index} className={styles.skeletonRow} />
-              ))}
-            </div>
+            <WorkspaceTableSkeleton
+              rows={5}
+              columns={5}
+              testId="plugins-loading-skeleton"
+              label={t('common.loading')}
+            />
           }
           empty={visiblePlugins.length === 0}
           emptyFallback={

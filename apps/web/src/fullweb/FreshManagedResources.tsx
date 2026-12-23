@@ -9,6 +9,7 @@ import { FreshGatewayWorkspace } from './FreshGatewayWorkspace';
 import { FreshRebindDialog } from './FreshRebindDialog';
 import { externalWorkspaceText as x } from '../i18n/freshExternal';
 import type { createPublicApiClient } from './publicApi';
+import { RouteActivityContext } from '../router/routeActivity';
 
 // MainLayout's page transition unmounts routes. These editors live below the
 // transition so navigating away cannot discard an unresolved write, its
@@ -31,8 +32,13 @@ function RetainedRoutePanel({
   if ((active || prewarm) && !visited) setVisited(true);
   if (!active && !visited) return null;
   return (
-    <div data-testid={`fresh-route-${name}`} hidden={!active} lang={language}>
-      {children}
+    <div
+      data-testid={`fresh-route-${name}`}
+      className={active ? 'route-enter-surface' : undefined}
+      hidden={!active}
+      lang={language}
+    >
+      <RouteActivityContext.Provider value={active}>{children}</RouteActivityContext.Provider>
     </div>
   );
 }
