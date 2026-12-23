@@ -289,7 +289,7 @@ func queryCubeDimensionBucketsTx(
 		group by 1, 2
 		order by 1, 2`, dimCol, strings.Join(conditions, " and "))
 
-	return scanTelemetryDimensionBuckets(ctx, tx, query, args)
+	return scanTelemetryDimensionBuckets(ctx, tx, query, args, filter.AggregateRowLimit)
 }
 
 func queryRawDimensionBucketsTx(
@@ -321,7 +321,7 @@ func queryRawDimensionBucketsTx(
 		group by 1, 2
 		order by 1, 2`, bucketMS, dimExpr, where)
 
-	return scanTelemetryDimensionBuckets(ctx, tx, query, whereArgs)
+	return scanTelemetryDimensionBuckets(ctx, tx, query, whereArgs, filter.AggregateRowLimit)
 }
 
 func scanTelemetryDimensionBuckets(
@@ -329,7 +329,12 @@ func scanTelemetryDimensionBuckets(
 	tx *sql.Tx,
 	query string,
 	args []any,
+	rowLimit int,
 ) ([]TelemetryDimensionBucketRow, error) {
+	if rowLimit > 0 {
+		query += " limit ?"
+		args = append(args, rowLimit)
+	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

@@ -51,6 +51,9 @@ func (s *Service) AnalyticsClients(ctx context.Context, req AnalyticsClientsRequ
 		return nil, errors.New("from_ms and to_ms are required and from_ms must be less than to_ms")
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, defaultAnalyticsQueryTimeout)
+	defer cancel()
+
 	tx, err := s.store.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -112,6 +115,7 @@ func (s *Service) AnalyticsClients(ctx context.Context, req AnalyticsClientsRequ
 			sharePct = float64(row.Calls) / float64(totalFilteredCalls) * 100.0
 		}
 		prefixes := sanitizeUniqueUserAgentPrefixes(row.UserAgentSamples, clientCategoryRawPrefixLimit)
+		// With no recognized products, omit raw_prefixes; Category is the display fallback.
 		categories = append(categories, AnalyticsClientCategoryRow{
 			Category:     row.Category,
 			Calls:        row.Calls,

@@ -19,17 +19,20 @@ import (
 )
 
 const (
-	maxCubeRows            = 40000
-	cubeHourMS             = int64(time.Hour / time.Millisecond)
-	cubeQuarterHourMS      = usageeventrepo.AnalyticsCubeQuarterHourMS
-	cubeAutoDayThresholdMS = 14 * 24 * cubeHourMS
-	earliestStoredCacheTTL = 30 * time.Second
-	cubeSourceCube         = "cube"
-	cubeSourceRaw          = "raw"
-	cubeGranularityAuto    = "auto"
-	cubeGranularityHour    = "hour"
-	cubeGranularityDay     = "day"
-	cubeGranularityWeek    = "week"
+	maxCubeRows = 40000
+	// Source rows can outnumber display groups due to billing and pricing bands.
+	cubeSourceRowsPerGroupBudget = 4
+	defaultAnalyticsQueryTimeout = 30 * time.Second
+	cubeHourMS                   = int64(time.Hour / time.Millisecond)
+	cubeQuarterHourMS            = usageeventrepo.AnalyticsCubeQuarterHourMS
+	cubeAutoDayThresholdMS       = 14 * 24 * cubeHourMS
+	earliestStoredCacheTTL       = 30 * time.Second
+	cubeSourceCube               = "cube"
+	cubeSourceRaw                = "raw"
+	cubeGranularityAuto          = "auto"
+	cubeGranularityHour          = "hour"
+	cubeGranularityDay           = "day"
+	cubeGranularityWeek          = "week"
 
 	CubeCompareModePreviousSpan         = "previous_span"
 	CubeCompareModeSameTimePreviousDay  = "same_time_previous_day"
@@ -37,6 +40,8 @@ const (
 )
 
 var ErrCubeRowLimitExceeded = errors.New("analytics cube row limit exceeded")
+
+var ErrAnalyticsQueryLimitExceeded = errors.New("analytics query exceeds work limits; narrow the time range or filters")
 
 var AnalyticsCubeColumns = []string{
 	"bucket_ms",             // 0
@@ -107,6 +112,7 @@ type AnalyticsCubeComparisonSeriesPoint struct {
 	OffsetIndex  int      `json:"offset_index"`
 	BucketMS     int64    `json:"bucket_ms"`
 	Calls        int64    `json:"calls"`
+	PricedCalls  int64    `json:"priced_calls"`
 	TotalTokens  int64    `json:"total_tokens"`
 	CostUSD      float64  `json:"cost_usd"`
 	AvgLatencyMS *float64 `json:"avg_latency_ms"`
@@ -143,18 +149,20 @@ type AnalyticsCubeResponse struct {
 }
 
 type cubeWindowResult struct {
-	source        string
-	window        AnalyticsCubeWindow
-	coverage      AnalyticsCoverage
-	pricing       AnalyticsCubePricing
-	dims          AnalyticsCubeDims
-	rows          [][]any
-	bucketSummary map[int64]*cubeBucketTotals
-	totals        cubeBucketTotals
+	source         string
+	window         AnalyticsCubeWindow
+	coverage       AnalyticsCoverage
+	pricing        AnalyticsCubePricing
+	dims           AnalyticsCubeDims
+	rows           [][]any
+	bucketSummary  map[int64]*cubeBucketTotals
+	totals         cubeBucketTotals
+	effectiveRange cubeTimeRange
 }
 
 type cubeBucketTotals struct {
 	calls          int64
+	pricedCalls    int64
 	totalTokens    int64
 	costUSD        float64
 	latencySumMS   int64
@@ -193,16 +201,8 @@ type cubeAggRow struct {
 }
 
 func (s *Service) AnalyticsCube(ctx context.Context, req AnalyticsCubeRequest) (*AnalyticsCubeResponse, error) {
-	var response *AnalyticsCubeResponse
-	err := s.store.WithModelPriceSnapshot(func() error {
-		var cubeErr error
-		response, cubeErr = s.analyticsCube(ctx, req)
-		return cubeErr
-	})
-	return response, err
-}
-
-func (s *Service) analyticsCube(ctx context.Context, req AnalyticsCubeRequest) (*AnalyticsCubeResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultAnalyticsQueryTimeout)
+	defer cancel()
 	if req.FromMS <= 0 || req.ToMS <= 0 || req.FromMS >= req.ToMS {
 		return nil, errors.New("from_ms and to_ms are required and from_ms must be less than to_ms")
 	}
@@ -214,8 +214,16 @@ func (s *Service) analyticsCube(ctx context.Context, req AnalyticsCubeRequest) (
 		includeComparison = *req.IncludeComparison
 	}
 
+	// Read prices and their corresponding cube/raw pricing bands in the same
+	// SQLite snapshot, without waiting on the model-price mutex.
+	tx, err := s.store.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	pricingUnavailableBySnapshot := false
-	prices, err := s.store.LoadModelPrices(ctx)
+	prices, err := s.store.ModelPrices.LoadAllTx(ctx, tx)
 	if err != nil {
 		if errors.Is(err, store.ErrUsagePricingCoverageIncomplete) {
 			pricingUnavailableBySnapshot = true
@@ -227,12 +235,6 @@ func (s *Service) analyticsCube(ctx context.Context, req AnalyticsCubeRequest) (
 	if prices == nil {
 		prices = map[string]store.ModelPrice{}
 	}
-
-	tx, err := s.store.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	firstStoredMS, err := s.earliestStoredTimestampMSTx(ctx, tx)
 	if err != nil {
@@ -288,6 +290,9 @@ func (s *Service) analyticsCube(ctx context.Context, req AnalyticsCubeRequest) (
 			return nil, compErr
 		}
 		resp.Comparison = comparison
+		if comparison == nil {
+			resp.Coverage.FidelityLimitations = append(resp.Coverage.FidelityLimitations, "comparison_overlapping_hourly_edge")
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -374,6 +379,7 @@ func (s *Service) loadCubeWindow(
 	pricingUnavailableBySnapshot bool,
 	maxRows int,
 ) (cubeWindowResult, error) {
+	maxSourceRows := cubeSourceRowsPerGroupBudget * maxRows
 	rawCoverage, err := s.store.UsageArchives.RawCoverageTx(ctx, tx, fromMS, toMS)
 	if err != nil {
 		return cubeWindowResult{}, err
@@ -401,6 +407,7 @@ func (s *Service) loadCubeWindow(
 		historicalBandingPartial bool
 		partialEdgeAggregated    bool
 	)
+	effectiveRange := cubeTimeRange{fromMS: fromMS, toMS: toMS}
 
 	if !eventOnlyFilters && ((!partialHourWindow && !subHourOffset) || rawCoverage.RawDeletedEventCount > 0) {
 		cubeFromMS := fromMS
@@ -414,6 +421,7 @@ func (s *Service) loadCubeWindow(
 		}
 		if cubeFromMS < cubeToMS {
 			cubeFilter := buildUsageCubeFilter(req, cubeFromMS, cubeToMS)
+			cubeFilter.RowLimit = maxSourceRows + 1
 			cubeRes, cubeErr := s.store.UsageCube.QueryRangeTx(ctx, tx, cubeFilter)
 			if cubeErr != nil {
 				return cubeWindowResult{}, cubeErr
@@ -422,12 +430,28 @@ func (s *Service) loadCubeWindow(
 			if cubeRes.Coverage.Ready {
 				source = cubeSourceCube
 				sourceRows = cubeRes.Rows
+				if len(sourceRows) > maxSourceRows {
+					return cubeWindowResult{}, ErrAnalyticsQueryLimitExceeded
+				}
+				// Match the repository's outward rounding only for edges served by cube rows.
+				if len(sourceRows) > 0 {
+					if first := sourceRows[0].BucketMS; first < fromMS {
+						effectiveRange.fromMS = first
+					}
+					if last := sourceRows[len(sourceRows)-1].BucketMS; last == floorCubeHourMS(toMS) && last < toMS {
+						effectiveRange.toMS = ceilCubeHourMS(toMS)
+					}
+				}
 				historicalBandingPartial = cubeRes.Coverage.HistoricalBandingPartial
 				for _, edgeRange := range rawEdgeRanges {
 					rawFilter := buildCubeRawFilter(req, edgeRange.fromMS, edgeRange.toMS)
+					rawFilter.AggregateRowLimit = maxSourceRows - len(sourceRows) + 1
 					edgeRows, edgeErr := usageeventrepo.QueryCubeRowsWithBucketTx(ctx, tx, rawFilter, rawBucketMS)
 					if edgeErr != nil {
 						return cubeWindowResult{}, edgeErr
+					}
+					if len(edgeRows) == rawFilter.AggregateRowLimit {
+						return cubeWindowResult{}, ErrAnalyticsQueryLimitExceeded
 					}
 					for _, r := range edgeRows {
 						sourceRows = append(sourceRows, usagecube.Row(r))
@@ -443,9 +467,13 @@ func (s *Service) loadCubeWindow(
 		source = cubeSourceRaw
 		partialEdgeAggregated = false
 		rawFilter := buildCubeRawFilter(req, fromMS, toMS)
+		rawFilter.AggregateRowLimit = maxSourceRows + 1
 		rawRows, rawErr := usageeventrepo.QueryCubeRowsWithBucketTx(ctx, tx, rawFilter, rawBucketMS)
 		if rawErr != nil {
 			return cubeWindowResult{}, rawErr
+		}
+		if len(rawRows) > maxSourceRows {
+			return cubeWindowResult{}, ErrAnalyticsQueryLimitExceeded
 		}
 		sourceRows = make([]usagecube.Row, len(rawRows))
 		for i, r := range rawRows {
@@ -454,6 +482,7 @@ func (s *Service) loadCubeWindow(
 	}
 
 	encoded, err := encodeCubeRows(
+		ctx,
 		sourceRows,
 		prices,
 		pricingUnavailableBySnapshot,
@@ -480,14 +509,15 @@ func (s *Service) loadCubeWindow(
 	coverage := buildCubeCoverage(rawCoverage, source, cubeCoverage, encoded.pricing, partialEdgeAggregated)
 
 	return cubeWindowResult{
-		source:        source,
-		window:        window,
-		coverage:      coverage,
-		pricing:       encoded.pricing,
-		dims:          encoded.dims,
-		rows:          encoded.rows,
-		bucketSummary: encoded.bucketSummary,
-		totals:        encoded.totals,
+		source:         source,
+		window:         window,
+		coverage:       coverage,
+		pricing:        encoded.pricing,
+		dims:           encoded.dims,
+		rows:           encoded.rows,
+		bucketSummary:  encoded.bucketSummary,
+		totals:         encoded.totals,
+		effectiveRange: effectiveRange,
 	}, nil
 }
 
@@ -502,6 +532,7 @@ type encodedCubePayload struct {
 }
 
 func encodeCubeRows(
+	ctx context.Context,
 	sourceRows []usagecube.Row,
 	prices map[string]store.ModelPrice,
 	pricingUnavailableBySnapshot bool,
@@ -522,6 +553,9 @@ func encodeCubeRows(
 	var totalRequests int64
 	var pricedRequests int64
 	for i, row := range sourceRows {
+		if err := ctx.Err(); err != nil {
+			return encodedCubePayload{}, err
+		}
 		costUSD := 0.0
 		var pricedCalls int64
 		if !pricingUnavailableBySnapshot {
@@ -563,7 +597,10 @@ func encodeCubeRows(
 	pricingInfo := buildCubePricingInfo(totalRequests, pricedRequests, historicalBandingPartial, pricingUnavailableBySnapshot)
 
 	if summaryOnly {
-		bucketSummary, totals := summarizeCubeForGranularity(pricedRows, granularity, loc)
+		bucketSummary, totals, err := summarizeCubeForGranularity(ctx, pricedRows, granularity, loc, maxRows)
+		if err != nil {
+			return encodedCubePayload{}, err
+		}
 		return encodedCubePayload{
 			granularity:   granularity,
 			coarsened:     false,
@@ -584,19 +621,26 @@ func encodeCubeRows(
 	)
 
 	for {
-		grouped, bucketSummary, totals, modelSet, providerSet, apiKeySet, credentialSet = groupCubeForGranularity(pricedRows, granularity, loc)
-		if len(grouped) <= maxRows {
+		var err error
+		grouped, bucketSummary, totals, modelSet, providerSet, apiKeySet, credentialSet, err = groupCubeForGranularity(ctx, pricedRows, granularity, loc, maxRows)
+		if err == nil {
 			break
+		}
+		if !errors.Is(err, ErrCubeRowLimitExceeded) {
+			return encodedCubePayload{}, err
 		}
 		nextGranularity, ok := coarsenCubeGranularity(granularity)
 		if !ok {
-			return encodedCubePayload{}, fmt.Errorf("%w: %d rows exceed limit of %d at %s granularity", ErrCubeRowLimitExceeded, len(grouped), maxRows, granularity)
+			return encodedCubePayload{}, err
 		}
 		granularity = nextGranularity
 		coarsened = true
 	}
 
 	dims, rows := materializeCubeRows(grouped, modelSet, providerSet, apiKeySet, credentialSet)
+	if err := ctx.Err(); err != nil {
+		return encodedCubePayload{}, err
+	}
 	return encodedCubePayload{
 		granularity:   granularity,
 		coarsened:     coarsened,
@@ -616,21 +660,30 @@ type cubeSourceEvaluatedRow struct {
 }
 
 func summarizeCubeForGranularity(
+	ctx context.Context,
 	sourceRows []cubeSourceEvaluatedRow,
 	granularity string,
 	loc *time.Location,
-) (map[int64]*cubeBucketTotals, cubeBucketTotals) {
+	maxRows int,
+) (map[int64]*cubeBucketTotals, cubeBucketTotals, error) {
 	bucketSummary := make(map[int64]*cubeBucketTotals)
 	var totals cubeBucketTotals
 	for _, ev := range sourceRows {
+		if err := ctx.Err(); err != nil {
+			return nil, cubeBucketTotals{}, err
+		}
 		r := ev.row
 		bucketMS := cubeBucketMS(r.BucketMS, granularity, loc)
 		bs := bucketSummary[bucketMS]
 		if bs == nil {
+			if len(bucketSummary) >= maxRows {
+				return nil, cubeBucketTotals{}, ErrAnalyticsQueryLimitExceeded
+			}
 			bs = &cubeBucketTotals{}
 			bucketSummary[bucketMS] = bs
 		}
 		bs.calls += r.Calls
+		bs.pricedCalls += ev.pricedCalls
 		bs.totalTokens += r.TotalTokens
 		bs.costUSD += ev.costUSD
 		bs.latencySumMS += r.LatencySumMS
@@ -642,13 +695,15 @@ func summarizeCubeForGranularity(
 		totals.latencySumMS += r.LatencySumMS
 		totals.latencySamples += r.LatencySamples
 	}
-	return bucketSummary, totals
+	return bucketSummary, totals, nil
 }
 
 func groupCubeForGranularity(
+	ctx context.Context,
 	sourceRows []cubeSourceEvaluatedRow,
 	granularity string,
 	loc *time.Location,
+	maxRows int,
 ) (
 	map[cubeAggKey]*cubeAggRow,
 	map[int64]*cubeBucketTotals,
@@ -657,8 +712,9 @@ func groupCubeForGranularity(
 	map[string]struct{},
 	map[string]struct{},
 	map[string]struct{},
+	error,
 ) {
-	grouped := make(map[cubeAggKey]*cubeAggRow, len(sourceRows))
+	grouped := make(map[cubeAggKey]*cubeAggRow, min(len(sourceRows), maxRows))
 	bucketSummary := make(map[int64]*cubeBucketTotals)
 	var totals cubeBucketTotals
 
@@ -668,6 +724,9 @@ func groupCubeForGranularity(
 	credentialSet := make(map[string]struct{})
 
 	for _, ev := range sourceRows {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, cubeBucketTotals{}, nil, nil, nil, nil, err
+		}
 		r := ev.row
 		bucketMS := cubeBucketMS(r.BucketMS, granularity, loc)
 		failedFlag := 0
@@ -684,6 +743,10 @@ func groupCubeForGranularity(
 		}
 		agg := grouped[key]
 		if agg == nil {
+			if len(grouped) >= maxRows {
+				return nil, nil, cubeBucketTotals{}, nil, nil, nil, nil,
+					fmt.Errorf("%w: more than %d rows at %s granularity", ErrCubeRowLimitExceeded, maxRows, granularity)
+			}
 			agg = &cubeAggRow{key: key}
 			grouped[key] = agg
 			if r.AnalyticsModel != "" {
@@ -724,6 +787,7 @@ func groupCubeForGranularity(
 			bucketSummary[bucketMS] = bs
 		}
 		bs.calls += r.Calls
+		bs.pricedCalls += ev.pricedCalls
 		bs.totalTokens += r.TotalTokens
 		bs.costUSD += ev.costUSD
 		bs.latencySumMS += r.LatencySumMS
@@ -736,7 +800,7 @@ func groupCubeForGranularity(
 		totals.latencySamples += r.LatencySamples
 	}
 
-	return grouped, bucketSummary, totals, modelSet, providerSet, apiKeySet, credentialSet
+	return grouped, bucketSummary, totals, modelSet, providerSet, apiKeySet, credentialSet, nil
 }
 
 func materializeCubeRows(
@@ -891,6 +955,11 @@ func (s *Service) buildCubeComparison(
 	if err != nil {
 		return nil, err
 	}
+	// The requested ranges are disjoint, but a stored hour may contain
+	// events from both sides of a partial boundary. Do not compare them.
+	if prev.effectiveRange.toMS > current.effectiveRange.fromMS {
+		return nil, nil
+	}
 
 	prevBucketKeys := make([]int64, 0, len(prev.bucketSummary))
 	for bucketMS := range prev.bucketSummary {
@@ -925,6 +994,7 @@ func (s *Service) buildCubeComparison(
 			OffsetIndex:  cubeBucketOffsetIndex(prevStartBucketMS, bucketMS, prev.window.Granularity, loc),
 			BucketMS:     bucketMS,
 			Calls:        bs.calls,
+			PricedCalls:  bs.pricedCalls,
 			TotalTokens:  bs.totalTokens,
 			CostUSD:      bs.costUSD,
 			AvgLatencyMS: avgLatency,

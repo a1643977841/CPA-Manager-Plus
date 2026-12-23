@@ -209,6 +209,10 @@ func queryCubeRowsOn(ctx context.Context, q cubeReadQueryer, filter AnalyticsFil
 		usage.LongContextInputTokenThreshold,
 		usage.LongContextInputTokenThreshold,
 	)
+	if filter.AggregateRowLimit > 0 {
+		query += " limit ?"
+		whereArgs = append(whereArgs, filter.AggregateRowLimit)
+	}
 
 	rows, err := q.QueryContext(ctx, query, whereArgs...)
 	if err != nil {

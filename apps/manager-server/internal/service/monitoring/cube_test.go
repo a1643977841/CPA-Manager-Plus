@@ -2,6 +2,7 @@ package monitoring
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -268,7 +269,7 @@ func TestAnalyticsCubePricingUnavailableAndPartialAndAutoCoarsen(t *testing.T) {
 			TotalTokens:                   15,
 		})
 	}
-	encoded, err := encodeCubeRows(synthetic, map[string]store.ModelPrice{}, false, false, cubeGranularityHour, false, time.UTC, maxCubeRows)
+	encoded, err := encodeCubeRows(ctx, synthetic, map[string]store.ModelPrice{}, false, false, cubeGranularityHour, false, time.UTC, maxCubeRows)
 	if err != nil {
 		t.Fatalf("encodeCubeRows(auto-coarsen): %v", err)
 	}
@@ -280,7 +281,7 @@ func TestAnalyticsCubePricingUnavailableAndPartialAndAutoCoarsen(t *testing.T) {
 	}
 
 	// 5. Explicit granularity "hour" above maxCubeRows also coarsens unconditionally.
-	explicitEncoded, err := encodeCubeRows(synthetic, map[string]store.ModelPrice{}, false, false, cubeGranularityHour, false, time.UTC, maxCubeRows)
+	explicitEncoded, err := encodeCubeRows(ctx, synthetic, map[string]store.ModelPrice{}, false, false, cubeGranularityHour, false, time.UTC, maxCubeRows)
 	if err != nil {
 		t.Fatalf("encodeCubeRows(explicit hour coarsen): %v", err)
 	}
@@ -301,12 +302,12 @@ func TestAnalyticsCubePricingUnavailableAndPartialAndAutoCoarsen(t *testing.T) {
 			Calls:          1,
 		})
 	}
-	if _, err := encodeCubeRows(tooWide, map[string]store.ModelPrice{}, false, false, cubeGranularityWeek, false, time.UTC, maxCubeRows); !errors.Is(err, ErrCubeRowLimitExceeded) {
+	if _, err := encodeCubeRows(ctx, tooWide, map[string]store.ModelPrice{}, false, false, cubeGranularityWeek, false, time.UTC, maxCubeRows); !errors.Is(err, ErrCubeRowLimitExceeded) {
 		t.Fatalf("week overflow err = %v, want ErrCubeRowLimitExceeded", err)
 	}
 
 	// 7. summaryOnly skips dims and rows allocation while preserving totals and bucket summary.
-	summaryEncoded, err := encodeCubeRows(synthetic[:48], map[string]store.ModelPrice{}, false, false, cubeGranularityHour, true, time.UTC, maxCubeRows)
+	summaryEncoded, err := encodeCubeRows(ctx, synthetic[:48], map[string]store.ModelPrice{}, false, false, cubeGranularityHour, true, time.UTC, maxCubeRows)
 	if err != nil {
 		t.Fatalf("encodeCubeRows(summaryOnly): %v", err)
 	}
@@ -537,6 +538,16 @@ func TestAnalyticsCubePartialHourEdgeChecksDeletedRaw(t *testing.T) {
 	}
 	catchUpMonitoringCube(t, ctx, db, baseHour+2*cubeHourMS)
 
+	svc := New(db, false)
+	compareReq := AnalyticsCubeRequest{FromMS: baseHour + 15*60_000, ToMS: baseHour + cubeHourMS, Granularity: "hour"}
+	exact, err := svc.AnalyticsCube(ctx, compareReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exact.Comparison == nil || exact.Comparison.Metrics.Calls.Previous != 1 || sumCubeRows(t, exact.Rows)[6] != 1 {
+		t.Fatalf("raw split should count one call in each window; comparison=%+v, current=%v", exact.Comparison, exact.Rows)
+	}
+
 	// Mark interior event (11:30) as deleted raw and remove it from usage_events.
 	for _, stmt := range []struct {
 		query string
@@ -553,7 +564,6 @@ func TestAnalyticsCubePartialHourEdgeChecksDeletedRaw(t *testing.T) {
 		}
 	}
 
-	svc := New(db, false)
 	includeComp := false
 	// Window [10:15, 13:00): left edge [10:15, 11:00) has NO deleted raw -> stitched from raw (excludes 10:05!),
 	// interior [11:00, 13:00) comes from cube -> NO "partial_hour_edge_aggregated" limitation.
@@ -608,6 +618,41 @@ func TestAnalyticsCubePartialHourEdgeChecksDeletedRaw(t *testing.T) {
 	edgeSums := sumCubeRows(t, edgeResp.Rows)
 	if edgeSums[6] != 3 || edgeSums[14] != 310 {
 		t.Fatalf("deleted edge cube sums = (calls=%.0f, tokens=%.0f), want (3, 310)", edgeSums[6], edgeSums[14])
+	}
+
+	// With the comparison boundary at 10:15, both periods reach into the
+	// same stored 10:00 hour once the raw 10:05 event is also removed.
+	for _, stmt := range []struct {
+		query string
+		args  []any
+	}{
+		{`update usage_event_identity_ledger set raw_event_id = null where event_hash = ?`, []any{evOut.EventHash}},
+		{`insert into usage_archive_event_refs (event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms) values (?, 'run-edge-1', 1, 1, ?, ?, ?)`, []any{evOut.EventHash, evOut.TimestampMS, baseHour, baseHour + 1000}},
+		{`delete from usage_events where event_hash = ?`, []any{evOut.EventHash}},
+	} {
+		if _, err := db.SQLDB().ExecContext(ctx, stmt.query, stmt.args...); err != nil {
+			t.Fatalf("mark previous edge deleted (%s): %v", stmt.query, err)
+		}
+	}
+	shared, err := svc.AnalyticsCube(ctx, compareReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shared.Comparison != nil || shared.Source != cubeSourceCube ||
+		!slices.Contains(shared.Coverage.FidelityLimitations, "comparison_overlapping_hourly_edge") {
+		t.Fatalf("shared historical hour: source=%q comparison=%+v limitations=%v", shared.Source, shared.Comparison, shared.Coverage.FidelityLimitations)
+	}
+	if got := sumCubeRows(t, shared.Rows)[6]; got != 2 {
+		t.Fatalf("shared historical hour: current calls = %.0f, want 2", got)
+	}
+
+	// The adjacent full hours are still comparable after retention pruning.
+	aligned, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{FromMS: baseHour + cubeHourMS, ToMS: baseHour + 2*cubeHourMS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aligned.Comparison == nil || aligned.Comparison.Metrics.Calls.Previous != 2 {
+		t.Fatalf("aligned comparison = %+v, want 2 previous calls", aligned.Comparison)
 	}
 }
 
@@ -1240,5 +1285,114 @@ func TestAnalyticsCubeCompareModes(t *testing.T) {
 	if fbPrevFrom != wantFBFrom || fbPrevTo != wantFBTo || fbPrevTo > fallBackStart.UnixMilli() {
 		t.Fatalf("DST fall-back boundary = [%d, %d), want [%d, %d) disjoint from %d",
 			fbPrevFrom, fbPrevTo, wantFBFrom, wantFBTo, fallBackStart.UnixMilli())
+	}
+}
+
+func TestAnalyticsCubeComparisonSeriesPricedCalls(t *testing.T) {
+	ctx := t.Context()
+	db := newMonitoringTestStore(t)
+	start := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	if err := db.SaveModelPrices(ctx, map[string]store.ModelPrice{"gpt-5": {Prompt: 2, Completion: 8}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{
+		monitoringEvent("compare-priced", start+1000, "gpt-5", "a1", "s1", false, 10, 5, 0, 0, 15, nil),
+		monitoringEvent("compare-unpriced", start+cubeHourMS+1000, "no-price", "a1", "s1", false, 10, 5, 0, 0, 15, nil),
+		monitoringEvent("current-priced", start+2*cubeHourMS+1000, "gpt-5", "a1", "s1", false, 10, 5, 0, 0, 15, nil),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(db, false)
+	req := AnalyticsCubeRequest{FromMS: start + 2*cubeHourMS, ToMS: start + 4*cubeHourMS, Granularity: "hour"}
+	for _, source := range []string{cubeSourceRaw, cubeSourceCube} {
+		t.Run(source, func(t *testing.T) {
+			if source == cubeSourceCube {
+				catchUpMonitoringCube(t, ctx, db, req.ToMS)
+			}
+			resp, err := svc.AnalyticsCube(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Source != source || resp.Comparison == nil || len(resp.Comparison.Series) != 2 {
+				t.Fatalf("source = %q, comparison = %+v", resp.Source, resp.Comparison)
+			}
+			comp := resp.Comparison
+			if comp.Pricing.PricedRequests != 1 || comp.Pricing.TotalRequests != 2 {
+				t.Fatalf("comparison pricing = %+v, want 1 of 2 requests priced", comp.Pricing)
+			}
+			for i, want := range []int64{1, 0} {
+				if p := comp.Series[i]; p.Calls != 1 || p.PricedCalls != want || p.OffsetIndex != i {
+					t.Errorf("series[%d] = %+v, want 1 call and %d priced calls", i, p, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAnalyticsQueriesRespectParentDeadline(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	svc := New(newMonitoringTestStore(t), false)
+	for name, query := range map[string]func() error{
+		"cube": func() error {
+			_, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{FromMS: 1, ToMS: 2})
+			return err
+		},
+		"clients": func() error {
+			_, err := svc.AnalyticsClients(ctx, AnalyticsClientsRequest{FromMS: 1, ToMS: 2})
+			return err
+		},
+		"telemetry": func() error {
+			_, err := svc.AnalyticsTelemetry(ctx, AnalyticsTelemetryRequest{FromMS: 1, ToMS: 2})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := query(); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expired deadline returned %v", err)
+			}
+		})
+	}
+}
+
+func TestAnalyticsCubeSourceAndGroupLimits(t *testing.T) {
+	ctx := t.Context()
+	db := newMonitoringTestStore(t)
+	svc := New(db, false)
+	from := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	req := AnalyticsCubeRequest{FromMS: from, ToMS: from + cubeHourMS}
+	const count = cubeSourceRowsPerGroupBudget + 1
+	var events []usage.Event
+	for i := range count {
+		model := fmt.Sprintf("bounded-%d", i)
+		events = append(events, monitoringEvent(model, from+1000, model, "a1", "s1", false, 10, 5, 0, 0, 15, nil))
+	}
+	if _, err := db.UsageEvents.InsertBatch(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{cubeSourceRaw, cubeSourceCube} {
+		t.Run(source, func(t *testing.T) {
+			if source == cubeSourceCube {
+				catchUpMonitoringCube(t, ctx, db, req.ToMS)
+			}
+			tx, err := db.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			load := func(maxRows int) (cubeWindowResult, error) {
+				return svc.loadCubeWindow(ctx, tx, req, req.FromMS, req.ToMS, "UTC", time.UTC,
+					cubeGranularityWeek, cubeGranularityWeek, false, nil, nil, false, maxRows)
+			}
+			if window, err := load(count); err != nil || window.source != source || len(window.rows) != count {
+				t.Fatalf("under budget: source=%s rows=%d err=%v", window.source, len(window.rows), err)
+			}
+			if _, err := load(2); !errors.Is(err, ErrCubeRowLimitExceeded) {
+				t.Fatalf("group over budget: %v", err)
+			}
+			if _, err := load(1); !errors.Is(err, ErrAnalyticsQueryLimitExceeded) {
+				t.Fatalf("source over budget: %v", err)
+			}
+		})
 	}
 }

@@ -8,8 +8,6 @@ import (
 // ClientClassifierVersion versions the deterministic User-Agent category mapping.
 const ClientClassifierVersion = 2
 
-const maxUserAgentPrefixBytes = 64
-
 var canonicalClientCategories = map[string]struct{}{
 	"claude-code":   {},
 	"codex-cli":     {},
@@ -33,13 +31,26 @@ var canonicalClientCategories = map[string]struct{}{
 	"unknown":       {},
 }
 
-var (
-	uaEmailPattern       = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	uaBasicAuthPattern   = regexp.MustCompile(`(?i)\bbasic\s+[A-Za-z0-9+/=]{4,}`)
-	uaBearerAuthPattern  = regexp.MustCompile(`(?i)\bbearer\s+\S+`)
-	uaQueryStringPattern = regexp.MustCompile(`\?[^)\s"']+`)
-	uaLongTokenPrefix    = regexp.MustCompile(`(?i)^(?:sk-|aiza|gh[pousr]_|github_pat_|xox[abprse]-|eyj|hf_|glpat-|ya29\.|cpamp_|sess-|pk_(?:live|test)_|rk_(?:live|test)_|akia[0-9a-z]{12,})`)
-)
+var userAgentVersionPattern = regexp.MustCompile(`^[0-9]{1,4}(\.[0-9]{1,4}){0,3}$`)
+
+func isPublicUserAgentProduct(product string) bool {
+	lower := strings.ToLower(product)
+	if len(lower) != len(product) {
+		return false
+	}
+	switch lower {
+	case "omp", "omp-eval-probe", "omp-eval-mt", "workbuddy", "claude-cli", "claude-code",
+		"codex-cli", "codex-tui", "codex_tui", "codex_cli_rs", "opencode", "cursor", "cline", "roo-code",
+		"gemini-cli", "aider", "continue", "windsurf", "cherry-studio", "openwebui", "chatbox", "lobe-chat",
+		"go-resty", "go-http-client", "openai-python", "anthropic-python", "python-httpx", "python-requests",
+		"aiohttp", "openai-js", "openai-node", "anthropic-sdk", "anthropic-typescript", "axios", "node-fetch",
+		"undici", "bun", "curl", "httpie", "wget", "mozilla", "chrome", "safari", "firefox", "edg", "edge",
+		"postman", "insomnia":
+		return true
+	default:
+		return false
+	}
+}
 
 type clientCategoryRule struct {
 	category string
@@ -221,94 +232,32 @@ func NormalizeClientCategory(category string) string {
 	return ""
 }
 
-// SanitizeUserAgentPrefix produces a short redacted User-Agent prefix suitable
-// for local admin hover display (maximum 64 UTF-8 bytes), removing credentials,
-// email addresses, and high-entropy token fields (including subsegments split
-// by '/', '=', '?', '&', ':', ';', and ',').
+// SanitizeUserAgentPrefix exposes only the first allowlisted product and, if
+// present, a short numeric version. Comments and all other fields are private.
 func SanitizeUserAgentPrefix(ua string) string {
-	cleaned := sanitizeRequestMetadata(ua, 0)
-	if cleaned == "" {
+	for field := range strings.FieldsSeq(ua) {
+		product, version, _ := strings.Cut(field, "/")
+		if !isPublicUserAgentProduct(product) {
+			return ""
+		}
+		if userAgentVersionPattern.MatchString(version) {
+			return field
+		}
+		return product
+	}
+	return ""
+}
+
+// RedactUserAgentForOutput returns a public product prefix or a canonical client
+// category. Absent User-Agents remain absent.
+func RedactUserAgentForOutput(raw string) string {
+	if raw == "" {
 		return ""
 	}
-	cleaned = SanitizeCredentialText(cleaned)
-	cleaned = uaEmailPattern.ReplaceAllString(cleaned, "[redacted]")
-	cleaned = uaBasicAuthPattern.ReplaceAllString(cleaned, "Basic [redacted]")
-	cleaned = uaBearerAuthPattern.ReplaceAllString(cleaned, "Bearer [redacted]")
-	cleaned = uaQueryStringPattern.ReplaceAllString(cleaned, "?[redacted]")
-	fields := strings.Fields(cleaned)
-	for i, field := range fields {
-		fields[i] = redactUserAgentField(field)
+	if prefix := SanitizeUserAgentPrefix(raw); prefix != "" {
+		return prefix
 	}
-	cleaned = strings.Join(fields, " ")
-	return truncateUTF8Bytes(strings.TrimSpace(cleaned), maxUserAgentPrefixBytes)
-}
-
-func isUserAgentDelimiter(b byte) bool {
-	switch b {
-	case '/', '=', '?', '&', ':', ';', ',':
-		return true
-	default:
-		return false
-	}
-}
-
-func redactUserAgentField(field string) string {
-	if !strings.ContainsAny(field, "/=?&:;,") {
-		trimmed := strings.Trim(field, `"'(),;[]{}<>`)
-		if looksLikeRedactedUAToken(trimmed) {
-			return "[redacted]"
-		}
-		return field
-	}
-	var b strings.Builder
-	b.Grow(len(field))
-	start := 0
-	for i := 0; i <= len(field); i++ {
-		if i < len(field) && !isUserAgentDelimiter(field[i]) {
-			continue
-		}
-		seg := field[start:i]
-		b.WriteString(redactUserAgentSubsegment(seg))
-		if i < len(field) {
-			b.WriteByte(field[i])
-		}
-		start = i + 1
-	}
-	return b.String()
-}
-
-func redactUserAgentSubsegment(seg string) string {
-	if seg == "" {
-		return seg
-	}
-	const wrappers = `"'(),;[]{}<>`
-	left := 0
-	for left < len(seg) && strings.ContainsRune(wrappers, rune(seg[left])) {
-		left++
-	}
-	right := len(seg)
-	for right > left && strings.ContainsRune(wrappers, rune(seg[right-1])) {
-		right--
-	}
-	trimmed := seg[left:right]
-	if looksLikeRedactedUAToken(trimmed) {
-		return seg[:left] + "[redacted]" + seg[right:]
-	}
-	return seg
-}
-
-func looksLikeRedactedUAToken(token string) bool {
-	if token == "" || token == "[redacted]" {
-		return false
-	}
-	lower := strings.ToLower(token)
-	if uaLongTokenPrefix.MatchString(lower) {
-		return true
-	}
-	if len(token) >= 32 {
-		return true
-	}
-	return false
+	return ClassifyUserAgent(raw)
 }
 
 func containsToken(haystack, needle string) bool {

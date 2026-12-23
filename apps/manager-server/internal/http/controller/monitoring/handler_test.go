@@ -18,6 +18,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagecube"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	adminauthsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
 	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
@@ -903,53 +904,40 @@ func TestHandleAnalyticsCubeReturns422WhenRowLimitExceeded(t *testing.T) {
 
 	hourStart := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC).UnixMilli()
 	sqlDB := st.SQLDB()
-	if _, err := sqlDB.ExecContext(ctx, `PRAGMA synchronous = OFF;`); err != nil {
-		t.Fatalf("pragma: %v", err)
-	}
-	tx, err := sqlDB.BeginTx(ctx, nil)
+	// Seed the ready cube so this exercises the HTTP row limit without also
+	// benchmarking the raw SQLite GROUP BY under the request deadline.
+	revision, err := usagecube.StructureRevision(ctx, sqlDB)
 	if err != nil {
-		t.Fatalf("begin tx: %v", err)
+		t.Fatal(err)
 	}
-	stmt, err := tx.PrepareContext(ctx, `
-		insert into usage_events (
-			event_hash, timestamp_ms, timestamp, model, endpoint, method, path, created_at_ms
-		) values (?, ?, '2026-12-21T00:00:00Z', ?, 'POST /v1/chat/completions', 'POST', '/v1/chat/completions', ?)
-	`)
-	if err != nil {
-		_ = tx.Rollback()
-		t.Fatalf("prepare: %v", err)
+	if _, err := sqlDB.ExecContext(ctx, `
+		with recursive seq(i) as (select 1 union all select i+1 from seq where i < 40001)
+		insert into usage_analytics_hourly_cube_v1 (
+			structure_revision, bucket_ms, analytics_model, billing_model, pricing_model,
+			context_threshold_tokens, service_tier, provider, api_key_hash, auth_file_snapshot,
+			failed, calls, updated_at_ms
+		)
+		select ?, ?, 'm-' || i, '', '', 0, '', '', '', '', 0, 1, ? from seq
+	`, revision, hourStart, hourStart); err != nil {
+		t.Fatal(err)
 	}
-	for i := range 40001 {
-		var hashBuf [32]byte
-		hashBuf[0] = byte(i)
-		hashBuf[1] = byte(i >> 8)
-		hashBuf[2] = byte(i >> 16)
-		sum := sha256.Sum256(hashBuf[:])
-		if _, err := stmt.ExecContext(ctx, hex.EncodeToString(sum[:]), hourStart+1000, fmt.Sprintf("m-%05d", i), hourStart+1000); err != nil {
-			_ = stmt.Close()
-			_ = tx.Rollback()
-			t.Fatalf("insert row %d: %v", i, err)
-		}
-	}
-	if err := stmt.Close(); err != nil {
-		_ = tx.Rollback()
-		t.Fatalf("close stmt: %v", err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatalf("commit: %v", err)
+	if _, err := sqlDB.ExecContext(ctx, `update usage_analytics_cube_state
+		set status = 'ready', structure_revision = ?, schema_version = ? where rollup_name = ?`,
+		revision, usagecube.SchemaVersion, usagecube.RollupName); err != nil {
+		t.Fatal(err)
 	}
 
 	handler := &Handler{App: &app.Context{
 		AdminAuthService:  adminauthsvc.New(config.Config{}, st),
 		MonitoringService: monitoringsvc.New(st),
 	}}
-	body := fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"timezone":"UTC","granularity":"auto","include_comparison":false}`, hourStart, hourStart+time.Hour.Milliseconds())
+	body := fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"timezone":"UTC","granularity":"week","include_comparison":false}`, hourStart, hourStart+time.Hour.Milliseconds())
 	req := httptest.NewRequest(http.MethodPost, "/v0/management/monitoring/analytics/cube", bytes.NewBufferString(body))
 	req.Header.Set("Authorization", "Bearer "+adminKey)
 	rec := httptest.NewRecorder()
 	handler.Handle(rec, req)
 
-	if rec.Code != http.StatusUnprocessableEntity {
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "analytics cube row limit exceeded") {
 		t.Fatalf("cube overflow status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
@@ -981,5 +969,13 @@ func TestHandleAnalyticsEndpointsRejectTrailingJSONTokens(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestWriteAnalyticsQueryLimitError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeAnalyticsQueryError(rec, fmt.Errorf("internal detail: %w", monitoringsvc.ErrAnalyticsQueryLimitExceeded))
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "narrow the time range or filters") || strings.Contains(rec.Body.String(), "internal detail") {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 }

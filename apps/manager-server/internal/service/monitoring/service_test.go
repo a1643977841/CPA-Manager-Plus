@@ -70,7 +70,7 @@ func TestBuildEventsIncludesRequestMetadata(t *testing.T) {
 		EventHash:         "request-metadata",
 		ClientIP:          "192.0.2.10",
 		XForwardedFor:     "203.0.113.5, 198.51.100.8",
-		UserAgent:         "test-client/1.0",
+		UserAgent:         "codex-cli/1.0 (private device metadata)",
 		ResponseModel:     "gpt-4o-mini",
 		SessionID:         "sess-12345",
 		ParentSessionID:   "parent-sess-67890",
@@ -82,8 +82,12 @@ func TestBuildEventsIncludesRequestMetadata(t *testing.T) {
 		t.Fatalf("events response = %#v", response)
 	}
 	item := response.Items[0]
-	if item.ClientIP != "192.0.2.10" || item.XForwardedFor != "203.0.113.5, 198.51.100.8" || item.UserAgent != "test-client/1.0" {
+	if item.ClientIP != "192.0.2.10" || item.XForwardedFor != "203.0.113.5, 198.51.100.8" || item.UserAgent != "codex-cli/1.0" {
 		t.Fatalf("request metadata = client:%q forwarded:%q agent:%q", item.ClientIP, item.XForwardedFor, item.UserAgent)
+	}
+	unknown := buildEvents(store.EventsPage{Items: []store.EventPageItem{{UserAgent: "test-client/1.0 internal-fragment"}}}, 1)
+	if got := unknown.Items[0].UserAgent; got != "other" {
+		t.Fatalf("unknown user agent = %q, want canonical category", got)
 	}
 	if item.ResponseModel != "gpt-4o-mini" ||
 		item.SessionID != "sess-12345" ||

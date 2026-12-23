@@ -4716,7 +4716,7 @@ func buildEvents(page store.EventsPage, totalCount int64) *EventsResponse {
 			Path:                   item.Path,
 			ClientIP:               item.ClientIP,
 			XForwardedFor:          item.XForwardedFor,
-			UserAgent:              item.UserAgent,
+			UserAgent:              usage.RedactUserAgentForOutput(item.UserAgent),
 			ClientCategory:         item.ClientCategory,
 			AuthType:               item.AuthType,
 			AuthIndex:              item.AuthIndex,

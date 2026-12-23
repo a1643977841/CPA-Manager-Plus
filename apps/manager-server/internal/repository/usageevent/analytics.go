@@ -59,6 +59,8 @@ type AnalyticsFilter struct {
 	HeaderTraceIDs   []string
 	ClientCategories []string
 	FailCodes        []string
+	// AggregateRowLimit caps the rows returned by cube and telemetry bucket queries; zero is unlimited.
+	AggregateRowLimit int
 }
 
 var analyticsSearchTextColumns = usageprojection.SearchColumns

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -232,10 +233,11 @@ func TestAnalyticsTelemetryFailureLanesNoFailBodyAndSubstitutionPairs(t *testing
 	// Insert directly into SQLite so fail_summary stays genuinely empty for f3..f5 while fail_body holds sentinels.
 	// stream_truncated with synthetic status 500 MUST land in stream_truncated, NOT upstream_5xx.
 	insertFailRow("fl-1", 1000, 500, "stream_truncated", "upstream disconnected Bearer sk-secret-abc123 "+strings.Repeat("x", 240), "SENSITIVE_FAIL_BODY_SENTINEL_1")
-	insertFailRow("fl-2", 2000, 429, "force_cooldown", "forced cooldown active", "SENSITIVE_FAIL_BODY_SENTINEL_2")
-	insertFailRow("fl-3", 3000, 429, "rate_limited", "", "SENSITIVE_FAIL_BODY_SENTINEL_3") // empty summary must NOT wipe f2's latest non-empty summary
+	insertFailRow("fl-2", 2000, 429, "force_cooldown", `forced cooldown active at https://private-http.example/v1?tenant=secret (HTTP://private-uppercase.example) "wss://private-wss.example/stream" <ws://private-ws.example> [//private-relative.example/v1]`, "SENSITIVE_FAIL_BODY_SENTINEL_2")
+	insertFailRow("fl-3", 3000, 429, "code_429", "", "SENSITIVE_FAIL_BODY_SENTINEL_3") // empty summary must NOT wipe f2's latest non-empty summary
 	insertFailRow("fl-4", 4000, 502, "bad_gateway", "", "SENSITIVE_FAIL_BODY_SENTINEL_4")
-	insertFailRow("fl-5", 5000, 400, "invalid_request", "", "SENSITIVE_FAIL_BODY_SENTINEL_5")
+	insertFailRow("fl-5", 5000, 400, "custom_tenant_slug", "", "SENSITIVE_FAIL_BODY_SENTINEL_5")
+	insertFailRow("fl-6", 5500, 400, "code_14018", "", "SENSITIVE_FAIL_BODY_SENTINEL_6")
 
 	// Substitution pair mismatch (matches_resolved = false).
 	sMismatch := monitoringEvent("sub-1", baseMS+6000, "gpt-4o", "a1", "s1", false, 20, 10, 0, 0, 30, new(int64(200)))
@@ -280,27 +282,36 @@ func TestAnalyticsTelemetryFailureLanesNoFailBodyAndSubstitutionPairs(t *testing
 	if strings.Contains(string(rawJSON), "SENSITIVE_FAIL_BODY_SENTINEL") || strings.Contains(string(rawJSON), "sk-secret-abc123") {
 		t.Fatalf("response leaked fail_body or secret: %s", string(rawJSON))
 	}
+	for _, fragment := range []string{"private-", "tenant=secret", "custom_tenant_slug", "code_14018"} {
+		if strings.Contains(string(rawJSON), fragment) {
+			t.Errorf("response leaked %q: %s", fragment, rawJSON)
+		}
+	}
 
 	if len(resp.Buckets) != 1 {
 		t.Fatalf("buckets len = %d, want 1", len(resp.Buckets))
 	}
 	b := resp.Buckets[0]
-	if b.StreamTruncated != 1 || b.ForceCooldown != 1 || b.RateLimit429 != 1 || b.Upstream5xx != 1 || b.OtherFailed != 1 {
-		t.Fatalf("failure lanes = %+v, want 1 in each of the 5 lanes", b)
+	if b.StreamTruncated != 1 || b.ForceCooldown != 1 || b.RateLimit429 != 1 || b.Upstream5xx != 1 || b.OtherFailed != 2 {
+		t.Fatalf("failure lanes = %+v, want 2 other failures and 1 in each other lane", b)
 	}
-	if b.FailedCalls != 5 {
-		t.Fatalf("failed_calls = %d, want 5", b.FailedCalls)
+	if b.FailedCalls != 6 {
+		t.Fatalf("failed_calls = %d, want 6", b.FailedCalls)
 	}
 
 	if len(resp.FailureGroups) != 1 {
 		t.Fatalf("failure_groups = %+v, want 1 group", resp.FailureGroups)
 	}
 	fg := resp.FailureGroups[0]
-	if fg.Credential != "cred-alpha.json" || fg.Calls != 5 || math.Abs(fg.SharePct-100.0) > 1e-9 {
+	if fg.Credential != "cred-alpha.json" || fg.Calls != 6 || math.Abs(fg.SharePct-100.0) > 1e-9 {
 		t.Fatalf("failure group = %+v", fg)
 	}
-	if fg.SampleSummary != "forced cooldown active" {
-		t.Fatalf("sample_summary = %q, want latest non-empty 'forced cooldown active'", fg.SampleSummary)
+	wantSummary := `forced cooldown active at [redacted-url] ([redacted-url]) "[redacted-url]" <[redacted-url]> [[redacted-url]]`
+	if fg.SampleSummary != wantSummary {
+		t.Fatalf("sample_summary = %q, want %q", fg.SampleSummary, wantSummary)
+	}
+	if want := (map[string]int64{"stream_truncated": 1, "force_cooldown": 1, "code_429": 1, "bad_gateway": 1}); !reflect.DeepEqual(fg.FailCodeCounts, want) {
+		t.Fatalf("fail_code_counts = %v, want %v", fg.FailCodeCounts, want)
 	}
 	// Verify long summary truncation <= 200 chars.
 	trunc := sanitizeTelemetryFailSummary("upstream error " + strings.Repeat("a", 250))
@@ -317,7 +328,7 @@ func TestAnalyticsTelemetryFailureLanesNoFailBodyAndSubstitutionPairs(t *testing
 	}
 	var sawMatch, sawMismatch bool
 	for _, pair := range resp.SubstitutionPairs {
-		if pair.ResponseModel == "gpt-4o-resolved" && pair.Calls == 5 && pair.MatchesResolved {
+		if pair.ResponseModel == "gpt-4o-resolved" && pair.Calls == 6 && pair.MatchesResolved {
 			sawMatch = true
 		}
 		if pair.ResponseModel == "claude-haiku-unexpected" && pair.Calls == 1 && !pair.MatchesResolved {
@@ -726,10 +737,11 @@ func TestAnalyticsTelemetryHighCardinalityBoundsAndExactSummary(t *testing.T) {
 		}
 	}
 
-	// Per-group status_code_counts and fail_code_counts caps stay bounded.
-	t.Run("failure group code map caps", func(t *testing.T) {
+	// The per-group status codes are capped, and only public fail codes are counted.
+	t.Run("failure group status cap and public fail codes", func(t *testing.T) {
 		groupDB := newMonitoringTestStore(t)
 		events := make([]usage.Event, 0, 80)
+		publicCodes := []string{"credits_exhausted", "context_canceled", "overloaded_error", "rate_limit_exceeded", "model_not_allowed", "no_available_channel", "admission_rejected", "model_not_found", "server_error", "code_429"}
 		for i := range 80 {
 			ev := monitoringEvent(
 				fmt.Sprintf("fg-cap-%02d", i),
@@ -741,6 +753,9 @@ func TestAnalyticsTelemetryHighCardinalityBoundsAndExactSummary(t *testing.T) {
 			ev.AuthFileSnapshot = "hot-cred.json"
 			ev.FailStatusCode = 400 + i
 			ev.FailCode = fmt.Sprintf("hot_fc_%02d", i)
+			if i < len(publicCodes) {
+				ev.FailCode = publicCodes[i]
+			}
 			ev.FailSummary = longSummary
 			events = append(events, ev)
 		}
@@ -765,8 +780,13 @@ func TestAnalyticsTelemetryHighCardinalityBoundsAndExactSummary(t *testing.T) {
 		if len(fg.StatusCodeCounts) != telemetryMaxStatusFailCodeKeys {
 			t.Fatalf("len(status_code_counts) = %d, want %d", len(fg.StatusCodeCounts), telemetryMaxStatusFailCodeKeys)
 		}
-		if len(fg.FailCodeCounts) != telemetryMaxStatusFailCodeKeys {
-			t.Fatalf("len(fail_code_counts) = %d, want %d", len(fg.FailCodeCounts), telemetryMaxStatusFailCodeKeys)
+		if len(fg.FailCodeCounts) != len(publicCodes) {
+			t.Fatalf("fail_code_counts = %v, want only %v", fg.FailCodeCounts, publicCodes)
+		}
+		for _, code := range publicCodes {
+			if fg.FailCodeCounts[code] != 1 {
+				t.Fatalf("fail_code_counts[%q] = %d, want 1", code, fg.FailCodeCounts[code])
+			}
 		}
 		if utf8.RuneCountInString(fg.SampleSummary) > telemetryMaxSummaryRunes || len(fg.SampleSummary) > telemetryMaxSummaryRunes {
 			t.Fatalf("fg.SampleSummary exceeded cap: runes=%d bytes=%d", utf8.RuneCountInString(fg.SampleSummary), len(fg.SampleSummary))
@@ -795,7 +815,10 @@ func TestAnalyticsTelemetryMoverMinDeltaUsesRobustBaseline(t *testing.T) {
 		)
 	}
 
-	movers := buildTelemetryMovers(TelemetryDimensionModel, currentDims, prevRows, cubeGranularityHour, time.UTC)
+	movers, err := buildTelemetryMovers(t.Context(), TelemetryDimensionModel, currentDims, prevRows, cubeGranularityHour, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if movers.BaselineMode != BaselineModeRobust {
 		t.Fatalf("baseline_mode = %q, want robust", movers.BaselineMode)
 	}
@@ -973,7 +996,10 @@ func TestQueryTelemetryDimensionBucketsFallbacksAndParity(t *testing.T) {
 	wantCurrentDims := map[string]int64{
 		"mover-codex": 36,
 	}
-	wantMovers := buildTelemetryMovers(TelemetryDimensionModel, wantCurrentDims, rawFilteredPrev, cubeGranularityHour, time.UTC)
+	wantMovers, err := buildTelemetryMovers(ctx, TelemetryDimensionModel, wantCurrentDims, rawFilteredPrev, cubeGranularityHour, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !reflect.DeepEqual(filteredResp.Movers, wantMovers) {
 		t.Fatalf("event-only filtered movers mismatch:\ngot:  %+v\nwant: %+v", filteredResp.Movers, wantMovers)
 	}
@@ -1236,7 +1262,10 @@ func TestAnalyticsTelemetryMoversZScoreNullAndRankingOrder(t *testing.T) {
 		"new-mid":    50,  // prev=0, curr=50 -> kind=new, after new-big
 		"new-below":  9,   // prev=0, curr=9 < 10 -> excluded
 	}
-	movers := buildTelemetryMovers(TelemetryDimensionModel, currentDims, prevRows, cubeGranularityHour, time.UTC)
+	movers, err := buildTelemetryMovers(t.Context(), TelemetryDimensionModel, currentDims, prevRows, cubeGranularityHour, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	wantOrder := []string{"est-high-z", "est-mod-z", "new-big", "new-mid"}
 	if len(movers.Risers) != len(wantOrder) {
@@ -1268,5 +1297,83 @@ func TestAnalyticsTelemetryMoversZScoreNullAndRankingOrder(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"z_score":null`) {
 		t.Fatalf("new mover JSON = %s, want explicit z_score:null", string(raw))
+	}
+}
+
+func TestAnalyticsTelemetryDistinctDimensionLimit(t *testing.T) {
+	ctx := t.Context()
+	fromMS := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	for _, window := range []string{"current", "previous"} {
+		t.Run(window, func(t *testing.T) {
+			db := newMonitoringTestStore(t)
+			ts := fromMS
+			if window == "previous" {
+				ts -= cubeHourMS
+			}
+			if _, err := db.SQLDB().ExecContext(ctx, `
+				with recursive seq(i) as (select 1 union all select i+1 from seq where i < ?)
+				insert into usage_events (event_hash, timestamp_ms, timestamp, model, endpoint, created_at_ms)
+				select printf('%064x', i), ?, '2026-12-20T12:00:00Z', 'key-' || i, '-', ? from seq
+			`, maxTelemetryDistinctDimensions+1, ts, ts); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := New(db, false).AnalyticsTelemetry(ctx, AnalyticsTelemetryRequest{FromMS: fromMS, ToMS: fromMS + cubeHourMS})
+			if resp != nil || !errors.Is(err, ErrAnalyticsQueryLimitExceeded) {
+				t.Fatalf("over-cap %s window: response present = %v, error = %v", window, resp != nil, err)
+			}
+		})
+	}
+}
+
+func TestAnalyticsTelemetryWrappedCode429LaneAndFullEmailRedaction(t *testing.T) {
+	ctx := t.Context()
+	db := newMonitoringTestStore(t)
+	fromMS := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+
+	// Persist a normally ingested fail_summary (pre-masked by usage.FailSummaryFromBody to "o***@secret-corp.example")
+	// as well as verifying raw unmasked email + URL handling.
+	persistedSummary := usage.FailSummaryFromBody("contact ops@secret-corp.example via https://internal.corp.local/v1")
+	if !strings.Contains(persistedSummary, "***@secret-corp.example") {
+		t.Fatalf("expected persisted summary to contain pre-masked email form, got %q", persistedSummary)
+	}
+
+	if _, err := db.SQLDB().ExecContext(ctx, `
+		insert into usage_events (
+			event_hash, timestamp_ms, timestamp, model, endpoint,
+			failed, fail_status_code, fail_code, fail_summary, created_at_ms
+		) values (
+			printf('%064x', 1), ?, '2026-12-20T12:00:00Z', 'gpt-4o', '-',
+			1, 500, 'code_429', ?, ?
+		)
+	`, fromMS+1000, persistedSummary, fromMS+1000); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := New(db, false).AnalyticsTelemetry(ctx, AnalyticsTelemetryRequest{
+		FromMS: fromMS,
+		ToMS:   fromMS + cubeHourMS,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsTelemetry failed: %v", err)
+	}
+	if len(resp.Buckets) != 1 || resp.Buckets[0].RateLimit429 != 1 || resp.Buckets[0].Upstream5xx != 0 {
+		t.Fatalf("buckets = %+v, want RateLimit429=1 Upstream5xx=0 for outer-500 code_429", resp.Buckets)
+	}
+	if len(resp.FailureGroups) != 1 {
+		t.Fatalf("failure_groups = %+v, want 1", resp.FailureGroups)
+	}
+	gotSummary := resp.FailureGroups[0].SampleSummary
+	if strings.Contains(gotSummary, "secret-corp.example") || strings.Contains(gotSummary, "internal.corp.local") {
+		t.Fatalf("sample_summary leaked email domain or URL: %q", gotSummary)
+	}
+	if !strings.Contains(gotSummary, "[redacted-email]") {
+		t.Fatalf("sample_summary = %q, want [redacted-email]", gotSummary)
+	}
+
+	// Direct raw unmasked email and URL are both fully redacted.
+	rawOut := sanitizeTelemetryFailSummary("notify admin@corp.internal via https://internal.corp.local/v1")
+	if strings.Contains(rawOut, "corp.internal") || strings.Contains(rawOut, "internal.corp.local") ||
+		!strings.Contains(rawOut, "[redacted-email]") || !strings.Contains(rawOut, "[redacted-url]") {
+		t.Fatalf("sanitizeTelemetryFailSummary(raw) = %q, want full email and URL redaction", rawOut)
 	}
 }

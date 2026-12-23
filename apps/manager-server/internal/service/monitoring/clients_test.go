@@ -122,3 +122,21 @@ func TestAnalyticsClientsGroupingSanitizationAndRetentionTruncation(t *testing.T
 		t.Fatalf("analytics_coverage = %+v, want RawDeletedEventCount=2", truncatedResp.Coverage.AnalyticsCoverage)
 	}
 }
+
+func TestAnalyticsClientsOmitsUnrecognizedPrefixes(t *testing.T) {
+	ctx := t.Context()
+	db := newMonitoringTestStore(t)
+	from := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	ev := monitoringEvent("private-agent", from, "gpt-5", "a1", "s1", false, 10, 5, 0, 0, 15, nil)
+	ev.UserAgent = "private-tenant/1.0 private-device"
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{ev}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := New(db, false).AnalyticsClients(ctx, AnalyticsClientsRequest{FromMS: from, ToMS: from + cubeHourMS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Categories) != 1 || resp.Categories[0].Category != "other" || len(resp.Categories[0].RawPrefixes) != 0 {
+		t.Fatalf("categories = %+v, want canonical fallback and no raw prefixes", resp.Categories)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,6 +37,14 @@ const (
 	telemetryMaxStatusFailCodeKeys   = 64
 	telemetryHighCapDimKeys          = 256
 	telemetryOverflowDimReservoirCap = 128
+	maxTelemetryDistinctDimensions   = 10_000
+	maxTelemetryBuckets              = 10_000
+	maxTelemetryPreviousBucketRows   = 100_000
+)
+
+var (
+	telemetryURLPattern   = regexp.MustCompile(`(?i)(?:(?:https?|wss?):)?//(?:(?:[^\s"'<>()[\]{}]+@)?\[[^\s"'<>()[\]{}]+\][^\s"'<>)\]}]*|[^\s"'<>)\]}]+)`)
+	telemetryEmailPattern = regexp.MustCompile(`(?i)[a-z0-9._%+\-*]+@[a-z0-9.\-]+\.[a-z]{2,}`)
 )
 
 type AnalyticsTelemetryRequest struct {
@@ -228,6 +237,9 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 		return nil, errors.New("from_ms and to_ms are required and from_ms must be less than to_ms")
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, defaultAnalyticsQueryTimeout)
+	defer cancel()
+
 	tzName, loc := resolveCubeLocation(req.Timezone)
 	requestedGranularity := normalizeTelemetryGranularity(req.Granularity)
 	granularity := initialCubeGranularity(requestedGranularity, req.FromMS, req.ToMS)
@@ -300,6 +312,9 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 		bucketMS := cubeBucketMS(ev.TimestampMS, granularity, loc)
 		bucket := bucketMap[bucketMS]
 		if bucket == nil {
+			if len(bucketMap) >= maxTelemetryBuckets {
+				return ErrAnalyticsQueryLimitExceeded
+			}
 			bTag := strconv.FormatInt(bucketMS, 10)
 			bucket = &telemetryBucketAcc{
 				bucketMS: bucketMS,
@@ -313,6 +328,9 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 
 		dimKey := telemetryDimensionValue(ev, dimension)
 		if dimKey != "" {
+			if _, exists := currentDimCalls[dimKey]; !exists && len(currentDimCalls) >= maxTelemetryDistinctDimensions {
+				return ErrAnalyticsQueryLimitExceeded
+			}
 			currentDimCalls[dimKey]++
 		}
 		dimAcc := dimMap[dimKey]
@@ -419,7 +437,7 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 			if matrixAcc != nil {
 				matrixAcc.failedCalls++
 			}
-			failCodeLower := strings.ToLower(strings.TrimSpace(ev.FailCode))
+			failCodeLower := usage.NormalizePublicFailCode(ev.FailCode)
 			failSummaryLower := strings.ToLower(strings.TrimSpace(ev.FailSummary))
 			switch {
 			case failCodeLower == "stream_truncated" ||
@@ -431,6 +449,7 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 				strings.Contains(failSummaryLower, "force cooldown"):
 				bucket.forceCooldown++
 			case ev.FailStatusCode == 429 ||
+				failCodeLower == "code_429" ||
 				failCodeLower == "rate_limit_exceeded" ||
 				failCodeLower == "credits_exhausted" ||
 				strings.Contains(failSummaryLower, "upstream 429") ||
@@ -470,15 +489,11 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 					}
 				}
 				if failCodeLower != "" {
-					if _, exists := fg.failCodeCounts[failCodeLower]; exists || len(fg.failCodeCounts) < telemetryMaxStatusFailCodeKeys {
-						fg.failCodeCounts[failCodeLower]++
-					}
+					fg.failCodeCounts[failCodeLower]++
 				}
 				if ev.TimestampMS >= fg.sampleSummaryTS && strings.TrimSpace(ev.FailSummary) != "" {
-					if sanitized := sanitizeTelemetryFailSummary(ev.FailSummary); sanitized != "" {
-						fg.sampleSummary = sanitized
-						fg.sampleSummaryTS = ev.TimestampMS
-					}
+					fg.sampleSummary = ev.FailSummary
+					fg.sampleSummaryTS = ev.TimestampMS
 				}
 			}
 		}
@@ -532,6 +547,7 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 			SearchAPIKeyHash: req.SearchAPIKeyHash,
 			Filters:          req.Filters,
 		})
+		prevFilter.AggregateRowLimit = maxTelemetryPreviousBucketRows + 1
 		subHourOffset := locationHasSubHourOffset(loc, prevFromMS, prevToMS)
 		prevRawBucketMS := cubeHourMS
 		if subHourOffset {
@@ -546,7 +562,10 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 		if prevErr != nil {
 			return nil, prevErr
 		}
-		movers = buildTelemetryMovers(dimension, currentDimCalls, prevRows, granularity, loc)
+		movers, err = buildTelemetryMovers(ctx, dimension, currentDimCalls, prevRows, granularity, loc)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -557,6 +576,9 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 	matrix := materializeTelemetryDimensionRows(matrixMap, telemetryMaxMatrixRows)
 	failureGroups := materializeTelemetryFailureGroups(failureMap, failedCalls)
 	subPairs := materializeTelemetrySubstitutionPairs(subPairMap, totalCalls)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	limitations := make([]string, 0, 1)
 	mode := cubeSourceRaw
@@ -723,7 +745,9 @@ func computeTelemetryTPS(tpsMode string, stream bool, latencyMS, ttftMS, effecti
 }
 
 func sanitizeTelemetryFailSummary(raw string) string {
-	sanitized := usage.FailSummaryFromBody(raw)
+	sanitized := telemetryURLPattern.ReplaceAllString(raw, "[redacted-url]")
+	sanitized = telemetryEmailPattern.ReplaceAllString(sanitized, "[redacted-email]")
+	sanitized = usage.FailSummaryFromBody(sanitized)
 	if sanitized == "" {
 		return ""
 	}
@@ -913,7 +937,7 @@ func materializeTelemetryFailureGroups(m map[telemetryFailureGroupKey]*telemetry
 			LatestTimestampMS: acc.latestTS,
 			StatusCodeCounts:  acc.statusCodeCounts,
 			FailCodeCounts:    acc.failCodeCounts,
-			SampleSummary:     acc.sampleSummary,
+			SampleSummary:     sanitizeTelemetryFailSummary(acc.sampleSummary),
 		})
 	}
 	return out
@@ -1002,12 +1026,16 @@ func isModelVariantSuffixPair(requestedModel, responseModel string) bool {
 }
 
 func buildTelemetryMovers(
+	ctx context.Context,
 	dimension string,
 	currentDimCalls map[string]int64,
 	prevRows []usageeventrepo.TelemetryDimensionBucketRow,
 	granularity string,
 	loc *time.Location,
-) AnalyticsTelemetryMovers {
+) (AnalyticsTelemetryMovers, error) {
+	if len(currentDimCalls) > maxTelemetryDistinctDimensions || len(prevRows) > maxTelemetryPreviousBucketRows {
+		return AnalyticsTelemetryMovers{}, ErrAnalyticsQueryLimitExceeded
+	}
 	prevTotals := make(map[string]int64)
 	prevBuckets := make(map[string]map[int64]int64)
 	allKeys := make(map[string]struct{}, len(currentDimCalls))
@@ -1017,8 +1045,14 @@ func buildTelemetryMovers(
 		}
 	}
 	for _, row := range prevRows {
+		if err := ctx.Err(); err != nil {
+			return AnalyticsTelemetryMovers{}, err
+		}
 		if row.Key == "" || row.Calls <= 0 {
 			continue
+		}
+		if _, exists := prevTotals[row.Key]; !exists && len(prevTotals) >= maxTelemetryDistinctDimensions {
+			return AnalyticsTelemetryMovers{}, ErrAnalyticsQueryLimitExceeded
 		}
 		allKeys[row.Key] = struct{}{}
 		prevTotals[row.Key] += row.Calls
@@ -1036,7 +1070,7 @@ func buildTelemetryMovers(
 			Risers:       []AnalyticsTelemetryMover{},
 			Fallers:      []AnalyticsTelemetryMover{},
 			BaselineMode: BaselineModeUnavailable,
-		}
+		}, nil
 	}
 
 	risers := make([]AnalyticsTelemetryMover, 0)
@@ -1044,6 +1078,9 @@ func buildTelemetryMovers(
 	anyRobust := false
 
 	for key := range allKeys {
+		if err := ctx.Err(); err != nil {
+			return AnalyticsTelemetryMovers{}, err
+		}
 		currCalls := currentDimCalls[key]
 		prevCalls := prevTotals[key]
 
@@ -1180,5 +1217,5 @@ func buildTelemetryMovers(
 		Risers:       risers,
 		Fallers:      fallers,
 		BaselineMode: baselineMode,
-	}
+	}, nil
 }

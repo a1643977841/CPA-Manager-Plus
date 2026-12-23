@@ -1491,10 +1491,24 @@ func ExtractFailCodeFromRawJSON(rawJSON string) string {
 	return failCode
 }
 
-var (
-	fallbackFailCodeSlugPattern   = regexp.MustCompile(`^[a-z][a-z0-9_.-]{1,48}$`)
-	fallbackFailCodeDigitsPattern = regexp.MustCompile(`^[0-9]{1,12}$`)
-)
+// NormalizePublicFailCode returns a canonical diagnostic code safe for API
+// output. Storage sanitization alone does not make an upstream code public.
+func NormalizePublicFailCode(code string) string {
+	code = strings.ToLower(strings.TrimSpace(code))
+	switch code {
+	case "context_canceled", "rate_limit_exceeded", "credits_exhausted", "insufficient_quota", "quota_exceeded",
+		"overloaded_error", "service_unavailable", "server_error", "internal_error", "bad_gateway", "gateway_timeout",
+		"upstream_timeout", "timeout", "model_not_found", "model_not_allowed", "permission_denied", "invalid_request_error",
+		"authentication_error", "unauthorized", "forbidden", "bad_request", "too_many_requests", "no_available_channel",
+		"admission_rejected", "stream_truncated", "force_cooldown", "client_canceled", "content_filter",
+		"context_length_exceeded", "invalid_api_key", "billing_not_active",
+		"code_400", "code_401", "code_403", "code_404", "code_408", "code_409", "code_422", "code_429", "code_499",
+		"code_500", "code_502", "code_503", "code_504":
+		return code
+	default:
+		return ""
+	}
+}
 
 var fallbackFailCodeSemanticRules = []struct {
 	code     string
@@ -1545,21 +1559,26 @@ var fallbackFailCodeSemanticRules = []struct {
 // DeriveFallbackFailCode derives a bounded, sanitized lowercase ASCII fail_code
 // from failSummary and failBody when explicit fail.code is absent. It never
 // returns raw body text, credentials, emails, URLs, or free-form strings.
-func DeriveFallbackFailCode(failSummary, failBody string, statusCode int64) string {
-	_ = statusCode
-	if code := matchSemanticFallbackFailCode(failSummary); code != "" {
-		return SanitizeFailCode(code)
+func DeriveFallbackFailCode(failSummary, failBody string, _ int64) string {
+	// A structured semantic code is more specific than a text heuristic.
+	// A generic HTTP code is less specific; retain it only as a last resort.
+	var httpCode string
+	for _, text := range []string{failBody, failSummary} {
+		if code := extractStructuredJSONFallbackFailCode(text); code != "" {
+			if !strings.HasPrefix(code, "code_") {
+				return code
+			}
+			if httpCode == "" {
+				httpCode = code
+			}
+		}
 	}
-	if code := matchSemanticFallbackFailCode(failBody); code != "" {
-		return SanitizeFailCode(code)
+	for _, text := range []string{failSummary, failBody} {
+		if code := NormalizePublicFailCode(matchSemanticFallbackFailCode(text)); code != "" {
+			return code
+		}
 	}
-	if code := extractStructuredJSONFallbackFailCode(failSummary); code != "" {
-		return code
-	}
-	if code := extractStructuredJSONFallbackFailCode(failBody); code != "" {
-		return code
-	}
-	return ""
+	return httpCode
 }
 
 func matchSemanticFallbackFailCode(text string) string {
@@ -1632,37 +1651,13 @@ func extractStructuredFailCodeFromMap(obj map[string]any) string {
 func normalizeStructuredFallbackFailCode(value any) string {
 	switch v := value.(type) {
 	case string:
-		trimmed := strings.TrimSpace(v)
-		if trimmed == "" {
-			return ""
+		v = strings.TrimSpace(v)
+		if len(v) == 3 && v[0] >= '0' && v[0] <= '9' {
+			return NormalizePublicFailCode("code_" + v)
 		}
-		if fallbackFailCodeDigitsPattern.MatchString(trimmed) && strings.TrimLeft(trimmed, "0") != "" {
-			return SanitizeFailCode("code_" + trimmed)
-		}
-		lower := strings.ToLower(trimmed)
-		if !fallbackFailCodeSlugPattern.MatchString(lower) {
-			return ""
-		}
-		sanitized := SanitizeFailCode(trimmed)
-		if sanitized == "" || !fallbackFailCodeSlugPattern.MatchString(sanitized) {
-			return ""
-		}
-		return sanitized
+		return NormalizePublicFailCode(v)
 	case json.Number:
-		n, err := v.Int64()
-		if err != nil || n <= 0 {
-			return ""
-		}
-		digits := strconv.FormatInt(n, 10)
-		if !fallbackFailCodeDigitsPattern.MatchString(digits) {
-			return ""
-		}
-		return SanitizeFailCode("code_" + digits)
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || math.Trunc(v) != v || v > 999_999_999_999 {
-			return ""
-		}
-		return SanitizeFailCode("code_" + strconv.FormatInt(int64(v), 10))
+		return NormalizePublicFailCode("code_" + string(v))
 	default:
 		return ""
 	}

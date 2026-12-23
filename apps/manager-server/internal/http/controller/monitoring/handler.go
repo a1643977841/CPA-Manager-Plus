@@ -1,18 +1,20 @@
 package monitoring
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
-	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
+	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 )
 
 const (
@@ -134,11 +136,7 @@ func (h *Handler) handleAnalyticsCube(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := h.App.MonitoringService.AnalyticsCube(r.Context(), req)
 	if err != nil {
-		if errors.Is(err, monitoringsvc.ErrCubeRowLimitExceeded) {
-			response.Error(w, http.StatusUnprocessableEntity, err)
-			return
-		}
-		response.Error(w, http.StatusInternalServerError, err)
+		writeAnalyticsQueryError(w, err)
 		return
 	}
 	response.JSON(w, http.StatusOK, result)
@@ -163,7 +161,7 @@ func (h *Handler) handleAnalyticsClients(w http.ResponseWriter, r *http.Request)
 	}
 	result, err := h.App.MonitoringService.AnalyticsClients(r.Context(), req)
 	if err != nil {
-		response.Error(w, http.StatusInternalServerError, err)
+		writeAnalyticsQueryError(w, err)
 		return
 	}
 	response.JSON(w, http.StatusOK, result)
@@ -204,10 +202,23 @@ func (h *Handler) handleAnalyticsTelemetry(w http.ResponseWriter, r *http.Reques
 	}
 	result, err := h.App.MonitoringService.AnalyticsTelemetry(r.Context(), req)
 	if err != nil {
-		response.Error(w, http.StatusInternalServerError, err)
+		writeAnalyticsQueryError(w, err)
 		return
 	}
 	response.JSON(w, http.StatusOK, result)
+}
+
+func writeAnalyticsQueryError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, monitoringsvc.ErrAnalyticsQueryLimitExceeded):
+		response.Error(w, http.StatusUnprocessableEntity, monitoringsvc.ErrAnalyticsQueryLimitExceeded)
+	case errors.Is(err, monitoringsvc.ErrCubeRowLimitExceeded):
+		response.Error(w, http.StatusUnprocessableEntity, err)
+	case errors.Is(err, context.DeadlineExceeded):
+		response.Error(w, http.StatusGatewayTimeout, errors.New("analytics query timed out"))
+	default:
+		response.Error(w, http.StatusInternalServerError, err)
+	}
 }
 
 func decodeStrictAnalyticsJSON(w http.ResponseWriter, r *http.Request, dst any) bool {

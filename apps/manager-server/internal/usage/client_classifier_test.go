@@ -96,102 +96,42 @@ func TestClassifyUserAgent(t *testing.T) {
 }
 
 func TestSanitizeUserAgentPrefix(t *testing.T) {
-	if got := SanitizeUserAgentPrefix(""); got != "" {
-		t.Fatalf("empty UA = %q, want empty", got)
-	}
-	redacted := SanitizeUserAgentPrefix("MyClient/1.0 user@example.com Bearer sk-1234567890abcdef1234567890abcdef")
-	for _, forbidden := range []string{"user@example.com", "sk-1234567890abcdef1234567890abcdef"} {
-		if strings.Contains(redacted, forbidden) {
-			t.Fatalf("SanitizeUserAgentPrefix leaked %q: %q", forbidden, redacted)
-		}
-	}
-	if !strings.Contains(redacted, "MyClient/1.0") {
-		t.Fatalf("SanitizeUserAgentPrefix dropped product prefix: %q", redacted)
-	}
-
-	opaque := "CustomApp/2.0 abcdef0123456789abcdef0123456789abcdef0123"
-	if got := SanitizeUserAgentPrefix(opaque); strings.Contains(got, "abcdef0123456789") {
-		t.Fatalf("SanitizeUserAgentPrefix leaked opaque token: %q", got)
-	}
-
-	longUA := strings.Repeat("ClientName/1.0 ", 12)
-	if got := SanitizeUserAgentPrefix(longUA); len(got) > maxUserAgentPrefixBytes {
-		t.Fatalf("SanitizeUserAgentPrefix length = %d, want <= %d: %q", len(got), maxUserAgentPrefixBytes, got)
-	}
-
-	for _, tc := range []struct {
-		name string
-		in   string
-		want string
-	}{
-		{
-			name: "slash delimited jwt",
-			in:   "MyCLI/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig",
-			want: "MyCLI/[redacted]",
-		},
-		{
-			name: "slash delimited 32-char hex token",
-			in:   "MyCLI/0123456789abcdef0123456789abcdef",
-			want: "MyCLI/[redacted]",
-		},
-		{
-			name: "query string redacted wholesale",
-			in:   "MyCLI/v1?token=eyJhbGciOiJIUzI1NiJ9&id=0123456789abcdef0123456789abcdef",
-			want: "MyCLI/v1?[redacted]",
-		},
-		{
-			name: "equals and ampersand delimited token and hex",
-			in:   "MyCLI/v1;token=eyJhbGciOiJIUzI1NiJ9&id=0123456789abcdef0123456789abcdef",
-			want: "MyCLI/v1;token=[redacted]&id=[redacted]",
-		},
-		{
-			name: "wrapped slash delimited token",
-			in:   "(MyCLI/0123456789abcdef0123456789abcdef)",
-			want: "(MyCLI/[redacted])",
-		},
-		{
-			name: "colon delimited short sess token",
-			in:   "id:sess-short123",
-			want: "id:[redacted]",
-		},
-		{
-			name: "colon delimited short jwt prefix",
-			in:   "tok:eyJabc",
-			want: "tok:[redacted]",
-		},
-		{
-			name: "semicolon and comma delimiters preserved",
-			in:   "app;tok:eyJabc,id:sess-short123",
-			want: "app;tok:[redacted],id:[redacted]",
-		},
-		{
-			name: "benign client version preserved",
-			in:   "claude-cli/1.0.23 (darwin; arm64)",
-			want: "claude-cli/1.0.23 (darwin; arm64)",
-		},
-		{
-			name: "aws access key id redacted",
-			in:   "CustomCLI/1.0 AKIAIOSFODNN7EXAMPLE",
-			want: "CustomCLI/1.0 [redacted]",
-		},
-		{
-			name: "basic auth credentials redacted",
-			in:   "CustomCLI/1.0 Basic dXNlcjpwYXNz",
-			want: "CustomCLI/1.0 Basic [redacted]",
-		},
-		{
-			name: "short bearer token redacted",
-			in:   "CustomCLI/1.0 Bearer shorttok",
-			want: "CustomCLI/1.0 Bearer [redacted]",
-		},
-		{
-			name: "url query parameters redacted before truncation",
-			in:   "CustomBot/1.0 (+https://example.com/cb?key=abc123def456&auth=xyz789)",
-			want: "CustomBot/1.0 (+https://example.com/cb?[redacted])",
-		},
+	for _, tc := range []struct{ in, want string }{
+		{"", ""},
+		{"  \t", ""},
+		{"MyClient/1.0 user@example.com Bearer shorttok", ""},
+		{"custom_tenant_slug codex-cli/1.0", ""},
+		{"omp-private-tenant/1.0", ""},
+		{"(curl/8.7.1)", ""},
+		{"WorKBuddy/1.2", ""},
+		{"omp-eval-probe/1.2.3 private-fragment", "omp-eval-probe/1.2.3"},
+		{"omp-eval-mt/1.2.3 https://upstream.example/private", "omp-eval-mt/1.2.3"},
+		{"WorkBuddy/1.4.2 (darwin; arm64)", "WorkBuddy/1.4.2"},
+		{"Mozilla/5.0 (compatible; CustomBot/1.0) Chrome/130.0", "Mozilla/5.0"},
+		{"claude-cli/1.0.23 (external, cli) axios/1.7", "claude-cli/1.0.23"},
+		{"undici", "undici"},
+		{"curl/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig", "curl"},
+		{"curl/0123456789abcdef0123456789abcdef", "curl"},
+		{"curl/01234567890123456789012345678901", "curl"},
+		{"curl/8.7.1?tenant=private", "curl"},
+		{"codex-cli/1.0.0-private-agent", "codex-cli"},
 	} {
 		if got := SanitizeUserAgentPrefix(tc.in); got != tc.want {
-			t.Fatalf("SanitizeUserAgentPrefix(%s) = %q, want %q", tc.name, got, tc.want)
+			t.Errorf("SanitizeUserAgentPrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRedactUserAgentForOutput(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"", ""},
+		{"  ", "unknown"},
+		{"private-client/1.2 private-fragment", "other"},
+		{"private-client codex-cli/1.0", "codex-cli"},
+		{"codex-cli/1.0 private-fragment", "codex-cli/1.0"},
+	} {
+		if got := RedactUserAgentForOutput(tc.in); got != tc.want {
+			t.Errorf("RedactUserAgentForOutput(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
@@ -316,11 +256,18 @@ func TestDeriveFallbackFailCode(t *testing.T) {
 		{name: "admission rejected", summary: "admission rejected by gateway", want: "admission_rejected"},
 		{name: "json error.code slug", body: `{"error":{"code":"invalid_api_key","type":"invalid_request_error","message":"bad key"}}`, want: "invalid_api_key"},
 		{name: "json error.type fallback", body: `{"error":{"type":"overloaded_error","message":"Overloaded"}}`, want: "overloaded_error"},
-		{name: "json error.data.code slug", body: `{"error":{"data":{"code":"quota_tier_limit"}}}`, want: "quota_tier_limit"},
-		{name: "json error.data.code int", body: `{"error":{"data":{"code":10012}}}`, want: "code_10012"},
+		{name: "json error.data.code private slug", body: `{"error":{"data":{"code":"custom_tenant_slug"}}}`, want: ""},
+		{name: "json error.data.code private number", body: `{"error":{"data":{"code":14018}}}`, want: ""},
+		{name: "json error.code private numeric string", body: `{"error":{"code":"14018"}}`, want: ""},
+		{name: "json error.code private prefixed number", body: `{"error":{"code":"code_14018"}}`, want: ""},
+		{name: "json error.data.code public HTTP string", body: `{"error":{"data":{"code":"429"}}}`, want: "code_429"},
+		{name: "generic HTTP code does not mask credits exhaustion", body: `{"error":{"code":"429","message":"Credits exhausted"}}`, want: "credits_exhausted"},
+		{name: "json rejected code does not mask public type", body: `{"error":{"code":"custom_tenant_slug","type":" SERVER_ERROR "}}`, want: "server_error"},
+		{name: "json structured gateway timeout remains specific", body: `{"error":{"code":"gateway_timeout","message":"timed out"}}`, want: "gateway_timeout"},
+		{name: "json structured quota remains specific", body: `{"error":{"code":"insufficient_quota"}}`, want: "insufficient_quota"},
 		{name: "json top-level code int", body: `{"code":503,"message":"unavailable"}`, want: "code_503"},
 		{name: "json top-level code string", body: `{"code":"bad_request","message":"oops"}`, want: "bad_request"},
-		{name: "json prefixed by upstream status", summary: `upstream 503: {"error":{"type":"service_overloaded"}}`, want: "service_overloaded"},
+		{name: "json prefixed by upstream status", summary: `upstream 503: {"error":{"type":"service_unavailable"}}`, want: "service_unavailable"},
 		{name: "never leak plain prose", summary: "unexpected upstream failure from host", body: "raw body text without code", statusCode: 500, want: ""},
 		{name: "do not misclassify 405 method not allowed", summary: "405 Method Not Allowed", body: "HTTP 405 method not allowed", statusCode: 405, want: ""},
 		{name: "never leak credential in json code", body: `{"error":{"code":"sk-1234567890abcdef1234567890abcdef"}}`, want: ""},
@@ -336,7 +283,7 @@ func TestDeriveFallbackFailCode(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("DeriveFallbackFailCode(%q, %q, %d) = %q, want %q", tc.summary, tc.body, tc.statusCode, got, tc.want)
 			}
-			if got != "" && (len(got) > maxFailCodeBytes || SanitizeFailCode(got) != got) {
+			if got != "" && (len(got) > maxFailCodeBytes || NormalizePublicFailCode(got) != got) {
 				t.Fatalf("derived fail_code %q failed sanitization invariant", got)
 			}
 		})

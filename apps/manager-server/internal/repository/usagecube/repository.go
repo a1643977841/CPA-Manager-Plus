@@ -82,6 +82,7 @@ type Filter struct {
 	AuthFileSnapshots []string
 	IncludeFailed     bool
 	FailedOnly        bool
+	RowLimit          int // zero means unlimited
 }
 
 type Row struct {
@@ -704,6 +705,10 @@ func (r *repository) QueryRangeTx(ctx context.Context, tx *sql.Tx, filter Filter
 	order by bucket_ms, analytics_model, billing_model, pricing_model,
 		context_threshold_tokens, service_tier, provider, api_key_hash, auth_file_snapshot, failed`,
 		TableName, strings.Join(conditions, " and "))
+	if filter.RowLimit > 0 {
+		query += " limit ?"
+		args = append(args, filter.RowLimit)
+	}
 
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
