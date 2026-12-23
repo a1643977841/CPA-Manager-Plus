@@ -2359,3 +2359,79 @@ func TestUpgradeHistoricalBackfillRedactsHostPathsFromLastError(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalReadOnlyBackfillSourceEnforcesAllowedSourceRootOnOpenAndRecheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory symlink test requires unix")
+	}
+	const dayMS = int64(86_400_000)
+	day1 := time.Date(2025, 1, 5, 10, 0, 0, 0, time.UTC).UnixMilli()
+	events := []sourceEventFixture{
+		{ID: 1, EventHash: sha256StringHex("allowed-1"), TimestampMS: day1 + 1000, Model: "gpt-5", InputTokens: 10, TotalTokens: 10},
+		{ID: 2, EventHash: sha256StringHex("allowed-2"), TimestampMS: day1 + 2000, Model: "gpt-5", InputTokens: 20, TotalTokens: 20},
+	}
+
+	t.Run("symlinked parent escaping allowedSourceRoot rejected on Open", func(t *testing.T) {
+		allowedRoot := filepath.Join(t.TempDir(), "allowed")
+		outsideDir := filepath.Join(t.TempDir(), "outside")
+		if err := os.MkdirAll(allowedRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, sha := createFrozenSourceDB(t, outsideDir, "usage.sqlite", events)
+		escapeLink := filepath.Join(allowedRoot, "escape")
+		if err := os.Symlink(outsideDir, escapeLink); err != nil {
+			t.Fatal(err)
+		}
+		escapedSourcePath := filepath.Join(escapeLink, "usage.sqlite")
+
+		src := NewLocalReadOnlyBackfillSourceWithAllowedRoot(escapedSourcePath, t.TempDir(), allowedRoot)
+		err := src.Open(context.Background(), sha)
+		if !errors.Is(err, ErrBackfillSourceUnavailable) {
+			_ = src.Close()
+			t.Fatalf("Open via escaping parent symlink = %v, want ErrBackfillSourceUnavailable", err)
+		}
+	})
+
+	t.Run("parent directory swapped to escaping symlink after Open rejected on ReadBatch and VerifyFinalIntegrity", func(t *testing.T) {
+		allowedRoot := filepath.Join(t.TempDir(), "allowed")
+		insideSub := filepath.Join(allowedRoot, "sub")
+		outsideDir := filepath.Join(t.TempDir(), "outside")
+		if err := os.MkdirAll(insideSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sourcePath, sha := createFrozenSourceDB(t, insideSub, "usage.sqlite", events)
+		src := NewLocalReadOnlyBackfillSourceWithAllowedRoot(sourcePath, t.TempDir(), allowedRoot)
+		if err := src.Open(context.Background(), sha); err != nil {
+			t.Fatalf("Open inside allowedSourceRoot: %v", err)
+		}
+		t.Cleanup(func() { _ = src.Close() })
+
+		// First batch succeeds while parent stays inside allowedRoot.
+		rows, err := src.ReadBatch(context.Background(), 0, 2, day1+dayMS, 1)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("initial ReadBatch = (%d rows, %v), want 1 row", len(rows), err)
+		}
+
+		// Move the real subdirectory outside allowedRoot and replace it with a symlink.
+		movedOutside := filepath.Join(outsideDir, "moved")
+		if err := os.Rename(insideSub, movedOutside); err != nil {
+			t.Fatalf("rename insideSub outside: %v", err)
+		}
+		if err := os.Symlink(movedOutside, insideSub); err != nil {
+			t.Fatalf("symlink escaped parent: %v", err)
+		}
+
+		if _, err := src.ReadBatch(context.Background(), 1, 2, day1+dayMS, 1); !errors.Is(err, ErrBackfillSourceUnavailable) {
+			t.Fatalf("ReadBatch after parent symlink escape = %v, want ErrBackfillSourceUnavailable", err)
+		}
+		if err := src.VerifyFinalIntegrity(context.Background(), sha); !errors.Is(err, ErrBackfillSourceUnavailable) {
+			t.Fatalf("VerifyFinalIntegrity after parent symlink escape = %v, want ErrBackfillSourceUnavailable", err)
+		}
+	})
+}
