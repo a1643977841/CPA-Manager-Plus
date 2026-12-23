@@ -12,6 +12,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/coverageincomplete"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
@@ -64,6 +65,7 @@ var (
 		"%w: usage archive contains unrestorable event hash",
 		ErrCoverageIncomplete,
 	)
+	ErrHistoricalBackfillPending = errors.New("usage archive is deferred until historical upgrade backfill completes")
 )
 
 type Preview struct {
@@ -236,6 +238,9 @@ func (r *Repository) createRun(ctx context.Context, id, mode string, cutoffTimes
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `update usage_archive_runs set updated_at_ms = updated_at_ms where id = ?`, id); err != nil {
+		return Run{}, err
+	}
+	if err := ensureHistoricalBackfillComplete(ctx, tx); err != nil {
 		return Run{}, err
 	}
 	var activeID string
@@ -442,6 +447,9 @@ func (r *Repository) RequestStage(ctx context.Context, runID, stage string, nowM
 	if _, err := tx.ExecContext(ctx, `update usage_archive_runs set updated_at_ms = updated_at_ms where id = ?`, runID); err != nil {
 		return Run{}, false, err
 	}
+	if err := ensureHistoricalBackfillComplete(ctx, tx); err != nil {
+		return Run{}, false, err
+	}
 	run, err := runQuery(ctx, tx, runID)
 	if err != nil {
 		return Run{}, false, err
@@ -490,13 +498,23 @@ func (r *Repository) ClearRequestedStage(ctx context.Context, runID, stage strin
 }
 
 func (r *Repository) RecoverRequestedStages(ctx context.Context) error {
-	_, err := r.db.ExecContext(ctx, `update usage_archive_runs set requested_stage = status
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := ensureHistoricalBackfillComplete(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `update usage_archive_runs set requested_stage = status
 		where requested_stage is null and status in (?, ?, ?)`,
 		StatusArchiving,
 		StatusVerifying,
 		StatusDeleting,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (r *Repository) NextRequestedRun(ctx context.Context) (Run, bool, error) {
@@ -804,6 +822,9 @@ func (r *Repository) beginStage(ctx context.Context, runID string, stage string,
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `update usage_archive_runs set updated_at_ms = updated_at_ms where id = ?`, runID); err != nil {
+		return Run{}, err
+	}
+	if err := ensureHistoricalBackfillComplete(ctx, tx); err != nil {
 		return Run{}, err
 	}
 	run, err := runQuery(ctx, tx, runID)
@@ -1227,6 +1248,9 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 	if nowMS <= 0 {
 		return DeleteBatchResult{}, fmt.Errorf("nowMS must be greater than zero")
 	}
+	if err := ensureHistoricalBackfillComplete(ctx, r.db); err != nil {
+		return DeleteBatchResult{}, err
+	}
 	verifiedRun, err := r.Run(ctx, runID)
 	if err != nil {
 		return DeleteBatchResult{}, err
@@ -1251,6 +1275,9 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `update usage_archive_runs set updated_at_ms = updated_at_ms where id = ?`, runID); err != nil {
+		return DeleteBatchResult{}, err
+	}
+	if err := ensureHistoricalBackfillComplete(ctx, tx); err != nil {
 		return DeleteBatchResult{}, err
 	}
 	run, err := runQuery(ctx, tx, runID)
@@ -1621,6 +1648,17 @@ func (r *Repository) RecordFailure(ctx context.Context, runID, resumeStatus stri
 		return Run{}, err
 	}
 	return r.Run(ctx, runID)
+}
+
+func ensureHistoricalBackfillComplete(ctx context.Context, q upgradebackfill.Queryer) error {
+	pending, err := upgradebackfill.IsPendingTx(ctx, q)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return ErrHistoricalBackfillPending
+	}
+	return nil
 }
 
 func previewQuery(ctx context.Context, queryer interface {
