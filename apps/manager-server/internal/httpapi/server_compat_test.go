@@ -2994,6 +2994,13 @@ func catchUpCompatUsageDerived(t *testing.T, st *store.Store) {
 				return result.Pending, err
 			},
 		},
+		{
+			name: "analytics cube",
+			run: func(ctx context.Context, limit int, nowMS int64) (bool, error) {
+				result, err := st.CatchUpUsageAnalyticsCube(ctx, limit, nowMS)
+				return result.Pending, err
+			},
+		},
 	} {
 		completed := false
 		for iteration := 0; iteration < 100; iteration++ {
