@@ -13,6 +13,7 @@ import {
   canDrillToMonitoring,
   type MonitoringDetailUrlFilters,
 } from '../model/drilldown';
+import { formatUsageUsd } from '../model/cubePivot';
 import { UNAVAILABLE_COST_DISPLAY, formatCostMetricValue } from '../model/filters';
 import {
   PricingUnavailableContext,
@@ -98,7 +99,10 @@ function HeatmapContributorGroup({
                 </span>
                 <em>
                   {t('usage_analytics.heatmap_contributor_meta', {
-                    cost: formatCostMetricValue(row.estimatedCost, pricingUnavailable),
+                    cost:
+                      pricingUnavailable || (row.totalTokens === 0 && row.estimatedCost === 0)
+                        ? UNAVAILABLE_COST_DISPLAY
+                        : formatUsageUsd(row.estimatedCost),
                     share: formatPercent(row.share),
                     tokens: compactNumber(row.totalTokens),
                   })}

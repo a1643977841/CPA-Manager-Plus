@@ -7,14 +7,20 @@ import {
   type MetricSummaryCardTone,
 } from '@/components/common/MetricSummaryCard';
 import { ModelPriceAttentionLink } from '@/features/model-price-attention';
-import type { AnalyticsComparisonMetric } from '@/services/api/usageService';
+import type {
+  AnalyticsComparisonMetric,
+  AnalyticsCubeCompareMode,
+} from '@/services/api/usageService';
 import {
   UNAVAILABLE_COST_DISPLAY,
   formatCompactNumber,
   formatDurationMs,
-  formatUsd,
 } from '@/utils/usage';
-import type { CubeHeadlineMetrics } from '../model/cubePivot';
+import {
+  formatPartialPricingPercent,
+  formatUsageUsd,
+  type CubeHeadlineMetrics,
+} from '../model/cubePivot';
 import type { UsageCubeMetricKey } from '../model/types';
 import styles from '../UsageAnalyticsPage.module.scss';
 
@@ -23,12 +29,13 @@ export interface HeadlineMetricTilesProps {
   activeMetric: UsageCubeMetricKey;
   onSelectMetric: (metric: UsageCubeMetricKey) => void;
   compareEnabled: boolean;
+  compareMode?: AnalyticsCubeCompareMode;
   isFiltered: boolean;
 }
 
 const formatComparisonDelta = (
   metric: AnalyticsComparisonMetric,
-  baselineMode: CubeHeadlineMetrics['baselineMode'],
+  compareMode: AnalyticsCubeCompareMode | undefined,
   t: TFunction
 ): { text: string; tone?: MetricSummaryCardTone } => {
   if (metric.kind === 'new') {
@@ -40,9 +47,11 @@ const formatComparisonDelta = (
   if (metric.kind === 'normal' && metric.delta_pct !== null && Number.isFinite(metric.delta_pct)) {
     const sign = metric.delta_pct > 0 ? '+' : '';
     const refLabel =
-      baselineMode === 'robust'
-        ? t('usage_analytics.vs_robust_baseline')
-        : t('usage_analytics.vs_previous_window');
+      compareMode === 'same_time_previous_day'
+        ? t('usage_analytics.vs_same_time_yesterday')
+        : compareMode === 'same_time_previous_week'
+          ? t('usage_analytics.vs_same_time_last_week')
+          : t('usage_analytics.vs_previous_period');
     return { text: `${sign}${metric.delta_pct.toFixed(1)}% ${refLabel}` };
   }
   return { text: t('usage_analytics.current_window_only') };
@@ -53,24 +62,28 @@ export function HeadlineMetricTiles({
   activeMetric,
   onSelectMetric,
   compareEnabled,
+  compareMode,
   isFiltered,
 }: HeadlineMetricTilesProps) {
   const { t } = useTranslation();
 
   const costUnavailable = metrics.pricingUnavailable || metrics.pricedCalls === 0 || metrics.costUsd === null;
-  const partialPct = Math.round(metrics.pricedRatio * 100);
+  const partialPct = formatPartialPricingPercent(metrics.pricedCalls, metrics.calls).replace(
+    /%$/,
+    ''
+  );
 
   const costDelta = metrics.comparisonAvailable
-    ? formatComparisonDelta(metrics.comparisons.costUsd, metrics.baselineMode, t)
+    ? formatComparisonDelta(metrics.comparisons.costUsd, compareMode, t)
     : null;
   const tokensDelta = metrics.comparisonAvailable
-    ? formatComparisonDelta(metrics.comparisons.totalTokens, metrics.baselineMode, t)
+    ? formatComparisonDelta(metrics.comparisons.totalTokens, compareMode, t)
     : null;
   const callsDelta = metrics.comparisonAvailable
-    ? formatComparisonDelta(metrics.comparisons.calls, metrics.baselineMode, t)
+    ? formatComparisonDelta(metrics.comparisons.calls, compareMode, t)
     : null;
   const latencyDelta = metrics.comparisonAvailable
-    ? formatComparisonDelta(metrics.comparisons.avgLatencyMs, metrics.baselineMode, t)
+    ? formatComparisonDelta(metrics.comparisons.avgLatencyMs, compareMode, t)
     : null;
 
   const tiles: Array<{
@@ -89,7 +102,7 @@ export function HeadlineMetricTiles({
     {
       key: 'cost',
       label: t('usage_analytics.metric_estimated_cost'),
-      value: costUnavailable ? UNAVAILABLE_COST_DISPLAY : formatUsd(metrics.costUsd!),
+      value: costUnavailable ? UNAVAILABLE_COST_DISPLAY : formatUsageUsd(metrics.costUsd),
       valueTitle: costUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined,
       meta: costUnavailable
         ? t('usage_analytics.pricing_unavailable_short')

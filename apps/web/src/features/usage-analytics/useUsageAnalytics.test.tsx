@@ -318,11 +318,12 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
   let cubeDataOverride: AnalyticsCubeResponse | null = null;
   let clientsDataOverride: AnalyticsClientsResponse | null = null;
   let telemetryDataOverride: AnalyticsTelemetryResponse | null = null;
+  let cubeQueryMeta = { loading: false, dataStale: false, isTransitioning: false };
+  let telemetryQueryMeta = { loading: false, dataStale: false, isTransitioning: false };
   let heatmapResponseOverride: MonitoringAnalyticsResponse | null = null;
   let heatmapDateResponses: Record<string, MonitoringAnalyticsResponse> = {};
   let heatmapDateLoading = false;
   let heatmapDateError = '';
-
   const mount = async (initialEntries = ['/usage-analytics']) => {
     function Harness() {
       const value = useUsageAnalytics({
@@ -384,6 +385,8 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     cubeDataOverride = sampleCubeResponse();
     clientsDataOverride = sampleClientsResponse();
     telemetryDataOverride = sampleTelemetryResponse();
+    cubeQueryMeta = { loading: false, dataStale: false, isTransitioning: false };
+    telemetryQueryMeta = { loading: false, dataStale: false, isTransitioning: false };
     heatmapResponseOverride = {
       generated_at_ms: BASE_HOUR_MS + 2 * HOUR_MS,
       granularity: 'hour',
@@ -433,10 +436,11 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     useMonitoringAnalyticsCubeMock.mockImplementation(
       (params: UseMonitoringAnalyticsCubeParams): UseMonitoringAnalyticsCubeReturn => ({
         data: params.enabled ? cubeDataOverride : null,
-        dataStale: false,
-        loading: false,
+        dataStale: cubeQueryMeta.dataStale,
+        isTransitioning: cubeQueryMeta.isTransitioning,
+        loading: cubeQueryMeta.loading,
         error: '',
-        enabled: true,
+        enabled: Boolean(params.enabled),
         serviceBase: '',
         unavailableReason: '',
         lastRefreshedAt: params.enabled ? new Date(BASE_HOUR_MS) : null,
@@ -448,9 +452,10 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       (params: UseMonitoringAnalyticsClientsParams): UseMonitoringAnalyticsClientsReturn => ({
         data: params.enabled ? clientsDataOverride : null,
         dataStale: false,
+        isTransitioning: false,
         loading: false,
         error: '',
-        enabled: true,
+        enabled: Boolean(params.enabled),
         serviceBase: '',
         unavailableReason: '',
         lastRefreshedAt: params.enabled ? new Date(BASE_HOUR_MS) : null,
@@ -461,17 +466,17 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     useMonitoringAnalyticsTelemetryMock.mockImplementation(
       (params: UseMonitoringAnalyticsTelemetryParams): UseMonitoringAnalyticsTelemetryReturn => ({
         data: params.enabled ? telemetryDataOverride : null,
-        dataStale: false,
-        loading: false,
+        dataStale: telemetryQueryMeta.dataStale,
+        isTransitioning: telemetryQueryMeta.isTransitioning,
+        loading: telemetryQueryMeta.loading,
         error: '',
-        enabled: true,
+        enabled: Boolean(params.enabled),
         serviceBase: '',
         unavailableReason: '',
         lastRefreshedAt: params.enabled ? new Date(BASE_HOUR_MS) : null,
         refresh: telemetryRefresh,
       })
     );
-
     useMonitoringAnalyticsMock.mockImplementation(
       (params: UseMonitoringAnalyticsParams): UseMonitoringAnalyticsReturn => {
         const active = typeof params.fromMs === 'number' && typeof params.toMs === 'number';
@@ -530,7 +535,11 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       useMonitoringAnalyticsClientsMock.mock.calls[useMonitoringAnalyticsClientsMock.mock.calls.length - 1]?.[0];
 
     expect(lastCubeCall()?.enabled).toBe(true);
+    expect(lastCubeCall()?.paused).toBe(false);
+    expect(lastCubeCall()?.keepPreviousData).toBe(true);
     expect(lastClientsCall()?.enabled).toBe(true);
+    expect(lastClientsCall()?.paused).toBe(false);
+    expect(lastClientsCall()?.keepPreviousData).toBe(true);
     const initialHeatmapCall = useMonitoringAnalyticsMock.mock.calls.find(
       (call) => call[0].include?.heatmap && call[0].include?.summary
     );
@@ -541,8 +550,9 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       latestResult?.setActiveTab('performance');
     });
     expect(lastCubeCall()?.enabled).toBe(true);
-    expect(lastClientsCall()?.enabled).toBe(false);
-
+    expect(lastCubeCall()?.paused).toBe(true);
+    expect(lastClientsCall()?.enabled).toBe(true);
+    expect(lastClientsCall()?.paused).toBe(true);
     act(() => {
       latestResult?.setActiveTab('rhythm');
     });
@@ -764,13 +774,16 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       return calls[calls.length - 1]?.[0];
     };
     await mount(['/usage-analytics?tab=insights']);
-    expect(lastTelemetryCall()?.enabled).toBe(false);
-    expect(latestResult?.telemetryData).toBeNull();
+    expect(lastTelemetryCall()?.enabled).toBe(true);
+    expect(lastTelemetryCall()?.paused).toBe(true);
+    expect(lastTelemetryCall()?.keepPreviousData).toBe(true);
+    expect(latestResult?.telemetryData?.summary.total_calls).toBe(8);
 
     act(() => {
       latestResult?.setActiveTab('performance');
     });
     expect(lastTelemetryCall()?.enabled).toBe(true);
+    expect(lastTelemetryCall()?.paused).toBe(false);
     expect(lastTelemetryCall()?.tpsMode).toBe('exclude_ttft');
     expect(lastTelemetryCall()?.dimension).toBe('model');
     expect(latestResult?.telemetryData?.summary.total_calls).toBe(8);
@@ -866,5 +879,69 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     expect(latestResult?.filters.apiKeyId).toBe('');
     expect(latestResult?.filters.apiKeyHash).toBe('all');
     expect(latestResult?.filters.apiKeyHashes).toBeUndefined();
+  });
+
+  it('maps compareMode per time range, exposes cubeCompareMode, and keeps effectiveMetric stable during loading/stale transitions', async () => {
+    const lastCubeCall = () =>
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0];
+
+    // Unsettled initial load (!cubeData): effectiveMetric remains 'cost'.
+    cubeDataOverride = null;
+    cubeQueryMeta = { loading: true, dataStale: false, isTransitioning: false };
+    await mount(['/usage-analytics?time_range=today']);
+    expect(lastCubeCall()?.compareMode).toBe('same_time_previous_day');
+    expect(latestResult?.cubeCompareMode).toBe('previous_span');
+    expect(latestResult?.effectiveMetric).toBe('cost');
+
+    // Settled response with compare_mode and pricing_unavailable switches effectiveMetric to 'tokens'.
+    const base = sampleCubeResponse();
+    cubeDataOverride = {
+      ...base,
+      pricing: { ...base.pricing, pricing_unavailable: true, priced_requests: 0 },
+      comparison: { ...base.comparison!, compare_mode: 'same_time_previous_day' },
+    };
+    cubeQueryMeta = { loading: false, dataStale: false, isTransitioning: false };
+    act(() => {
+      latestResult?.setFilters({ timeRange: 'this_week' });
+    });
+    expect(lastCubeCall()?.compareMode).toBe('same_time_previous_week');
+    expect(latestResult?.cubeCompareMode).toBe('same_time_previous_day');
+    expect(latestResult?.effectiveMetric).toBe('tokens');
+
+    // Transitioning/stale keeps previous cube data and does not flip metric to 'tokens'.
+    cubeDataOverride = {
+      ...base,
+      pricing: { ...base.pricing, pricing_unavailable: false, priced_requests: 0 },
+    };
+    cubeQueryMeta = { loading: true, dataStale: true, isTransitioning: true };
+    act(() => {
+      latestResult?.setFilters({ timeRange: 'yesterday' });
+    });
+    expect(lastCubeCall()?.compareMode).toBeUndefined();
+    expect(latestResult?.cube).not.toBeNull();
+    expect(latestResult?.isTransitioning).toBe(true);
+    expect(latestResult?.effectiveMetric).toBe('cost');
+
+    // Performance tab surfaces telemetry isTransitioning and prefers fresh telemetry coverage over stale paused cube coverage.
+    const freshCoverage: MonitoringAnalyticsCoverage = {
+      ...archivedCoverage,
+      raw_event_count: 99,
+    };
+    telemetryDataOverride = {
+      ...sampleTelemetryResponse(),
+      coverage: { ...sampleTelemetryResponse().coverage, analytics_coverage: freshCoverage },
+    };
+    telemetryQueryMeta = { loading: true, dataStale: true, isTransitioning: true };
+    act(() => {
+      latestResult?.setActiveTab('performance');
+    });
+    expect(latestResult?.isTransitioning).toBe(true);
+    expect(latestResult?.coverage).toEqual(freshCoverage);
+
+    act(() => {
+      latestResult?.refresh();
+    });
+    expect(telemetryRefresh).toHaveBeenCalledWith({ force: true });
+    expect(cubeRefresh).not.toHaveBeenCalled();
   });
 });

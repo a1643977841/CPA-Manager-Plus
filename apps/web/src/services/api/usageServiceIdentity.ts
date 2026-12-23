@@ -69,6 +69,7 @@ export const ANALYTICS_TELEMETRY_FAILURE_LANES = [
   'upstream_5xx',
   'stream_truncated',
   'force_cooldown',
+  'client_canceled_499',
   'other_failed',
 ] as const;
 export type AnalyticsTelemetryFailureLane = (typeof ANALYTICS_TELEMETRY_FAILURE_LANES)[number];

@@ -516,6 +516,7 @@ const createUsageState = (
     resolvedGranularity: 'hour',
     browserTimeZone: 'UTC',
     loading: false,
+    isTransitioning: false,
     clientsLoading: false,
     telemetryLoading: false,
     apiKeyResolutionFailed: false,
@@ -535,6 +536,7 @@ const createUsageState = (
     },
     authFiles: ['codex.json'],
     coverage: null,
+    cubeCompareMode: 'previous_span',
     pricingUnavailable: false,
     comparisonPricingUnavailable: false,
     isCubeFiltered: false,
@@ -750,12 +752,13 @@ describe('UsageAnalyticsPage', () => {
     expect(getText(costTile)).not.toContain('$0.00');
   });
 
-  it('shows partial pricing badge on cost tile when pricedRatio is strictly between 0 and 1', () => {
+  it('shows partial pricing badge on cost tile using truncated percent formatting (never 100%)', () => {
     mocks.usageState = createUsageState({
       headlineMetrics: createHeadlineMetrics({
         isPartialPricing: true,
-        pricedCalls: 6,
-        pricedRatio: 0.5,
+        calls: 10000,
+        pricedCalls: 9997,
+        pricedRatio: 0.9997,
       }),
     });
     const renderer = renderPage();
@@ -767,8 +770,81 @@ describe('UsageAnalyticsPage', () => {
     expect(getText(corner!)).toContain('usage_analytics.partial_pricing_badge');
     expect(mocks.translationCalls).toContainEqual([
       'usage_analytics.partial_pricing_badge',
-      { percent: 50 },
+      { percent: '99.9' },
     ]);
+  });
+
+  it('hides compare toggle and granularity badge on rhythm tab, and renders transition indicator', () => {
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      bounds: { fromMs: BASE_MS, toMs: BASE_MS + 2 * 24 * HOUR_MS },
+    });
+    let renderer = renderPage();
+    expect(
+      renderer.root
+        .findAllByType('button')
+        .filter((b) => b.props['data-testid'] === 'usage-analytics-compare-toggle')
+    ).toHaveLength(0);
+    expect(getText(renderer.root)).not.toContain('usage_analytics.resolved_granularity');
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'heatmap-sparse-range-notice' })
+    ).toBeDefined();
+    const switchBtn = renderer.root.findByProps({ 'data-testid': 'heatmap-switch-month-btn' });
+    clickHostButton(switchBtn);
+    expect((mocks.usageState as UseUsageAnalyticsReturn).setFilters).toHaveBeenCalledWith({
+      timeRange: 'this_month',
+    });
+    renderer.unmount();
+
+    mocks.usageState = createUsageState({
+      activeTab: 'performance',
+    });
+    renderer = renderPage();
+    expect(
+      renderer.root
+        .findAllByType('button')
+        .filter((b) => b.props['data-testid'] === 'usage-analytics-compare-toggle')
+    ).toHaveLength(0);
+    renderer.unmount();
+
+    mocks.usageState = createUsageState({
+      activeTab: 'insights',
+      isTransitioning: true,
+      cubeCompareMode: 'same_time_previous_day',
+    });
+    renderer = renderPage();
+    expect(
+      renderer.root
+        .findAllByType('button')
+        .filter((b) => b.props['data-testid'] === 'usage-analytics-compare-toggle')
+    ).toHaveLength(1);
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'usage-analytics-transitioning-indicator' })
+    ).toBeDefined();
+    expect(getText(renderer.root)).toContain('usage_analytics.vs_same_time_yesterday');
+  });
+
+  it('hides empty drawer identity section for model entities and shows compact KPI grid', () => {
+    const modelWithoutIdentity = createCubeEntity({
+      dimension: 'model',
+      provider: undefined,
+      account: undefined,
+      authFile: undefined,
+    });
+    mocks.usageState = createUsageState({
+      rankings: {
+        hasPricedCalls: true,
+        models: [modelWithoutIdentity],
+        providers: [],
+        apiKeys: [],
+        credentials: [],
+      },
+    });
+    const renderer = renderPage();
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    expect(renderer.root.findByProps({ 'data-testid': 'drawer-kpi-grid' })).toBeDefined();
+    expect(getText(renderer.root)).not.toContain('usage_analytics.drawer_identity_section');
+    expect(renderer.root.findByProps({ 'data-testid': 'drawer-related-list' })).toBeDefined();
   });
 
   it('toggles TokenAnatomyStrip between all and net views', () => {
@@ -780,7 +856,7 @@ describe('UsageAnalyticsPage', () => {
     expect(setAnatomyScope).toHaveBeenCalledWith('net');
   });
 
-  it('renders ClientAttributionCard retention caption, hover-only raw_prefixes, and opens EntityDetailDrawer with 0..100 success rate', () => {
+  it('renders ClientAttributionCard retention caption, inline redacted raw_prefixes (top 3), and opens EntityDetailDrawer with 0..100 success rate', () => {
     const toggleFilterDimension = vi.fn();
     mocks.usageState = createUsageState({
       toggleFilterDimension,
@@ -801,7 +877,7 @@ describe('UsageAnalyticsPage', () => {
             total_tokens: 1000,
             avg_latency_ms: 210,
             share_pct: 100,
-            raw_prefixes: ['Cursor/1.2.3'],
+            raw_prefixes: ['Cursor/1.2.3', 'omp/19.0.0', 'codex-tui/0.166.0', 'hidden/4.0.0'],
           },
         ],
       },
@@ -813,13 +889,16 @@ describe('UsageAnalyticsPage', () => {
     expect(cardText).toContain('usage_analytics.client_retention_truncated');
     expect(cardText).toContain('98.5%');
     expect(cardText).not.toContain('9850.0%');
-    expect(cardText).not.toContain('Cursor/1.2.3');
+    expect(cardText).toContain('Cursor/1.2.3');
+    expect(cardText).toContain('omp/19.0.0');
+    expect(cardText).toContain('codex-tui/0.166.0');
+    expect(cardText).not.toContain('hidden/4.0.0');
 
     const rowBtn = renderer.root.findByProps({ 'data-testid': 'client-category-row-ide' });
     expect(rowBtn.props.title).toContain('Cursor/1.2.3');
+    expect(rowBtn.props.title).toContain('hidden/4.0.0');
     clickHostButton(rowBtn);
     expect(toggleFilterDimension).toHaveBeenCalledWith('clientCategory', 'ide');
-
     const inspectBtn = card.findByProps({
       'aria-label': 'usage_analytics.inspect_entity_aria',
     });

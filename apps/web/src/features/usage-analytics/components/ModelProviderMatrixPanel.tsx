@@ -26,10 +26,10 @@ import type {
 } from '../model/types';
 import type { EntityDrawerTarget } from './EntityDetailDrawer';
 import styles from '../UsageAnalyticsPage.module.scss';
-
+import panelStyles from './PerformancePanels.module.scss';
 type MatrixTableMode = 'matrix' | 'dimension';
 type MatrixSortKey = 'key' | 'calls' | 'success_rate' | 'ttft_p50' | 'latency_p50' | 'tps_p50';
-
+const DEFAULT_MATRIX_LIMIT = 10;
 export interface ModelProviderMatrixPanelProps {
   matrixRows: AnalyticsTelemetryDimensionRow[];
   dimensionRows: AnalyticsTelemetryDimensionRow[];
@@ -74,6 +74,8 @@ export function ModelProviderMatrixPanel({
   const [tableMode, setTableMode] = useState<MatrixTableMode>('matrix');
   const [sortKey, setSortKey] = useState<MatrixSortKey>('calls');
   const [sortDesc, setSortDesc] = useState(true);
+  const [multiOnlyOverride, setMultiOnlyOverride] = useState<boolean | null>(null);
+  const [expanded, setExpanded] = useState(false);
 
   const modeTabs = useMemo<SegmentedTabItem<MatrixTableMode>[]>(
     () => [
@@ -83,13 +85,59 @@ export function ModelProviderMatrixPanel({
     [t]
   );
 
-  const activeRows = tableMode === 'matrix' ? matrixRows : dimensionRows;
+  const { multiProviderModels, modelTotalCalls } = useMemo(() => {
+    const providersByModel = new Map<string, Set<string>>();
+    const totalsByModel = new Map<string, number>();
+    for (const row of matrixRows) {
+      const modelKey = row.key || '-';
+      const providerKey = row.secondary_key || '-';
+      let providers = providersByModel.get(modelKey);
+      if (!providers) {
+        providers = new Set<string>();
+        providersByModel.set(modelKey, providers);
+      }
+      providers.add(providerKey);
+      totalsByModel.set(modelKey, (totalsByModel.get(modelKey) ?? 0) + row.calls);
+    }
+    const multiSet = new Set<string>();
+    for (const [modelKey, providers] of providersByModel.entries()) {
+      if (providers.size >= 2) {
+        multiSet.add(modelKey);
+      }
+    }
+    return { multiProviderModels: multiSet, modelTotalCalls: totalsByModel };
+  }, [matrixRows]);
 
+  const hasMultiProviderModels = multiProviderModels.size > 0;
+  const multiOnlyActive =
+    tableMode === 'matrix' && hasMultiProviderModels ? (multiOnlyOverride ?? true) : false;
+
+  const activeRows = useMemo(() => {
+    if (tableMode !== 'matrix') return dimensionRows;
+    if (!multiOnlyActive) return matrixRows;
+    return matrixRows.filter((row) => multiProviderModels.has(row.key || '-'));
+  }, [dimensionRows, matrixRows, multiOnlyActive, multiProviderModels, tableMode]);
   const sortedRows = useMemo(() => {
     const copy = [...activeRows];
     copy.sort((a, b) => {
+      if (tableMode === 'matrix' && sortKey === 'calls') {
+        const aModelTotal = modelTotalCalls.get(a.key || '-') ?? 0;
+        const bModelTotal = modelTotalCalls.get(b.key || '-') ?? 0;
+        if (aModelTotal !== bModelTotal) {
+          return sortDesc ? bModelTotal - aModelTotal : aModelTotal - bModelTotal;
+        }
+        const modelCmp = (a.key || '').localeCompare(b.key || '');
+        if (modelCmp !== 0) return modelCmp;
+        return sortDesc ? b.calls - a.calls : a.calls - b.calls;
+      }
+
       let cmp = 0;
       if (sortKey === 'key') {
+        if (tableMode === 'matrix') {
+          cmp = (a.key || '').localeCompare(b.key || '');
+          if (cmp !== 0) return sortDesc ? -cmp : cmp;
+          return b.calls - a.calls;
+        }
         const aLabel = `${a.key} ${a.secondary_key ?? ''}`.trim();
         const bLabel = `${b.key} ${b.secondary_key ?? ''}`.trim();
         cmp = aLabel.localeCompare(bLabel);
@@ -119,7 +167,14 @@ export function ModelProviderMatrixPanel({
       return b.calls - a.calls;
     });
     return copy;
-  }, [activeRows, sortDesc, sortKey]);
+  }, [activeRows, modelTotalCalls, sortDesc, sortKey, tableMode]);
+
+  const visibleRows = useMemo(
+    () => (expanded ? sortedRows : sortedRows.slice(0, DEFAULT_MATRIX_LIMIT)),
+    [expanded, sortedRows]
+  );
+  const hasMoreRows = sortedRows.length > DEFAULT_MATRIX_LIMIT;
+
 
   const handleSort = (nextKey: MatrixSortKey) => {
     if (sortKey === nextKey) {
@@ -205,17 +260,47 @@ export function ModelProviderMatrixPanel({
           <h3 className={styles.panelTitle}>{t('usage_analytics.telemetry_matrix_title')}</h3>
           <p className={styles.panelSubtitle}>{t('usage_analytics.telemetry_matrix_subtitle')}</p>
         </div>
-        <SegmentedTabs
-          items={modeTabs}
-          activeTab={tableMode}
-          ariaLabel={t('usage_analytics.telemetry_matrix_title')}
-          onChange={setTableMode}
-          size="sm"
-          variant="joined"
-          responsiveFullWidth={false}
-          roleMode="group"
-          idBase="perf-matrix-mode"
-        />
+        <div className={panelStyles.matrixControlsRow}>
+          {tableMode === 'matrix' && hasMultiProviderModels ? (
+            <div className={panelStyles.matrixFilterToggleGroup}>
+              <button
+                type="button"
+                className={['toggle-chip', multiOnlyActive ? 'is-active' : '']
+                  .filter(Boolean)
+                  .join(' ')}
+                aria-pressed={multiOnlyActive}
+                data-testid="matrix-multi-provider-toggle"
+                onClick={() => setMultiOnlyOverride(!multiOnlyActive)}
+              >
+                {t('usage_analytics.telemetry_matrix_multi_only')}
+              </button>
+              <button
+                type="button"
+                className={['toggle-chip', !multiOnlyActive ? 'is-active' : '']
+                  .filter(Boolean)
+                  .join(' ')}
+                aria-pressed={!multiOnlyActive}
+                data-testid="matrix-show-all-toggle"
+                onClick={() => setMultiOnlyOverride(false)}
+              >
+                {t('usage_analytics.telemetry_matrix_show_all_models', {
+                  count: matrixRows.length,
+                })}
+              </button>
+            </div>
+          ) : null}
+          <SegmentedTabs
+            items={modeTabs}
+            activeTab={tableMode}
+            ariaLabel={t('usage_analytics.telemetry_matrix_title')}
+            onChange={setTableMode}
+            size="sm"
+            variant="joined"
+            responsiveFullWidth={false}
+            roleMode="group"
+            idBase="perf-matrix-mode"
+          />
+        </div>
       </div>
 
       {sortedRows.length === 0 ? (
@@ -324,7 +409,7 @@ export function ModelProviderMatrixPanel({
               </tr>
             </thead>
             <tbody>
-              {sortedRows.map((row, idx) => {
+              {visibleRows.map((row, idx) => {
                 const drillFilters = buildRowDrillFilters(row);
                 const canDrill = Boolean(
                   bounds && row.key && row.key !== '-' && canDrillToMonitoring(drillFilters)
@@ -334,11 +419,30 @@ export function ModelProviderMatrixPanel({
                   tableMode === 'dimension' && dimension === 'credential'
                     ? resolveCredentialMetadata(row.key, credentialDisplayContext).label
                     : row.key || UNAVAILABLE_COST_DISPLAY;
+                const prevRow = idx > 0 ? visibleRows[idx - 1] : null;
+                const isGroupBoundary =
+                  tableMode === 'matrix' && prevRow !== null && prevRow.key !== row.key;
+                const isGroupContinuation =
+                  tableMode === 'matrix' && prevRow !== null && prevRow.key === row.key;
+                const successRateClass =
+                  row.calls <= 0
+                    ? undefined
+                    : row.success_rate < 80
+                      ? panelStyles.successRateDanger
+                      : row.success_rate < 95
+                        ? panelStyles.successRateWarning
+                        : panelStyles.successRateGood;
+                const rowClassName = [
+                  canDrill ? styles.comparisonRow : '',
+                  isGroupBoundary ? panelStyles.matrixGroupBoundary : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
 
                 return (
                   <tr
                     key={`${row.key}-${row.secondary_key ?? ''}-${idx}`}
-                    className={canDrill ? styles.comparisonRow : undefined}
+                    className={rowClassName || undefined}
                     data-testid={`matrix-row-${idx}`}
                     onClick={
                       canDrill && bounds
@@ -354,17 +458,29 @@ export function ModelProviderMatrixPanel({
                   >
                     <td>
                       <div className={styles.telemetryCellPrimary}>
-                        <strong>{displayKey}</strong>
+                        <strong
+                          className={
+                            isGroupContinuation ? panelStyles.matrixModelContinued : undefined
+                          }
+                          title={displayKey}
+                        >
+                          {displayKey}
+                        </strong>
                         {tableMode === 'dimension' && row.secondary_key ? (
                           <span className={styles.telemetrySubMeta}>{row.secondary_key}</span>
                         ) : null}
                       </div>
                     </td>
                     {tableMode === 'matrix' ? (
-                      <td>{row.secondary_key || UNAVAILABLE_COST_DISPLAY}</td>
+                      <td title={row.secondary_key || undefined}>
+                        {row.secondary_key || UNAVAILABLE_COST_DISPLAY}
+                      </td>
                     ) : null}
                     <td className={styles.numericCell}>{formatCompactNumber(row.calls)}</td>
-                    <td className={styles.numericCell}>
+                    <td
+                      className={[styles.numericCell, successRateClass].filter(Boolean).join(' ')}
+                      data-testid={`matrix-success-rate-${idx}`}
+                    >
                       {row.calls > 0 ? `${row.success_rate.toFixed(1)}%` : UNAVAILABLE_COST_DISPLAY}
                     </td>
                     <td className={styles.numericCell}>
@@ -397,7 +513,7 @@ export function ModelProviderMatrixPanel({
                         </small>
                       </div>
                     </td>
-                    <td>
+                    <td className={panelStyles.colAction}>
                       <div className={styles.telemetryRowActions}>
                         {inspectTarget && onInspectEntity ? (
                           <button
@@ -418,6 +534,8 @@ export function ModelProviderMatrixPanel({
                           variant="ghost"
                           size="xs"
                           disabled={!canDrill}
+                          aria-label={t('usage_analytics.view_monitoring_details')}
+                          title={t('usage_analytics.view_monitoring_details')}
                           data-testid={`matrix-drill-btn-${idx}`}
                           onClick={(event) => {
                             event.stopPropagation();
@@ -431,7 +549,7 @@ export function ModelProviderMatrixPanel({
                             }
                           }}
                         >
-                          {t('usage_analytics.view_monitoring_details')}
+                          {t('usage_analytics.telemetry_drill_short')}
                         </Button>
                       </div>
                     </td>
@@ -440,6 +558,21 @@ export function ModelProviderMatrixPanel({
               })}
             </tbody>
           </table>
+          {hasMoreRows ? (
+            <div className={panelStyles.tableFooterToggle}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="matrix-expand-toggle"
+                onClick={() => setExpanded((prev) => !prev)}
+              >
+                {expanded
+                  ? t('usage_analytics.telemetry_table_show_less', { limit: DEFAULT_MATRIX_LIMIT })
+                  : t('usage_analytics.telemetry_table_show_more', { total: sortedRows.length })}
+              </Button>
+            </div>
+          ) : null}
         </div>
       )}
     </section>

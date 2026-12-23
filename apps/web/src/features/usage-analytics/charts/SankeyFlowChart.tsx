@@ -1,8 +1,13 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { formatCompactNumber, formatUsd, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
-import type { SankeyFlowLink, SankeyFlowNode, SankeyFlowResult } from '../model/cubePivot';
+import { formatCompactNumber, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
+import {
+  formatUsageUsd,
+  type SankeyFlowLink,
+  type SankeyFlowNode,
+  type SankeyFlowResult,
+} from '../model/cubePivot';
 import styles from '../UsageAnalyticsPage.module.scss';
 
 export interface SankeyFlowChartProps {
@@ -59,13 +64,13 @@ interface PositionedLink extends SankeyFlowLink {
   color: string;
 }
 
-const SVG_WIDTH = 780;
+const SVG_WIDTH = 920;
 const SVG_HEIGHT = 320;
 const TOP_PAD = 28;
 const BOTTOM_PAD = 18;
 const NODE_WIDTH = 14;
 const NODE_GAP = 10;
-const COL_X = [148, 383, 618] as const;
+const COL_X = [210, 455, 700] as const;
 
 const isWideChar = (codePoint: number): boolean =>
   codePoint >= 0x1100 &&
@@ -81,7 +86,7 @@ const isWideChar = (codePoint: number): boolean =>
     (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
     (codePoint >= 0x20000 && codePoint <= 0x3fffd));
 
-const truncateLabel = (text: string, maxWidth = 18): string => {
+const truncateLabel = (text: string, maxWidth = 26): string => {
   const chars = Array.from(text);
   let totalWidth = 0;
   for (const ch of chars) {
@@ -106,7 +111,7 @@ const formatFlowMetric = (
   pricingUnavailable: boolean
 ): string => {
   if (metric === 'cost') {
-    return pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatUsd(value);
+    return pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatUsageUsd(value);
   }
   return formatCompactNumber(value);
 };
@@ -334,13 +339,13 @@ export function SankeyFlowChart({
           aria-label={t('usage_analytics.sankey_title')}
         >
           <text x={COL_X[0]} y={14} className={styles.sankeyColumnTitle} textAnchor="end">
-            {t('usage_analytics.filter_api_key')}
+            {t('usage_analytics.sankey_col_api_key')}
           </text>
           <text x={COL_X[1] + NODE_WIDTH / 2} y={14} className={styles.sankeyColumnTitle} textAnchor="middle">
-            {t('usage_analytics.filter_model')}
+            {t('usage_analytics.sankey_col_model')}
           </text>
           <text x={COL_X[2] + NODE_WIDTH} y={14} className={styles.sankeyColumnTitle} textAnchor="start">
-            {t('usage_analytics.filter_provider')}
+            {t('usage_analytics.sankey_col_provider')}
           </text>
 
           <g>
@@ -426,15 +431,31 @@ export function SankeyFlowChart({
                     stroke={isActive ? 'var(--text-primary)' : 'none'}
                     strokeWidth={isActive ? 2 : 0}
                   />
-                  <text
-                    x={labelX}
-                    y={labelY}
-                    dy="0.35em"
-                    textAnchor={anchor}
-                    className={styles.sankeyNodeLabel}
-                  >
-                    {truncateLabel(node.label)}
-                  </text>
+                  {node.height >= 26 ? (
+                    <text
+                      x={labelX}
+                      y={labelY}
+                      textAnchor={anchor}
+                      className={styles.sankeyNodeLabel}
+                    >
+                      <tspan x={labelX} dy="-0.15em">
+                        {truncateLabel(node.label)}
+                      </tspan>
+                      <tspan x={labelX} dy="1.25em" className={styles.sankeyNodeMeta}>
+                        {`${formatFlowMetric(flow.flowMetric, node.value, pricingUnavailable)} · ${(node.share * 100).toFixed(0)}%`}
+                      </tspan>
+                    </text>
+                  ) : (
+                    <text
+                      x={labelX}
+                      y={labelY}
+                      dy="0.35em"
+                      textAnchor={anchor}
+                      className={styles.sankeyNodeLabel}
+                    >
+                      {truncateLabel(node.label)}
+                    </text>
+                  )}
                   <title>
                     {`${node.label}: ${formatFlowMetric(
                       flow.flowMetric,

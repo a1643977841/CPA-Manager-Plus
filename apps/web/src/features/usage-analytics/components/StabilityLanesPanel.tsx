@@ -41,7 +41,19 @@ import type {
   UsageCredentialDisplayContext,
 } from '../model/types';
 import styles from '../UsageAnalyticsPage.module.scss';
+import panelStyles from './PerformancePanels.module.scss';
 
+const STABILITY_FAILURE_LANES = ANALYTICS_TELEMETRY_FAILURE_LANES;
+type StabilityFailureLane = AnalyticsTelemetryFailureLane;
+
+const DEFAULT_FAILURE_LIMIT = 10;
+
+const pad2 = (value: number): string => String(value).padStart(2, '0');
+
+const formatCompactDateTime = (timestampMs: number): string => {
+  const date = new Date(timestampMs);
+  return `${pad2(date.getMonth() + 1)}/${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+};
 type StabilityChartOption = ComposeOption<
   BarSeriesOption | GridComponentOption | TooltipComponentOption | LegendComponentOption
 >;
@@ -83,12 +95,13 @@ export function StabilityLanesPanel({
   const chartTheme = useUsageChartTheme();
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const palette = getDataPalette(resolvedTheme);
-
-  const [enabledLanes, setEnabledLanes] = useState<Record<AnalyticsTelemetryFailureLane, boolean>>({
+  const [expanded, setExpanded] = useState(false);
+  const [enabledLanes, setEnabledLanes] = useState<Record<StabilityFailureLane, boolean>>({
     rate_limit_429: true,
     upstream_5xx: true,
     stream_truncated: true,
     force_cooldown: true,
+    client_canceled_499: true,
     other_failed: true,
   });
 
@@ -112,6 +125,11 @@ export function StabilityLanesPanel({
       {
         id: 'force_cooldown' as const,
         label: t('usage_analytics.telemetry_lane_force_cooldown'),
+        color: palette.blue,
+      },
+      {
+        id: 'client_canceled_499' as const,
+        label: t('usage_analytics.telemetry_lane_499'),
         color: palette.cyan,
       },
       {
@@ -120,15 +138,26 @@ export function StabilityLanesPanel({
         color: resolvedTheme === 'dark' ? palette.slate : palette.slateMuted,
       },
     ],
-    [palette.amber, palette.cyan, palette.red, palette.slate, palette.slateMuted, palette.violet, resolvedTheme, t]
+    [
+      palette.amber,
+      palette.blue,
+      palette.cyan,
+      palette.red,
+      palette.slate,
+      palette.slateMuted,
+      palette.violet,
+      resolvedTheme,
+      t,
+    ]
   );
 
   const laneTotals = useMemo(() => {
-    const totals: Record<AnalyticsTelemetryFailureLane, number> = {
+    const totals: Record<StabilityFailureLane, number> = {
       rate_limit_429: 0,
       upstream_5xx: 0,
       stream_truncated: 0,
       force_cooldown: 0,
+      client_canceled_499: 0,
       other_failed: 0,
     };
     for (const bucket of buckets) {
@@ -136,13 +165,14 @@ export function StabilityLanesPanel({
       totals.upstream_5xx += bucket.upstream_5xx;
       totals.stream_truncated += bucket.stream_truncated;
       totals.force_cooldown += bucket.force_cooldown;
+      totals.client_canceled_499 += bucket.client_canceled_499 ?? 0;
       totals.other_failed += bucket.other_failed;
     }
     return totals;
   }, [buckets]);
 
   const totalFailures = useMemo(
-    () => ANALYTICS_TELEMETRY_FAILURE_LANES.reduce((sum, lane) => sum + laneTotals[lane], 0),
+    () => STABILITY_FAILURE_LANES.reduce((sum, lane) => sum + laneTotals[lane], 0),
     [laneTotals]
   );
 
@@ -158,7 +188,7 @@ export function StabilityLanesPanel({
 
     return {
       animationDuration: 220,
-      grid: { top: 24, right: 20, bottom: 20, left: 16, containLabel: true },
+      grid: { top: 24, right: 28, bottom: 20, left: 16, containLabel: true },
       tooltip: {
         ...getTooltipOption(chartTheme),
         trigger: 'axis',
@@ -213,14 +243,23 @@ export function StabilityLanesPanel({
         stack: 'failures',
         barMaxWidth: 24,
         itemStyle: { color: lane.color },
-        data: buckets.map((bucket) => bucket[lane.id]),
+        data: buckets.map((bucket) =>
+          lane.id === 'client_canceled_499' ? (bucket.client_canceled_499 ?? 0) : bucket[lane.id]
+        ),
       })),
     };
   }, [activeLanes, buckets, chartTheme, granularity, t]);
 
-  const toggleLane = (laneId: AnalyticsTelemetryFailureLane) => {
+  const toggleLane = (laneId: StabilityFailureLane) => {
     setEnabledLanes((prev) => ({ ...prev, [laneId]: !prev[laneId] }));
   };
+
+  const visibleFailureGroups = useMemo(
+    () => (expanded ? failureGroups : failureGroups.slice(0, DEFAULT_FAILURE_LIMIT)),
+    [expanded, failureGroups]
+  );
+  const hasMoreFailureGroups = failureGroups.length > DEFAULT_FAILURE_LIMIT;
+
   const buildFailureGroupDrillFilters = (group: AnalyticsFailureGroup): MonitoringDetailUrlFilters => {
     let next: MonitoringDetailUrlFilters = {
       model: activeFilters.model,
@@ -318,110 +357,154 @@ export function StabilityLanesPanel({
       )}
 
       {failureGroups.length > 0 ? (
-        <div className={styles.tableWrap}>
-          <table className={styles.comparisonTable} data-testid="failure-groups-table">
-            <thead>
-              <tr>
-                <th>{t('usage_analytics.col_model')}</th>
-                <th>{t('usage_analytics.dimension_provider')}</th>
-                <th>{t('usage_analytics.dimension_credential')}</th>
-                <th>{t('usage_analytics.col_requests')}</th>
-                <th>{t('usage_analytics.col_share')}</th>
-                <th>{t('usage_analytics.telemetry_col_status_codes')}</th>
-                <th>{t('usage_analytics.telemetry_col_fail_codes')}</th>
-                <th>{t('usage_analytics.telemetry_col_latest_time')}</th>
-                <th>{t('usage_analytics.telemetry_col_sample_summary')}</th>
-                <th>{t('usage_analytics.col_action')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {failureGroups.map((group, idx) => {
-                const drillFilters = buildFailureGroupDrillFilters(group);
-                const canDrill = Boolean(bounds && canDrillToMonitoring(drillFilters));
-                const credentialLabel =
-                  group.credential && group.credential !== '-'
-                    ? resolveCredentialMetadata(group.credential, credentialDisplayContext).label
-                    : UNAVAILABLE_COST_DISPLAY;
-                const statusEntries = Object.entries(group.status_code_counts ?? {}).sort(
-                  (a, b) => b[1] - a[1]
-                );
-                const failCodeEntries = Object.entries(group.fail_code_counts ?? {}).sort(
-                  (a, b) => b[1] - a[1]
-                );
+        <>
+          <div className={styles.tableWrap}>
+            <table
+              className={`${styles.comparisonTable} ${panelStyles.failureTable}`}
+              data-testid="failure-groups-table"
+            >
+              <thead>
+                <tr>
+                  <th>{t('usage_analytics.col_model')}</th>
+                  <th>{t('usage_analytics.dimension_provider')}</th>
+                  <th>{t('usage_analytics.dimension_credential')}</th>
+                  <th>{t('usage_analytics.col_requests')}</th>
+                  <th>{t('usage_analytics.col_share')}</th>
+                  <th>{t('usage_analytics.telemetry_col_status_codes')}</th>
+                  <th>{t('usage_analytics.telemetry_col_fail_codes')}</th>
+                  <th>{t('usage_analytics.telemetry_col_latest_time')}</th>
+                  <th>{t('usage_analytics.telemetry_col_sample_summary')}</th>
+                  <th className={panelStyles.colAction}>{t('usage_analytics.col_action')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleFailureGroups.map((group, idx) => {
+                  const drillFilters = buildFailureGroupDrillFilters(group);
+                  const canDrill = Boolean(bounds && canDrillToMonitoring(drillFilters));
+                  const credentialLabel =
+                    group.credential && group.credential !== '-'
+                      ? resolveCredentialMetadata(group.credential, credentialDisplayContext).label
+                      : UNAVAILABLE_COST_DISPLAY;
+                  const statusEntries = Object.entries(group.status_code_counts ?? {}).sort(
+                    (a, b) => b[1] - a[1]
+                  );
+                  const failCodeEntries = Object.entries(group.fail_code_counts ?? {}).sort(
+                    (a, b) => b[1] - a[1]
+                  );
+                  const modelLabel = group.model || UNAVAILABLE_COST_DISPLAY;
+                  const providerLabel = group.provider || UNAVAILABLE_COST_DISPLAY;
+                  const fullTimeLabel =
+                    group.latest_timestamp_ms > 0
+                      ? formatLocalDateTime(group.latest_timestamp_ms, i18n.language || 'en-US')
+                      : undefined;
 
-                return (
-                  <tr
-                    key={`${group.model}-${group.provider}-${group.credential}-${idx}`}
-                    data-testid={`failure-group-row-${idx}`}
-                  >
-                    <td>
-                      <strong>{group.model || UNAVAILABLE_COST_DISPLAY}</strong>
-                    </td>
-                    <td>{group.provider || UNAVAILABLE_COST_DISPLAY}</td>
-                    <td>{credentialLabel}</td>
-                    <td className={styles.numericCell}>{formatCompactNumber(group.calls)}</td>
-                    <td className={styles.numericCell}>
-                      {group.calls > 0 ? `${group.share_pct.toFixed(1)}%` : UNAVAILABLE_COST_DISPLAY}
-                    </td>
-                    <td>
-                      <div className={styles.telemetryChipGroup}>
-                        {statusEntries.length > 0
-                          ? statusEntries.map(([code, count]) => (
-                              <span key={code} className="status-pill is-danger">
-                                {code} ×{formatCompactNumber(count)}
-                              </span>
-                            ))
-                          : UNAVAILABLE_COST_DISPLAY}
-                      </div>
-                    </td>
-                    <td>
-                      <div className={styles.telemetryChipGroup}>
-                        {failCodeEntries.length > 0
-                          ? failCodeEntries.map(([code, count]) => (
-                              <span key={code} className="status-pill is-warning">
-                                {code} ×{formatCompactNumber(count)}
-                              </span>
-                            ))
-                          : UNAVAILABLE_COST_DISPLAY}
-                      </div>
-                    </td>
-                    <td className={styles.numericCell}>
-                      {group.latest_timestamp_ms > 0
-                        ? formatLocalDateTime(group.latest_timestamp_ms, i18n.language || 'en-US')
-                        : UNAVAILABLE_COST_DISPLAY}
-                    </td>
-                    <td className={styles.telemetrySummaryCell}>
-                      <span title={group.sample_summary || ''}>
-                        {group.sample_summary || UNAVAILABLE_COST_DISPLAY}
-                      </span>
-                    </td>
-                    <td>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        disabled={!canDrill}
-                        data-testid={`failure-group-drill-${idx}`}
-                        onClick={() => {
-                          if (canDrill && bounds) {
-                            navigate(
-                              buildMonitoringDetailUrl(
-                                { bucketMs: bounds.fromMs, bucketEndMs: bounds.toMs },
-                                drillFilters
-                              )
-                            );
-                          }
-                        }}
+                  return (
+                    <tr
+                      key={`${group.model}-${group.provider}-${group.credential}-${idx}`}
+                      data-testid={`failure-group-row-${idx}`}
+                    >
+                      <td className={panelStyles.colModel} title={modelLabel}>
+                        <strong>{modelLabel}</strong>
+                      </td>
+                      <td className={panelStyles.colProvider} title={providerLabel}>
+                        {providerLabel}
+                      </td>
+                      <td className={panelStyles.colCredential} title={credentialLabel}>
+                        {credentialLabel}
+                      </td>
+                      <td className={styles.numericCell}>{formatCompactNumber(group.calls)}</td>
+                      <td className={styles.numericCell}>
+                        {group.calls > 0 ? `${group.share_pct.toFixed(1)}%` : UNAVAILABLE_COST_DISPLAY}
+                      </td>
+                      <td className={panelStyles.colStatusChips}>
+                        <div className={styles.telemetryChipGroup}>
+                          {statusEntries.length > 0
+                            ? statusEntries.map(([code, count]) => {
+                                const label = `${code} ×${formatCompactNumber(count)}`;
+                                return (
+                                  <span key={code} className="status-pill is-danger" title={label}>
+                                    {label}
+                                  </span>
+                                );
+                              })
+                            : UNAVAILABLE_COST_DISPLAY}
+                        </div>
+                      </td>
+                      <td className={panelStyles.colFailChips}>
+                        <div className={styles.telemetryChipGroup}>
+                          {failCodeEntries.length > 0
+                            ? failCodeEntries.map(([code, count]) => {
+                                const label = `${code} ×${formatCompactNumber(count)}`;
+                                return (
+                                  <span key={code} className="status-pill is-warning" title={label}>
+                                    {label}
+                                  </span>
+                                );
+                              })
+                            : UNAVAILABLE_COST_DISPLAY}
+                        </div>
+                      </td>
+                      <td
+                        className={`${styles.numericCell} ${panelStyles.colLatestTime}`}
+                        title={fullTimeLabel}
                       >
-                        {t('usage_analytics.view_monitoring_details')}
-                      </Button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                        {group.latest_timestamp_ms > 0
+                          ? formatCompactDateTime(group.latest_timestamp_ms)
+                          : UNAVAILABLE_COST_DISPLAY}
+                      </td>
+                      <td className={panelStyles.colSampleSummary}>
+                        <span
+                          className={panelStyles.summaryClamp}
+                          title={group.sample_summary || ''}
+                        >
+                          {group.sample_summary || UNAVAILABLE_COST_DISPLAY}
+                        </span>
+                      </td>
+                      <td className={panelStyles.colAction}>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          disabled={!canDrill}
+                          aria-label={t('usage_analytics.view_monitoring_details')}
+                          title={t('usage_analytics.view_monitoring_details')}
+                          data-testid={`failure-group-drill-${idx}`}
+                          onClick={() => {
+                            if (canDrill && bounds) {
+                              navigate(
+                                buildMonitoringDetailUrl(
+                                  { bucketMs: bounds.fromMs, bucketEndMs: bounds.toMs },
+                                  drillFilters
+                                )
+                              );
+                            }
+                          }}
+                        >
+                          {t('usage_analytics.telemetry_drill_short')}
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {hasMoreFailureGroups ? (
+            <div className={panelStyles.tableFooterToggle}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="failure-groups-expand-toggle"
+                onClick={() => setExpanded((prev) => !prev)}
+              >
+                {expanded
+                  ? t('usage_analytics.telemetry_table_show_less', { limit: DEFAULT_FAILURE_LIMIT })
+                  : t('usage_analytics.telemetry_table_show_more', { total: failureGroups.length })}
+              </Button>
+            </div>
+          ) : null}
+        </>
       ) : null}
     </section>
   );

@@ -1982,11 +1982,17 @@ export interface MonitoringAnalyticsResponse {
 
 export type AnalyticsCubeGranularity = 'auto' | 'hour' | 'day' | 'week';
 
+export type AnalyticsCubeCompareMode =
+  | 'previous_span'
+  | 'same_time_previous_day'
+  | 'same_time_previous_week';
+
 export interface AnalyticsCubeRequest {
   from_ms: number;
   to_ms: number;
   timezone?: string;
   granularity?: AnalyticsCubeGranularity;
+  compare_mode?: AnalyticsCubeCompareMode;
   include_comparison?: boolean;
   filters?: MonitoringAnalyticsFilters;
 }
@@ -2031,6 +2037,7 @@ export interface AnalyticsCubeComparisonSeriesPoint {
 }
 
 export interface AnalyticsCubeComparison {
+  compare_mode?: AnalyticsCubeCompareMode;
   window: AnalyticsCubeWindow;
   coverage: MonitoringAnalyticsCoverage;
   pricing: AnalyticsCubePricing;
@@ -2126,6 +2133,7 @@ export interface AnalyticsTelemetryBucket {
   stream_truncated: number;
   force_cooldown: number;
   other_failed: number;
+  client_canceled_499?: number;
 }
 
 export interface AnalyticsTelemetryDimensionRow {
@@ -2157,7 +2165,7 @@ export interface AnalyticsTelemetryMover {
   baseline_calls: number;
   delta_calls: number;
   delta_pct: number | null;
-  z_score: number;
+  z_score: number | null;
   direction: 'riser' | 'faller';
   kind: 'normal' | 'new' | 'silent';
 }
@@ -2181,6 +2189,7 @@ export interface AnalyticsSubstitutionPair {
   calls: number;
   share_pct: number;
   matches_resolved: boolean;
+  is_variant_suffix?: boolean;
 }
 
 export interface AnalyticsTelemetryResponse {

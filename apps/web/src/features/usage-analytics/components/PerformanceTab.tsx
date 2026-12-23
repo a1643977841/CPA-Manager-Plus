@@ -1,7 +1,12 @@
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { MetricSummaryCard } from '@/components/common/MetricSummaryCard';
 import { IconInfo, IconTriangleAlert } from '@/components/ui/icons';
-import type { AnalyticsDistributionStats } from '@/services/api/usageService';
+import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import type {
+  AnalyticsDistributionStats,
+  AnalyticsTelemetryDimension,
+} from '@/services/api/usageService';
 import { formatCompactNumber, formatDurationMs, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
 import { PerformanceChart } from '../charts/PerformanceChart';
 import type { UseUsageAnalyticsReturn } from '../hooks/useUsageAnalytics';
@@ -12,7 +17,7 @@ import { MoversPanel } from './MoversPanel';
 import { StabilityLanesPanel } from './StabilityLanesPanel';
 import { SubstitutionPairsPanel } from './SubstitutionPairsPanel';
 import styles from '../UsageAnalyticsPage.module.scss';
-
+import panelStyles from './PerformancePanels.module.scss';
 export interface PerformanceTabProps {
   usage: UseUsageAnalyticsReturn;
   onInspectEntity?: (target: EntityDrawerTarget) => void;
@@ -38,6 +43,15 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
   const anySampled = Boolean(
     summary && (summary.latency.sampled || summary.ttft.sampled || summary.tps.sampled)
   );
+  const isRetentionTruncated = Boolean(telemetry?.coverage.is_truncated_by_retention);
+  const dimensionTabs = useMemo<SegmentedTabItem<AnalyticsTelemetryDimension>[]>(
+    () => [
+      { id: 'model', label: t('usage_analytics.dimension_model') },
+      { id: 'provider', label: t('usage_analytics.dimension_provider') },
+      { id: 'credential', label: t('usage_analytics.dimension_credential') },
+    ],
+    [t]
+  );
   const telemetryGranularity: 'hour' | 'day' =
     telemetry?.window.granularity === 'day'
       ? 'day'
@@ -60,7 +74,13 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
   };
 
   return (
-    <div className={styles.tabContent} data-testid="performance-tab">
+    <div
+      className={[styles.tabContent, usage.isTransitioning ? panelStyles.transitioning : '']
+        .filter(Boolean)
+        .join(' ')}
+      aria-busy={usage.isTransitioning || undefined}
+      data-testid="performance-tab"
+    >
       {usage.telemetryError ? (
         <div className={styles.alertPanel} data-testid="telemetry-error-banner">
           <IconTriangleAlert size={18} />
@@ -71,7 +91,7 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
         </div>
       ) : null}
 
-      {telemetry ? (
+      {telemetry && isRetentionTruncated ? (
         <div className={styles.telemetryStatusBanner} data-testid="telemetry-coverage-banner">
           <div className={styles.telemetryBannerLead}>
             <span
@@ -83,43 +103,35 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
                 : t('usage_analytics.telemetry_exact_badge')}
             </span>
 
-            {telemetry.coverage.is_truncated_by_retention ? (
-              <span className={styles.telemetryBannerNote} data-testid="telemetry-retention-notice">
-                <IconInfo size={14} />
-                <span>
-                  {t('usage_analytics.telemetry_retention_truncated_notice', {
-                    retained: formatCompactNumber(telemetry.coverage.retained_requests),
-                    fact: formatCompactNumber(telemetry.coverage.fact_requests),
-                  })}
-                  {telemetry.coverage.retention_start_ms
-                    ? ` (${formatLocalDateTime(
-                        telemetry.coverage.retention_start_ms,
-                        i18n.language || 'en-US'
-                      )})`
-                    : ''}
-                </span>
-              </span>
-            ) : null}
-
-            {telemetry.coverage.missing_response_model_calls > 0 ? (
-              <span
-                className={styles.telemetryBannerNote}
-                data-testid="telemetry-missing-response-model-notice"
-              >
-                {t('usage_analytics.telemetry_missing_response_model_notice', {
-                  count: formatCompactNumber(telemetry.coverage.missing_response_model_calls),
+            <span className={styles.telemetryBannerNote} data-testid="telemetry-retention-notice">
+              <IconInfo size={14} />
+              <span>
+                {t('usage_analytics.telemetry_retention_truncated_notice', {
+                  retained: formatCompactNumber(telemetry.coverage.retained_requests),
+                  fact: formatCompactNumber(telemetry.coverage.fact_requests),
                 })}
+                {telemetry.coverage.retention_start_ms
+                  ? ` (${formatLocalDateTime(
+                      telemetry.coverage.retention_start_ms,
+                      i18n.language || 'en-US'
+                    )})`
+                  : ''}
               </span>
-            ) : null}
+            </span>
           </div>
         </div>
-      ) : usage.telemetryLoading ? (
+      ) : telemetry && anySampled ? (
+        <div className={panelStyles.compactCoverageRow} data-testid="telemetry-coverage-banner">
+          <span className="status-pill is-warning" data-testid="telemetry-sampling-badge">
+            {t('usage_analytics.telemetry_sampled_badge')}
+          </span>
+        </div>
+      ) : !telemetry && usage.telemetryLoading ? (
         <div className={styles.noticeBanner} data-testid="telemetry-loading-banner">
           <IconInfo size={16} />
           <span>{t('common.loading')}</span>
         </div>
       ) : null}
-
       <div className={styles.headlineMetricGrid} data-testid="telemetry-kpi-grid">
         <MetricSummaryCard
           label={t('usage_analytics.col_success_rate')}
@@ -180,10 +192,35 @@ export function PerformanceTab({ usage, onInspectEntity }: PerformanceTabProps) 
         onViewChange={usage.setPerfView}
         tpsMode={usage.tpsMode}
         onTpsModeChange={usage.setTpsMode}
-        dimension={usage.perfDimension}
-        onDimensionChange={usage.setPerfDimension}
         loading={usage.telemetryLoading}
       />
+
+      <div className={panelStyles.dimensionControlBar} data-testid="telemetry-dimension-bar">
+        <div className={panelStyles.dimensionBarLead}>
+          <span className={panelStyles.dimensionBarLabel}>
+            {t('usage_analytics.telemetry_dimension_bar_label')}
+          </span>
+          {usage.isTransitioning ? (
+            <span
+              className={panelStyles.transitioningHint}
+              data-testid="telemetry-transitioning-hint"
+            >
+              {t('usage_analytics.transitioning_hint')}
+            </span>
+          ) : null}
+        </div>
+        <SegmentedTabs
+          items={dimensionTabs}
+          activeTab={usage.perfDimension}
+          ariaLabel={t('usage_analytics.telemetry_dimension_label')}
+          onChange={usage.setPerfDimension}
+          size="sm"
+          variant="joined"
+          responsiveFullWidth={false}
+          roleMode="group"
+          idBase="perf-dimension"
+        />
+      </div>
 
       <ModelProviderMatrixPanel
         matrixRows={telemetry?.model_provider_matrix ?? []}

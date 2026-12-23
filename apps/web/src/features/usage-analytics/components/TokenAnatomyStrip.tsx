@@ -61,20 +61,26 @@ export function TokenAnatomyStrip({
         <div className={styles.panelTitleGroup}>
           <h2 className={styles.panelTitle}>{t('usage_analytics.token_anatomy_title')}</h2>
           <p className={styles.panelSubtitle}>
-            {t('usage_analytics.token_anatomy_summary', {
+            {t('usage_analytics.token_anatomy_scope_total', {
               total: formatCompactNumber(activeTotal),
-              cacheHit: `${(anatomy.cacheHitRate * 100).toFixed(1)}%`,
-              reasoning: `${(anatomy.reasoningShare * 100).toFixed(1)}%`,
             })}
           </p>
         </div>
         <div className={styles.panelActions}>
           <div className={styles.anatomyCallouts}>
-            <span className={styles.anatomyStatPill} data-testid="anatomy-cache-hit-rate">
+            <span
+              className={styles.anatomyStatPill}
+              title={t('usage_analytics.cache_hit_rate_hint')}
+              data-testid="anatomy-cache-hit-rate"
+            >
               {t('usage_analytics.cache_hit_rate')}:{' '}
               <strong>{(anatomy.cacheHitRate * 100).toFixed(1)}%</strong>
             </span>
-            <span className={styles.anatomyStatPill} data-testid="anatomy-reasoning-share">
+            <span
+              className={styles.anatomyStatPill}
+              title={t('usage_analytics.reasoning_share_hint')}
+              data-testid="anatomy-reasoning-share"
+            >
               {t('usage_analytics.reasoning_share')}:{' '}
               <strong>{(anatomy.reasoningShare * 100).toFixed(1)}%</strong>
             </span>
@@ -111,7 +117,11 @@ export function TokenAnatomyStrip({
         )}
       </div>
 
-      <div className={styles.anatomyLegend}>
+      <div
+        className={[styles.anatomyLegend, compact ? styles.anatomyLegendCompact : '']
+          .filter(Boolean)
+          .join(' ')}
+      >
         {visibleSegments.map((segment) => (
           <div key={segment.key} className={styles.anatomyLegendItem}>
             <span

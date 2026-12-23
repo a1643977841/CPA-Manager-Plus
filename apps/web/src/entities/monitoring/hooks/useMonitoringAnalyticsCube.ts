@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import {
   monitoringAnalyticsApi,
+  type AnalyticsCubeCompareMode,
   type AnalyticsCubeGranularity,
   type AnalyticsCubeRequest,
   type AnalyticsCubeResponse,
@@ -16,11 +17,15 @@ export interface UseMonitoringAnalyticsCubeParams {
   toMs?: number | null;
   timezone?: string;
   granularity?: AnalyticsCubeGranularity;
+  compareMode?: AnalyticsCubeCompareMode;
   includeComparison?: boolean;
   filters?: MonitoringAnalyticsFilters;
   dataScopeKey?: string;
   enabled?: boolean;
   allowWhenDisabled?: boolean;
+  paused?: boolean;
+  keepPreviousData?: boolean;
+  securityScopeKey?: string;
 }
 
 export type UseMonitoringAnalyticsCubeReturn =
@@ -34,11 +39,15 @@ export function useMonitoringAnalyticsCube({
   toMs,
   timezone,
   granularity = 'auto',
+  compareMode,
   includeComparison = true,
   filters,
   dataScopeKey,
   enabled = true,
   allowWhenDisabled = false,
+  paused = false,
+  keepPreviousData = false,
+  securityScopeKey,
 }: UseMonitoringAnalyticsCubeParams): UseMonitoringAnalyticsCubeReturn {
   const filtersKey = useMemo(() => JSON.stringify(filters ?? {}), [filters]);
 
@@ -53,6 +62,9 @@ export function useMonitoringAnalyticsCube({
       granularity,
       include_comparison: includeComparison,
     };
+    if (compareMode) {
+      payload.compare_mode = compareMode;
+    }
     if (timezone) {
       payload.timezone = timezone;
     }
@@ -60,7 +72,7 @@ export function useMonitoringAnalyticsCube({
       payload.filters = parsedFilters;
     }
     return payload;
-  }, [enabled, filtersKey, fromMs, granularity, includeComparison, timezone, toMs]);
+  }, [compareMode, enabled, filtersKey, fromMs, granularity, includeComparison, timezone, toMs]);
 
   const resolvedScopeKey = useMemo(
     () => dataScopeKey || (request ? JSON.stringify(request) : ''),
@@ -73,5 +85,8 @@ export function useMonitoringAnalyticsCube({
     fetcher: monitoringAnalyticsApi.getAnalyticsCube,
     enabled,
     allowWhenDisabled,
+    paused,
+    keepPreviousData,
+    securityScopeKey,
   });
 }

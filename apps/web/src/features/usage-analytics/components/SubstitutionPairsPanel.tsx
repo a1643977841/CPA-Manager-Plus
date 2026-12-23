@@ -1,3 +1,4 @@
+import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
@@ -16,7 +17,7 @@ import type {
   UsageCredentialDisplayContext,
 } from '../model/types';
 import styles from '../UsageAnalyticsPage.module.scss';
-
+import panelStyles from './PerformancePanels.module.scss';
 export interface SubstitutionPairsPanelProps {
   pairs: AnalyticsSubstitutionPair[];
   missingResponseModelCalls: number;
@@ -24,6 +25,13 @@ export interface SubstitutionPairsPanelProps {
   activeFilters: UsageAnalyticsFiltersState;
   credentialDisplayContext?: UsageCredentialDisplayContext;
 }
+const DEFAULT_SUB_LIMIT = 10;
+
+const getPairSortTier = (pair: AnalyticsSubstitutionPair): number => {
+  if (pair.matches_resolved) return 2;
+  if (pair.is_variant_suffix) return 1;
+  return 0;
+};
 
 export function SubstitutionPairsPanel({
   pairs,
@@ -34,7 +42,37 @@ export function SubstitutionPairsPanel({
 }: SubstitutionPairsPanelProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const [anomaliesOnly, setAnomaliesOnly] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
+  const sortedPairs = useMemo(() => {
+    const copy = [...pairs];
+    copy.sort((a, b) => {
+      const tierDiff = getPairSortTier(a) - getPairSortTier(b);
+      if (tierDiff !== 0) return tierDiff;
+      return b.calls - a.calls;
+    });
+    return copy;
+  }, [pairs]);
+
+  const anomalyCount = useMemo(
+    () => sortedPairs.filter((pair) => !pair.matches_resolved && !pair.is_variant_suffix).length,
+    [sortedPairs]
+  );
+
+  const filteredPairs = useMemo(
+    () =>
+      anomaliesOnly
+        ? sortedPairs.filter((pair) => !pair.matches_resolved && !pair.is_variant_suffix)
+        : sortedPairs,
+    [anomaliesOnly, sortedPairs]
+  );
+
+  const visiblePairs = useMemo(
+    () => (expanded ? filteredPairs : filteredPairs.slice(0, DEFAULT_SUB_LIMIT)),
+    [expanded, filteredPairs]
+  );
+  const hasMoreRows = filteredPairs.length > DEFAULT_SUB_LIMIT;
   const buildPairDrillFilters = (pair: AnalyticsSubstitutionPair): MonitoringDetailUrlFilters => {
     let next: MonitoringDetailUrlFilters = {
       model: activeFilters.model,
@@ -71,16 +109,36 @@ export function SubstitutionPairsPanel({
             {t('usage_analytics.telemetry_substitution_subtitle')}
           </p>
         </div>
-        {missingResponseModelCalls > 0 ? (
-          <span
-            className="status-pill is-warning"
-            data-testid="substitution-missing-model-caption"
-          >
-            {t('usage_analytics.telemetry_missing_response_model_notice', {
-              count: formatCompactNumber(missingResponseModelCalls),
-            })}
-          </span>
-        ) : null}
+        <div className={panelStyles.subControlsRow}>
+          {pairs.length > 0 ? (
+            <button
+              type="button"
+              className={[
+                'toggle-chip',
+                anomaliesOnly ? 'is-active' : '',
+                panelStyles.subFilterChip,
+              ]
+                .filter(Boolean)
+                .join(' ')}
+              aria-pressed={anomaliesOnly}
+              data-testid="substitution-anomalies-toggle"
+              onClick={() => setAnomaliesOnly((prev) => !prev)}
+            >
+              <span>{t('usage_analytics.telemetry_sub_anomalies_only')}</span>
+              <strong>{formatCompactNumber(anomalyCount)}</strong>
+            </button>
+          ) : null}
+          {missingResponseModelCalls > 0 ? (
+            <span
+              className="status-pill is-warning"
+              data-testid="substitution-missing-model-caption"
+            >
+              {t('usage_analytics.telemetry_missing_response_model_notice', {
+                count: formatCompactNumber(missingResponseModelCalls),
+              })}
+            </span>
+          ) : null}
+        </div>
       </div>
 
       {pairs.length === 0 ? (
@@ -89,78 +147,113 @@ export function SubstitutionPairsPanel({
           title={t('usage_analytics.telemetry_substitution_empty_title')}
           description={t('usage_analytics.telemetry_substitution_empty_description')}
         />
-      ) : (
-        <div className={styles.tableWrap}>
-          <table className={styles.comparisonTable} data-testid="substitution-pairs-table">
-            <thead>
-              <tr>
-                <th>{t('usage_analytics.telemetry_col_requested_response')}</th>
-                <th>{t('usage_analytics.telemetry_col_resolved_model')}</th>
-                <th>{t('usage_analytics.telemetry_col_match_status')}</th>
-                <th>{t('usage_analytics.col_requests')}</th>
-                <th>{t('usage_analytics.col_share')}</th>
-                <th>{t('usage_analytics.col_action')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {pairs.map((pair, idx) => {
-                const drillFilters = buildPairDrillFilters(pair);
-                const canDrill = Boolean(bounds && canDrillToMonitoring(drillFilters));
-
-                return (
-                  <tr
-                    key={`${pair.requested_model}-${pair.response_model}-${pair.resolved_model}-${idx}`}
-                    data-testid={`substitution-pair-row-${idx}`}
-                  >
-                    <td>
-                      <span className={styles.telemetrySubstitutionPair}>
-                        <strong>{pair.requested_model || UNAVAILABLE_COST_DISPLAY}</strong>
-                        <span className={styles.telemetryPairArrow} aria-hidden="true">
-                          →
-                        </span>
-                        <strong>{pair.response_model || UNAVAILABLE_COST_DISPLAY}</strong>
-                      </span>
-                    </td>
-                    <td>{pair.resolved_model || UNAVAILABLE_COST_DISPLAY}</td>
-                    <td>
-                      <span
-                        className={`status-pill ${pair.matches_resolved ? 'is-success' : 'is-warning'}`}
-                        data-testid={`substitution-match-badge-${idx}`}
-                      >
-                        {pair.matches_resolved
-                          ? t('usage_analytics.telemetry_substitution_expected_alias')
-                          : t('usage_analytics.telemetry_substitution_mismatch')}
-                      </span>
-                    </td>
-                    <td className={styles.numericCell}>{formatCompactNumber(pair.calls)}</td>
-                    <td className={styles.numericCell}>{pair.share_pct.toFixed(1)}%</td>
-                    <td>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        disabled={!canDrill}
-                        data-testid={`substitution-pair-drill-${idx}`}
-                        onClick={() => {
-                          if (canDrill && bounds) {
-                            navigate(
-                              buildMonitoringDetailUrl(
-                                { bucketMs: bounds.fromMs, bucketEndMs: bounds.toMs },
-                                drillFilters
-                              )
-                            );
-                          }
-                        }}
-                      >
-                        {t('usage_analytics.view_monitoring_details')}
-                      </Button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+      ) : filteredPairs.length === 0 ? (
+        <div data-testid="substitution-no-anomalies">
+          <EmptyState
+            variant="canvas"
+            title={t('usage_analytics.telemetry_sub_anomalies_only')}
+            description={t('usage_analytics.telemetry_sub_no_anomalies')}
+          />
         </div>
+      ) : (
+        <>
+          <div className={styles.tableWrap}>
+            <table className={styles.comparisonTable} data-testid="substitution-pairs-table">
+              <thead>
+                <tr>
+                  <th>{t('usage_analytics.telemetry_col_requested_response')}</th>
+                  <th>{t('usage_analytics.telemetry_col_resolved_model')}</th>
+                  <th>{t('usage_analytics.telemetry_col_match_status')}</th>
+                  <th>{t('usage_analytics.col_requests')}</th>
+                  <th>{t('usage_analytics.col_share')}</th>
+                  <th>{t('usage_analytics.col_action')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visiblePairs.map((pair, idx) => {
+                  const drillFilters = buildPairDrillFilters(pair);
+                  const canDrill = Boolean(bounds && canDrillToMonitoring(drillFilters));
+                  const matchBadgeClass = pair.matches_resolved
+                    ? 'status-pill is-success'
+                    : pair.is_variant_suffix
+                      ? 'status-pill is-info'
+                      : 'status-pill is-warning';
+                  const matchBadgeLabel = pair.matches_resolved
+                    ? t('usage_analytics.telemetry_substitution_expected_alias')
+                    : pair.is_variant_suffix
+                      ? t('usage_analytics.telemetry_sub_variant_suffix')
+                      : t('usage_analytics.telemetry_substitution_mismatch');
+
+                  return (
+                    <tr
+                      key={`${pair.requested_model}-${pair.response_model}-${pair.resolved_model}-${idx}`}
+                      data-testid={`substitution-pair-row-${idx}`}
+                    >
+                      <td>
+                        <span className={styles.telemetrySubstitutionPair}>
+                          <strong>{pair.requested_model || UNAVAILABLE_COST_DISPLAY}</strong>
+                          <span className={styles.telemetryPairArrow} aria-hidden="true">
+                            →
+                          </span>
+                          <strong>{pair.response_model || UNAVAILABLE_COST_DISPLAY}</strong>
+                        </span>
+                      </td>
+                      <td>{pair.resolved_model || UNAVAILABLE_COST_DISPLAY}</td>
+                      <td>
+                        <span
+                          className={matchBadgeClass}
+                          data-testid={`substitution-match-badge-${idx}`}
+                        >
+                          {matchBadgeLabel}
+                        </span>
+                      </td>
+                      <td className={styles.numericCell}>{formatCompactNumber(pair.calls)}</td>
+                      <td className={styles.numericCell}>{pair.share_pct.toFixed(1)}%</td>
+                      <td className={panelStyles.colAction}>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          disabled={!canDrill}
+                          aria-label={t('usage_analytics.view_monitoring_details')}
+                          title={t('usage_analytics.view_monitoring_details')}
+                          data-testid={`substitution-pair-drill-${idx}`}
+                          onClick={() => {
+                            if (canDrill && bounds) {
+                              navigate(
+                                buildMonitoringDetailUrl(
+                                  { bucketMs: bounds.fromMs, bucketEndMs: bounds.toMs },
+                                  drillFilters
+                                )
+                              );
+                            }
+                          }}
+                        >
+                          {t('usage_analytics.telemetry_drill_short')}
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {hasMoreRows ? (
+            <div className={panelStyles.tableFooterToggle}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="substitution-expand-toggle"
+                onClick={() => setExpanded((prev) => !prev)}
+              >
+                {expanded
+                  ? t('usage_analytics.telemetry_table_show_less', { limit: DEFAULT_SUB_LIMIT })
+                  : t('usage_analytics.telemetry_table_show_more', { total: filteredPairs.length })}
+              </Button>
+            </div>
+          ) : null}
+        </>
       )}
     </section>
   );

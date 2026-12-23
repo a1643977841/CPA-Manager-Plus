@@ -27,7 +27,11 @@ import {
   tooltipRowHtml,
   useUsageChartTheme,
 } from '../charts/chartTheme';
-import type { CubeEntityRow, KeyModelCompositionResult } from '../model/cubePivot';
+import {
+  formatUsageUsd,
+  type CubeEntityRow,
+  type KeyModelCompositionResult,
+} from '../model/cubePivot';
 import { maskApiKeyHash } from '../model/filters';
 import type { UsageKeyComparisonView } from '../model/urlState';
 import styles from '../UsageAnalyticsPage.module.scss';
@@ -124,6 +128,7 @@ export function KeyComparisonPanel({
   const effectiveSortKey: SortKey =
     pricingUnavailable && (sortKey === 'costUsd' || sortKey === 'costPerCall') ? 'calls' : sortKey;
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [compositionScale, setCompositionScale] = useState<'absolute' | 'percent'>('absolute');
 
   const viewItems = useMemo<ReadonlyArray<SegmentedTabItem<UsageKeyComparisonView>>>(
     () => [
@@ -134,6 +139,13 @@ export function KeyComparisonPanel({
     [t]
   );
 
+  const scaleItems = useMemo<ReadonlyArray<SegmentedTabItem<'absolute' | 'percent'>>>(
+    () => [
+      { id: 'absolute', label: t('usage_analytics.composition_scale_absolute') },
+      { id: 'percent', label: t('usage_analytics.composition_scale_percent') },
+    ],
+    [t]
+  );
   const filteredAndSortedRows = useMemo(() => {
     const keyword = apiKeyKeyword.trim().toLowerCase();
     const filtered = keyword
@@ -220,10 +232,14 @@ export function KeyComparisonPanel({
       chartTheme.surface.axisLabel,
     ];
     const keyLabels = composition.keys.map((k) => k.label);
+    const keyTotals = composition.keys.map((_, keyIdx) =>
+      composition.series.reduce((sum, s) => sum + Math.max(0, s.values[keyIdx] ?? 0), 0)
+    );
+    const isPercent = compositionScale === 'percent';
 
     return {
       animationDuration: 240,
-      grid: { top: 36, right: 20, bottom: 20, left: 16, containLabel: true },
+      grid: { top: 36, right: 36, bottom: 20, left: 16, containLabel: true },
       legend: {
         top: 0,
         type: 'scroll',
@@ -237,33 +253,36 @@ export function KeyComparisonPanel({
           const list = Array.isArray(params) ? params : params ? [params] : [];
           if (list.length === 0) return '';
           const first = list[0] as { axisValueLabel?: string; dataIndex?: number };
-          const keyRow =
-            typeof first.dataIndex === 'number' ? composition.keys[first.dataIndex] : undefined;
+          const keyIdx = typeof first.dataIndex === 'number' ? first.dataIndex : -1;
+          const keyRow = keyIdx >= 0 ? composition.keys[keyIdx] : undefined;
           const rows = list
             .map((raw) => {
               const item = raw as { seriesName?: string; value?: number; seriesIndex?: number };
               const val = typeof item.value === 'number' ? item.value : 0;
-              const modelCol =
-                typeof item.seriesIndex === 'number'
-                  ? composition.models[item.seriesIndex]
-                  : undefined;
+              const seriesIdx = typeof item.seriesIndex === 'number' ? item.seriesIndex : -1;
+              const rawVal =
+                seriesIdx >= 0 && keyIdx >= 0
+                  ? (composition.series[seriesIdx]?.values[keyIdx] ?? 0)
+                  : val;
+              const modelCol = seriesIdx >= 0 ? composition.models[seriesIdx] : undefined;
               const cell =
                 keyRow && modelCol
                   ? composition.cells[keyRow.keyId]?.[modelCol.modelId]
                   : undefined;
               const cellUnpriced =
                 hasCost && Boolean(cell && cell.calls > 0 && cell.pricedCalls === 0);
-              if (val <= 0 && !cellUnpriced) return '';
+              if (rawVal <= 0 && !cellUnpriced) return '';
+              const formattedValue = cellUnpriced
+                ? UNAVAILABLE_COST_DISPLAY
+                : isPercent
+                  ? `${hasCost ? formatUsageUsd(rawVal) : formatCompactNumber(rawVal)} (${val.toFixed(1)}%)`
+                  : hasCost
+                    ? formatUsageUsd(rawVal)
+                    : formatCompactNumber(rawVal);
               return tooltipRowHtml(
                 chartTheme,
                 escapeHtml(item.seriesName ?? ''),
-                escapeHtml(
-                  cellUnpriced
-                    ? UNAVAILABLE_COST_DISPLAY
-                    : hasCost
-                      ? formatUsd(val)
-                      : formatCompactNumber(val)
-                )
+                escapeHtml(formattedValue)
               );
             })
             .filter(Boolean)
@@ -273,11 +292,17 @@ export function KeyComparisonPanel({
       },
       xAxis: {
         type: 'value',
+        ...(isPercent ? { max: 100 } : {}),
         splitLine: { lineStyle: { color: chartTheme.surface.splitLine } },
         axisLabel: {
           color: chartTheme.surface.axisLabel,
           fontSize: 11,
-          formatter: (val: number) => (hasCost ? formatUsd(val) : formatCompactNumber(val)),
+          formatter: (val: number) =>
+            isPercent
+              ? `${Math.round(val)}%`
+              : hasCost
+                ? formatUsd(val)
+                : formatCompactNumber(val),
         },
       },
       yAxis: {
@@ -292,7 +317,12 @@ export function KeyComparisonPanel({
         type: 'bar',
         stack: 'models',
         barMaxWidth: 24,
-        data: s.values,
+        data: isPercent
+          ? s.values.map((val, keyIdx) => {
+              const total = keyTotals[keyIdx] ?? 0;
+              return total > 0 ? (Math.max(0, val) / total) * 100 : 0;
+            })
+          : s.values,
         itemStyle: {
           color: s.isOther
             ? chartTheme.surface.axisLabel
@@ -300,7 +330,7 @@ export function KeyComparisonPanel({
         },
       })),
     };
-  }, [chartTheme, composition, hasCost]);
+  }, [chartTheme, composition, compositionScale, hasCost]);
 
   const handleChartClick = useMemo(
     () => (event: ECElementEvent) => {
@@ -346,7 +376,7 @@ export function KeyComparisonPanel({
           <h2 className={styles.panelTitle}>{t('usage_analytics.key_comparison_title')}</h2>
           <p className={styles.panelSubtitle}>{t('usage_analytics.key_comparison_subtitle')}</p>
         </div>
-        <div className={styles.panelActions}>
+        <div className={styles.keyPanelActions}>
           {viewMode === 'table' ? (
             <div className={styles.keySearchWrap}>
               <Input
@@ -358,6 +388,18 @@ export function KeyComparisonPanel({
                 rightElement={<IconSearch size={14} className={styles.searchIcon} />}
               />
             </div>
+          ) : null}
+          {viewMode === 'chart' ? (
+            <SegmentedTabs
+              ariaLabel={t('usage_analytics.key_view_chart')}
+              items={scaleItems}
+              activeTab={compositionScale}
+              onChange={setCompositionScale}
+              variant="joined"
+              roleMode="group"
+              size="sm"
+              responsiveFullWidth={false}
+            />
           ) : null}
           <SegmentedTabs
             ariaLabel={t('usage_analytics.key_view_aria_label')}
@@ -452,12 +494,12 @@ export function KeyComparisonPanel({
                       <td className={styles.numericCell}>
                         {pricingUnavailable || row.costUsd === null
                           ? UNAVAILABLE_COST_DISPLAY
-                          : formatUsd(row.costUsd)}
+                          : formatUsageUsd(row.costUsd)}
                       </td>
                       <td className={styles.numericCell}>
                         {pricingUnavailable || row.costPerCall === null
                           ? UNAVAILABLE_COST_DISPLAY
-                          : formatUsd(row.costPerCall)}
+                          : formatUsageUsd(row.costPerCall, { unitPrice: true })}
                       </td>
                       <td className={styles.numericCell}>
                         {(row.cacheHitRate * 100).toFixed(1)}%
@@ -475,26 +517,48 @@ export function KeyComparisonPanel({
                           ? UNAVAILABLE_COST_DISPLAY
                           : formatDurationMs(row.avgLatencyMs)}
                       </td>
-                      <td className={styles.numericCell}>
+                      <td
+                        className={[
+                          styles.numericCell,
+                          row.successRate < 0.8
+                            ? styles.rateDanger
+                            : row.successRate < 0.95
+                              ? styles.rateWarning
+                              : styles.rateGood,
+                        ].join(' ')}
+                      >
                         {(row.successRate * 100).toFixed(1)}%
                       </td>
                       <td className={styles.numericCell}>{(row.share * 100).toFixed(1)}%</td>
                       <td>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          disabled={!row.filterValue}
-                          aria-pressed={isFilteredKey}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            if (row.filterValue) onToggleApiKey(row.filterValue);
-                          }}
-                        >
-                          {isFilteredKey
-                            ? t('usage_analytics.clear_filter')
-                            : t('usage_analytics.filter_this_key')}
-                        </Button>
+                        <div className={styles.keyActionGroup}>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            disabled={!row.filterValue}
+                            aria-pressed={isFilteredKey}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              if (row.filterValue) onToggleApiKey(row.filterValue);
+                            }}
+                          >
+                            {isFilteredKey
+                              ? t('usage_analytics.clear_filter')
+                              : t('usage_analytics.filter_this_key')}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              onInspectApiKey(row);
+                            }}
+                          >
+                            {t('usage_analytics.key_action_inspect')}
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -553,6 +617,10 @@ export function KeyComparisonPanel({
                       clickable &&
                       activeApiKeyHash.toLowerCase() === keyRow.filterValue.toLowerCase() &&
                       activeModel === modelCol.filterValue;
+                    const heatIntensity = Math.min(1, Math.max(0, cell?.heatIntensity ?? 0));
+                    const heatPct = Math.round(4 + heatIntensity * 18);
+                    const displaySharePct =
+                      cell && (cell.displaySharePct ?? cell.shareOfKey * 100);
                     return (
                       <td
                         key={modelCol.modelId}
@@ -567,6 +635,9 @@ export function KeyComparisonPanel({
                           <button
                             type="button"
                             className={styles.matrixCellButton}
+                            style={{
+                              background: `color-mix(in srgb, var(--primary-color) ${heatPct}%, transparent)`,
+                            }}
                             disabled={!clickable}
                             aria-pressed={isPairSelected}
                             onClick={() => {
@@ -579,11 +650,11 @@ export function KeyComparisonPanel({
                               {hasCost
                                 ? cell.pricedCalls === 0 || cell.costUsd === null
                                   ? UNAVAILABLE_COST_DISPLAY
-                                  : formatUsd(cell.costUsd)
+                                  : formatUsageUsd(cell.costUsd)
                                 : formatCompactNumber(cell.totalTokens)}
                             </strong>
                             <span>
-                              {formatCompactNumber(cell.calls)} · {(cell.shareOfKey * 100).toFixed(0)}%
+                              {formatCompactNumber(cell.calls)} · {(displaySharePct ?? 0).toFixed(0)}%
                             </span>
                           </button>
                         ) : (

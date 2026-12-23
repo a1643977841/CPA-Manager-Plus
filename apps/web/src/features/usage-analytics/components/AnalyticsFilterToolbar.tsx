@@ -25,6 +25,7 @@ import {
   stableOptionCachesEqual,
 } from '../model/displayHelpers';
 import {
+  USAGE_ANALYTICS_DEFAULT_FILTERS,
   USAGE_ANALYTICS_TABS,
   buildOptionValues,
   getSelectableApiKeyHash,
@@ -62,8 +63,8 @@ export function AnalyticsFilterToolbar({
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
   const allModelOptionLabel = t('monitoring.filter_all_models');
-  const allApiKeyOptionLabel = t('monitoring.filter_all_api_keys');
-  const allProviderOptionLabel = t('monitoring.filter_all_providers');
+  const allApiKeyOptionLabel = t('usage_analytics.filter_all_api_keys_ua');
+  const allProviderOptionLabel = t('usage_analytics.filter_all_providers_ua');
   const allCredentialOptionLabel = t('usage_analytics.filter_all_credentials');
   const allClientCategoryOptionLabel = t('usage_analytics.filter_all_client_categories');
   const allStatusOptionLabel = t('monitoring.filter_all_statuses');
@@ -338,8 +339,16 @@ export function AnalyticsFilterToolbar({
     });
   }
 
+  const hasAnyActiveFilter =
+    removableChips.length > 0 ||
+    Boolean(usage.filters.searchQuery.trim()) ||
+    Boolean(usage.filters.apiKeyKeyword.trim()) ||
+    usage.filters.timeRange !== USAGE_ANALYTICS_DEFAULT_FILTERS.timeRange ||
+    usage.filters.granularity !== 'auto' ||
+    usage.filters.apiKeyHash === '__no_matching_api_key_id__';
+  const isRhythmTab = usage.activeTab === 'rhythm';
   const activeMobileFilterCount =
-    removableChips.length + (usage.filters.granularity !== 'auto' ? 1 : 0);
+    removableChips.length + (!isRhythmTab && usage.filters.granularity !== 'auto' ? 1 : 0);
   const activeResolvedGranularity =
     usage.activeTab === 'rhythm'
       ? usage.resolvedGranularity
@@ -454,11 +463,13 @@ export function AnalyticsFilterToolbar({
       }
       actions={
         <>
-          <span className={styles.filterMeta}>
-            {t('usage_analytics.resolved_granularity', {
-              granularity: activeResolvedGranularityLabel,
-            })}
-          </span>
+          {!isRhythmTab ? (
+            <span className={styles.filterMeta}>
+              {t('usage_analytics.resolved_granularity', {
+                granularity: activeResolvedGranularityLabel,
+              })}
+            </span>
+          ) : null}
           <span className={styles.filterMeta}>
             {usage.lastRefreshedAt
               ? t('usage_analytics.updated_at', {
@@ -466,18 +477,20 @@ export function AnalyticsFilterToolbar({
                 })
               : t('usage_analytics.awaiting_refresh')}
           </span>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            aria-pressed={usage.compare}
-            data-testid="usage-analytics-compare-toggle"
-            className={usage.compare ? styles.compareToggleActive : ''}
-            onClick={() => usage.setCompare(!usage.compare)}
-          >
-            <IconChartLine size={15} />
-            {t('usage_analytics.compare_toggle')}
-          </Button>
+          {usage.activeTab === 'insights' ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              aria-pressed={usage.compare}
+              data-testid="usage-analytics-compare-toggle"
+              className={usage.compare ? styles.compareToggleActive : ''}
+              onClick={() => usage.setCompare(!usage.compare)}
+            >
+              <IconChartLine size={15} />
+              {t('usage_analytics.compare_toggle')}
+            </Button>
+          ) : null}
           <Button
             variant="secondary"
             size="sm"
@@ -523,37 +536,30 @@ export function AnalyticsFilterToolbar({
                 />
               </div>
 
-              <SegmentedTabs<UsageAnalyticsGranularity>
-                variant="joined"
-                roleMode="group"
-                allowReselect
-                responsiveFullWidth={false}
-                ariaLabel={t('usage_analytics.filter_granularity')}
-                activeTab={usage.filters.granularity}
-                onChange={(granularity) => updateFilters({ granularity })}
-                className={styles.controlSegmented}
-                items={granularityItems}
-              />
+              {!isRhythmTab ? (
+                <SegmentedTabs<UsageAnalyticsGranularity>
+                  variant="joined"
+                  roleMode="group"
+                  allowReselect
+                  responsiveFullWidth={false}
+                  ariaLabel={t('usage_analytics.filter_granularity')}
+                  activeTab={usage.filters.granularity}
+                  onChange={(granularity) => updateFilters({ granularity })}
+                  className={styles.controlSegmented}
+                  items={granularityItems}
+                />
+              ) : null}
 
-              <div className={styles.refreshControls}>
-                <Button type="button" variant="secondary" size="sm" onClick={usage.resetFilters}>
-                  {t('usage_analytics.clear_all')}
-                </Button>
-                <Button type="button" variant="secondary" size="sm" onClick={onToggleAdvanced}>
-                  {advancedOpen
-                    ? t('usage_analytics.hide_advanced_filters')
-                    : t('usage_analytics.show_advanced_filters')}
-                </Button>
-              </div>
-            </div>
-
-            <div className={styles.filterBar}>
               <div className={styles.scopeSearchWrap}>
                 <Input
                   value={usage.filters.searchQuery}
                   onChange={(event) => updateFilters({ searchQuery: event.target.value })}
                   aria-label={t('usage_analytics.filter_search')}
-                  placeholder={t('usage_analytics.filter_search_placeholder')}
+                  placeholder={
+                    usage.activeTab === 'insights'
+                      ? t('usage_analytics.filter_search_placeholder_insights')
+                      : t('usage_analytics.filter_search_placeholder')
+                  }
                   className={styles.scopeSearchInput}
                   rightElement={
                     usage.filters.searchQuery.trim() ? (
@@ -571,9 +577,24 @@ export function AnalyticsFilterToolbar({
                   }
                 />
               </div>
+
+              <div className={styles.refreshControls}>
+                {hasAnyActiveFilter ? (
+                  <Button type="button" variant="secondary" size="sm" onClick={usage.resetFilters}>
+                    {t('usage_analytics.clear_all')}
+                  </Button>
+                ) : null}
+                <Button type="button" variant="secondary" size="sm" onClick={onToggleAdvanced}>
+                  {advancedOpen
+                    ? t('usage_analytics.hide_advanced_filters')
+                    : t('usage_analytics.show_advanced_filters')}
+                </Button>
+              </div>
+            </div>
+
+            <div className={styles.filterBar}>
               <div className={styles.mobileFilterActions}>
                 <Button
-                  type="button"
                   variant="secondary"
                   size="sm"
                   className={styles.mobileFilterButton}
@@ -652,25 +673,29 @@ export function AnalyticsFilterToolbar({
             resetDisabled={activeMobileFilterCount === 0 && !usage.filters.searchQuery.trim()}
           >
             <div className={styles.mobileFilterSheetStack}>
-              <SegmentedTabs<UsageAnalyticsGranularity>
-                variant="joined"
-                roleMode="group"
-                allowReselect
-                fullWidth
-                equalWidth
-                ariaLabel={t('usage_analytics.filter_granularity')}
-                activeTab={usage.filters.granularity}
-                onChange={(granularity) => updateFilters({ granularity })}
-                items={granularityItems}
-              />
+              {!isRhythmTab ? (
+                <SegmentedTabs<UsageAnalyticsGranularity>
+                  variant="joined"
+                  roleMode="group"
+                  allowReselect
+                  fullWidth
+                  equalWidth
+                  ariaLabel={t('usage_analytics.filter_granularity')}
+                  activeTab={usage.filters.granularity}
+                  onChange={(granularity) => updateFilters({ granularity })}
+                  items={granularityItems}
+                />
+              ) : null}
               {renderPrimaryFilterSelects()}
               {renderAdvancedFilterSelects()}
               <div className={styles.mobileFilterSheetMeta}>
-                <span>
-                  {t('usage_analytics.resolved_granularity', {
-                    granularity: activeResolvedGranularityLabel,
-                  })}
-                </span>
+                {!isRhythmTab ? (
+                  <span>
+                    {t('usage_analytics.resolved_granularity', {
+                      granularity: activeResolvedGranularityLabel,
+                    })}
+                  </span>
+                ) : null}
                 <span>
                   {usage.lastRefreshedAt
                     ? t('usage_analytics.updated_at', {

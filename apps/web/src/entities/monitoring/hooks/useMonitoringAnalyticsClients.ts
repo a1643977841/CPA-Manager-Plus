@@ -17,6 +17,9 @@ export interface UseMonitoringAnalyticsClientsParams {
   dataScopeKey?: string;
   enabled?: boolean;
   allowWhenDisabled?: boolean;
+  paused?: boolean;
+  keepPreviousData?: boolean;
+  securityScopeKey?: string;
 }
 
 export type UseMonitoringAnalyticsClientsReturn =
@@ -32,6 +35,9 @@ export function useMonitoringAnalyticsClients({
   dataScopeKey,
   enabled = true,
   allowWhenDisabled = false,
+  paused = false,
+  keepPreviousData = false,
+  securityScopeKey,
 }: UseMonitoringAnalyticsClientsParams): UseMonitoringAnalyticsClientsReturn {
   const filtersKey = useMemo(() => JSON.stringify(filters ?? {}), [filters]);
 
@@ -61,5 +67,8 @@ export function useMonitoringAnalyticsClients({
     fetcher: monitoringAnalyticsApi.getAnalyticsClients,
     enabled,
     allowWhenDisabled,
+    paused,
+    keepPreviousData,
+    securityScopeKey,
   });
 }

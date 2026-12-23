@@ -1,18 +1,22 @@
-import { useState, type CSSProperties } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { Select, type SelectOption } from '@/components/ui/Select';
 import { IconEye } from '@/components/ui/icons';
 import type {
   AnalyticsClientCategoryRow,
   AnalyticsClientsResponse,
 } from '@/services/api/usageService';
-import { UNAVAILABLE_COST_DISPLAY, formatCompactNumber, formatUsd } from '@/utils/usage';
-import type { CubeEntityRankings, CubeEntityRow } from '../model/cubePivot';
+import { UNAVAILABLE_COST_DISPLAY, formatCompactNumber } from '@/utils/usage';
+import {
+  formatUsageUsd,
+  type CubeEntityRankings,
+  type CubeEntityRow,
+} from '../model/cubePivot';
 import type { UsageInsightsFocusHint } from '../model/types';
 import { ClientAttributionCard } from './ClientAttributionCard';
 import styles from '../UsageAnalyticsPage.module.scss';
-
 export interface EntityRankingGridProps {
   rankings: CubeEntityRankings;
   clientsData: AnalyticsClientsResponse | null;
@@ -35,7 +39,13 @@ export interface EntityRankingGridProps {
 }
 
 const RANK_PREVIEW_LIMIT = 8;
+type RankSortMode = 'metric' | 'requests' | 'failures';
 
+const getSuccessRateClass = (rate: number): string => {
+  if (rate < 0.8) return styles.rateDanger;
+  if (rate < 0.95) return styles.rateWarning;
+  return styles.rateGood;
+};
 interface DimensionRankCardProps {
   title: string;
   subtitle: string;
@@ -63,10 +73,49 @@ function DimensionRankCard({
 }: DimensionRankCardProps) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
+  const [sortMode, setSortMode] = useState<RankSortMode>('metric');
 
-  const visibleRows = expanded ? rows : rows.slice(0, RANK_PREVIEW_LIMIT);
-  const canExpand = rows.length > RANK_PREVIEW_LIMIT;
+  const sortOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: 'metric', label: t('usage_analytics.rank_sort_metric') },
+      { value: 'requests', label: t('usage_analytics.rank_sort_requests') },
+      { value: 'failures', label: t('usage_analytics.rank_sort_failures') },
+    ],
+    [t]
+  );
 
+  const sortedRows = useMemo(() => {
+    if (sortMode === 'metric') return rows;
+    const copy = [...rows];
+    if (sortMode === 'requests') {
+      copy.sort(
+        (a, b) =>
+          b.calls - a.calls ||
+          b.costUsdRaw - a.costUsdRaw ||
+          b.totalTokens - a.totalTokens ||
+          a.label.localeCompare(b.label)
+      );
+      return copy;
+    }
+    copy.sort(
+      (a, b) =>
+        a.successRate - b.successRate ||
+        b.failedCalls - a.failedCalls ||
+        b.calls - a.calls ||
+        a.label.localeCompare(b.label)
+    );
+    return copy;
+  }, [rows, sortMode]);
+
+  const visibleRows = expanded ? sortedRows : sortedRows.slice(0, RANK_PREVIEW_LIMIT);
+  const canExpand = sortedRows.length > RANK_PREVIEW_LIMIT;
+
+  const resolveEntityLabel = (row: CubeEntityRow): string => {
+    if (dimension === 'credential' && (row.rawKey === '' || row.label === 'Unknown')) {
+      return t('usage_analytics.unknown_credential');
+    }
+    return row.label;
+  };
   const isRowSelected = (row: CubeEntityRow): boolean => {
     if (!row.filterValue) return false;
     if (dimension === 'provider') {
@@ -77,7 +126,7 @@ function DimensionRankCard({
 
   return (
     <section
-      className={[styles.panelCard, isFocused ? styles.panelCardFocused : '']
+      className={[styles.panelCard, styles.rankCard, isFocused ? styles.panelCardFocused : '']
         .filter(Boolean)
         .join(' ')}
       data-testid={`ranking-card-${dimension}`}
@@ -88,18 +137,28 @@ function DimensionRankCard({
           <h3 className={styles.panelTitle}>{title}</h3>
           <p className={styles.panelSubtitle}>{subtitle}</p>
         </div>
-        {canExpand ? (
-          <Button
-            type="button"
-            variant="ghost"
+        <div className={styles.rankCardControls}>
+          <Select
             size="sm"
-            onClick={() => setExpanded((prev) => !prev)}
-          >
-            {expanded
-              ? t('usage_analytics.show_top_n', { count: RANK_PREVIEW_LIMIT })
-              : t('usage_analytics.show_all_count', { count: rows.length })}
-          </Button>
-        ) : null}
+            value={sortMode}
+            options={sortOptions}
+            onChange={(value) => setSortMode(value as RankSortMode)}
+            ariaLabel={title}
+            triggerClassName={styles.rankSortTrigger}
+          />
+          {canExpand ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => setExpanded((prev) => !prev)}
+            >
+              {expanded
+                ? t('usage_analytics.show_top_n', { count: RANK_PREVIEW_LIMIT })
+                : t('usage_analytics.show_all_count', { count: sortedRows.length })}
+            </Button>
+          ) : null}
+        </div>
       </div>
 
       {visibleRows.length === 0 ? (
@@ -109,69 +168,86 @@ function DimensionRankCard({
           description={t('usage_analytics.empty_description')}
         />
       ) : (
-        <ul className={styles.rankList}>
-          {visibleRows.map((row) => {
-            const isSelected = isRowSelected(row);
-            const shareRatio = Math.min(1, Math.max(0, row.share));
-            const costText =
-              pricingUnavailable || row.costUsd === null
-                ? UNAVAILABLE_COST_DISPLAY
-                : formatUsd(row.costUsd);
+        <>
+          <div className={styles.rankColumnHeader} aria-hidden="true">
+            <span className={styles.rankColumnHeaderName}>
+              {t(`usage_analytics.dimension_${dimension}`)}
+            </span>
+            <span className={styles.rankColumnHeaderStats}>
+              <span>{t('usage_analytics.col_cost')}</span>
+              <span>{t('usage_analytics.col_requests')}</span>
+              <span>{t('usage_analytics.rank_col_success')}</span>
+              <span>{t('usage_analytics.rank_col_share')}</span>
+            </span>
+            <span className={styles.rankColumnHeaderAction} />
+          </div>
+          <ul className={styles.rankList}>
+            {visibleRows.map((row) => {
+              const isSelected = isRowSelected(row);
+              const shareRatio = Math.min(1, Math.max(0, row.share));
+              const displayLabel = resolveEntityLabel(row);
+              const costText =
+                pricingUnavailable || row.costUsd === null
+                  ? UNAVAILABLE_COST_DISPLAY
+                  : formatUsageUsd(row.costUsd);
 
-            return (
-              <li key={row.id} className={styles.rankItemWrap}>
-                <button
-                  type="button"
-                  className={[
-                    styles.rankRowButton,
-                    isSelected ? styles.rankRowActive : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ')}
-                  aria-pressed={isSelected}
-                  disabled={!row.filterValue}
-                  data-testid={`rank-row-${dimension}-${row.id}`}
-                  onClick={() => {
-                    if (row.filterValue) onToggle(row.filterValue);
-                  }}
-                >
-                  <div className={styles.rankRowTop}>
-                    <span className={styles.rankRowName} title={row.label}>
-                      {row.label}
-                    </span>
-                    <span className={styles.rankRowStats}>
-                      <strong>{costText}</strong>
-                      <span>{formatCompactNumber(row.calls)}</span>
-                      <span>{(row.successRate * 100).toFixed(1)}%</span>
-                      <span>{(row.share * 100).toFixed(1)}%</span>
-                    </span>
-                  </div>
-                  <div className={styles.rankBarTrack} aria-hidden="true">
-                    <div
-                      className={styles.rankBarFill}
-                      style={
-                        {
-                          '--rank-color': accentColorVar,
-                          '--rank-share': shareRatio,
-                        } as CSSProperties
-                      }
-                    />
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  className={styles.rankInspectButton}
-                  aria-label={t('usage_analytics.inspect_entity_aria', { name: row.label })}
-                  title={t('usage_analytics.inspect_entity')}
-                  data-testid={`inspect-${dimension}-${row.id}`}
-                  onClick={() => onInspect(row)}
-                >
-                  <IconEye size={14} />
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+              return (
+                <li key={row.id} className={styles.rankItemWrap}>
+                  <button
+                    type="button"
+                    className={[
+                      styles.rankRowButton,
+                      isSelected ? styles.rankRowActive : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                    aria-pressed={isSelected}
+                    disabled={!row.filterValue}
+                    data-testid={`rank-row-${dimension}-${row.id}`}
+                    onClick={() => {
+                      if (row.filterValue) onToggle(row.filterValue);
+                    }}
+                  >
+                    <div className={styles.rankRowTop}>
+                      <span className={styles.rankRowName} title={displayLabel}>
+                        {displayLabel}
+                      </span>
+                      <span className={styles.rankRowStats}>
+                        <strong>{costText}</strong>
+                        <span>{formatCompactNumber(row.calls)}</span>
+                        <span className={getSuccessRateClass(row.successRate)}>
+                          {(row.successRate * 100).toFixed(1)}%
+                        </span>
+                        <span>{(row.share * 100).toFixed(1)}%</span>
+                      </span>
+                    </div>
+                    <div className={styles.rankBarTrack} aria-hidden="true">
+                      <div
+                        className={styles.rankBarFill}
+                        style={
+                          {
+                            '--rank-color': accentColorVar,
+                            '--rank-share': shareRatio,
+                          } as CSSProperties
+                        }
+                      />
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.rankInspectButton}
+                    aria-label={t('usage_analytics.inspect_entity_aria', { name: displayLabel })}
+                    title={t('usage_analytics.inspect_entity')}
+                    data-testid={`inspect-${dimension}-${row.id}`}
+                    onClick={() => onInspect(row)}
+                  >
+                    <IconEye size={14} />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </>
       )}
     </section>
   );

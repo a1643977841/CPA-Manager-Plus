@@ -172,18 +172,43 @@ function UsageAnalyticsPageInner() {
           />
         ) : null}
 
-        {usage.activeTab === 'insights' ? (
-          <InsightsTab usage={usage} onInspectEntity={setInspectedEntity} />
-        ) : null}
+        <div
+          className={[
+            styles.tabViewport,
+            usage.isTransitioning ? styles.tabViewportTransitioning : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
+          aria-busy={usage.isTransitioning || undefined}
+        >
+          {usage.isTransitioning ? (
+            <div
+              className={styles.transitionProgressOverlay}
+              role="status"
+              aria-live="polite"
+              data-testid="usage-analytics-transitioning-indicator"
+            >
+              <div className={styles.transitionShimmerBar} aria-hidden="true" />
+              <span className={styles.transitionHintPill}>
+                {t('usage_analytics.transitioning_hint')}
+              </span>
+            </div>
+          ) : null}
 
-        {usage.activeTab === 'performance' ? (
-          <PerformanceTab usage={usage} onInspectEntity={setInspectedEntity} />
-        ) : null}
+          <div className={styles.tabViewportContent}>
+            {usage.activeTab === 'insights' ? (
+              <InsightsTab usage={usage} onInspectEntity={setInspectedEntity} />
+            ) : null}
 
-        {usage.activeTab === 'rhythm' ? (
-          <HeatmapTab usage={usage} pricingUnavailable={pricingUnavailable} />
-        ) : null}
+            {usage.activeTab === 'performance' ? (
+              <PerformanceTab usage={usage} onInspectEntity={setInspectedEntity} />
+            ) : null}
 
+            {usage.activeTab === 'rhythm' ? (
+              <HeatmapTab usage={usage} pricingUnavailable={pricingUnavailable} />
+            ) : null}
+          </div>
+        </div>
         <EntityDetailDrawer
           target={inspectedEntity}
           onClose={() => setInspectedEntity(null)}

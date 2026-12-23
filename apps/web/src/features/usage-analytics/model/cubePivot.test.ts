@@ -19,6 +19,8 @@ import {
   computeTrendSeries,
   extractFacetOptions,
   filterCubeRows,
+  formatPartialPricingPercent,
+  formatUsageUsd,
   hasActiveCubeDimensionFilters,
 } from './cubePivot';
 
@@ -687,5 +689,140 @@ describe('cubePivot', () => {
     const unpricedKey = rankings.apiKeys.find((k) => k.id === 'hash_unpriced');
     expect(partialKey?.costPerCall).toBeCloseTo(0.5);
     expect(unpricedKey?.costPerCall).toBeNull();
+  });
+
+  it('zero-fills unmatched comparison offsets for additive metrics while keeping latency gaps null', () => {
+    const cube = sampleCube();
+    const sparseComparison = [
+      {
+        offset_index: 0,
+        bucket_ms: BASE_HOUR_MS - 3 * HOUR_MS,
+        calls: 2,
+        total_tokens: 100,
+        cost_usd: 0.2,
+        avg_latency_ms: 150,
+      },
+      {
+        offset_index: 2,
+        bucket_ms: BASE_HOUR_MS - HOUR_MS,
+        calls: 0,
+        total_tokens: 0,
+        cost_usd: 0,
+        avg_latency_ms: 999,
+      },
+    ];
+    const opts = {
+      granularity: 'hour' as const,
+      windowFromMs: BASE_HOUR_MS,
+      windowToMs: BASE_HOUR_MS + 3 * HOUR_MS,
+      isFiltered: false,
+    };
+
+    expect(
+      computeTrendSeries(cube.rows, cube.dims, 'calls', 'total', 6, sparseComparison, opts)
+        .comparisonValues
+    ).toEqual([2, 0, 0]);
+    expect(
+      computeTrendSeries(cube.rows, cube.dims, 'tokens', 'total', 6, sparseComparison, opts)
+        .comparisonValues
+    ).toEqual([100, 0, 0]);
+    expect(
+      computeTrendSeries(cube.rows, cube.dims, 'cost', 'total', 6, sparseComparison, opts)
+        .comparisonValues
+    ).toEqual([0.2, 0, 0]);
+    expect(
+      computeTrendSeries(cube.rows, cube.dims, 'latency', 'total', 6, sparseComparison, opts)
+        .comparisonValues
+    ).toEqual([150, null, null]);
+  });
+
+  it('floors partial pricing percentages below 100% and formats small USD values accurately', () => {
+    expect(formatPartialPricingPercent(0, 10)).toBe('0%');
+    expect(formatPartialPricingPercent(5, 0)).toBe('0%');
+    expect(formatPartialPricingPercent(10, 10)).toBe('100%');
+    expect(formatPartialPricingPercent(9997, 10000)).toBe('99.9%');
+    expect(formatPartialPricingPercent(99999, 100000)).toBe('99.9%');
+    expect(formatPartialPricingPercent(60, 100)).toBe('60%');
+    expect(formatPartialPricingPercent(1, 3)).toBe('33.3%');
+
+    expect(formatUsageUsd(null)).toBe('—');
+    expect(formatUsageUsd(undefined)).toBe('—');
+    expect(formatUsageUsd(Number.NaN)).toBe('—');
+    expect(formatUsageUsd(0)).toBe('$0.00');
+    expect(formatUsageUsd(0.004)).toBe('<$0.01');
+    expect(formatUsageUsd(0.01)).toBe('$0.01');
+    expect(formatUsageUsd(1234.56)).toBe('$1,234.56');
+    expect(formatUsageUsd(0.0004, { unitPrice: true })).toBe('$0.0004');
+    expect(formatUsageUsd(0.00005, { unitPrice: true })).toBe('<$0.0001');
+    expect(formatUsageUsd(0.02, { unitPrice: true })).toBe('$0.02');
+  });
+
+  it('computes aligned share percentages and single-unit heatIntensity in key-model composition matrix', () => {
+    const dims = {
+      models: ['m1', 'm2'],
+      providers: ['Codex'],
+      api_keys: ['hash_priced', 'hash_unpriced'],
+      credentials: ['cred-a'],
+    };
+    const rows = [
+      makeRow({
+        modelIdx: 0,
+        apiKeyIdx: 0,
+        calls: 2,
+        totalTokens: 100,
+        costUsd: 76,
+        pricedCalls: 2,
+      }),
+      makeRow({
+        modelIdx: 1,
+        apiKeyIdx: 0,
+        calls: 8,
+        totalTokens: 900,
+        costUsd: 24,
+        pricedCalls: 8,
+      }),
+      makeRow({
+        modelIdx: 0,
+        apiKeyIdx: 1,
+        calls: 36,
+        totalTokens: 100,
+        costUsd: 0,
+        pricedCalls: 0,
+      }),
+      makeRow({
+        modelIdx: 1,
+        apiKeyIdx: 1,
+        calls: 64,
+        totalTokens: 9900,
+        costUsd: 0,
+        pricedCalls: 0,
+      }),
+    ];
+
+    const pricedComp = computeKeyModelComposition(rows, dims, 8, 6);
+    expect(pricedComp.cells.hash_priced.m1).toMatchObject({
+      costSharePct: 76,
+      callsSharePct: 20,
+      displaySharePct: 76,
+      shareOfKey: 0.76,
+      heatIntensity: 1,
+    });
+    expect(pricedComp.cells.hash_priced.m2.heatIntensity).toBeCloseTo(24 / 76);
+    // Unpriced key uses calls share (never token share 1% / 99%).
+    expect(pricedComp.cells.hash_unpriced.m1).toMatchObject({
+      costSharePct: 0,
+      callsSharePct: 36,
+      displaySharePct: 36,
+      shareOfKey: 0.36,
+      heatIntensity: 0,
+    });
+
+    // When pricing is unavailable, heatIntensity switches uniformly to calls across the entire matrix.
+    const callsOnly = computeKeyModelComposition(rows, dims, 8, 6, undefined, 'Other', true);
+    expect(callsOnly.cells.hash_priced.m1.displaySharePct).toBeCloseTo(20);
+    expect(callsOnly.cells.hash_priced.m1.shareOfKey).toBeCloseTo(0.2);
+    expect(callsOnly.cells.hash_unpriced.m2.heatIntensity).toBe(1);
+    expect(callsOnly.cells.hash_unpriced.m1.heatIntensity).toBeCloseTo(36 / 64);
+    expect(callsOnly.cells.hash_priced.m2.heatIntensity).toBeCloseTo(8 / 64);
   });
 });

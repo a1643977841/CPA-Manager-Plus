@@ -25,6 +25,9 @@ export interface UseMonitoringAnalyticsTelemetryParams {
   dataScopeKey?: string;
   enabled?: boolean;
   allowWhenDisabled?: boolean;
+  paused?: boolean;
+  keepPreviousData?: boolean;
+  securityScopeKey?: string;
 }
 
 export type UseMonitoringAnalyticsTelemetryReturn =
@@ -46,6 +49,9 @@ export function useMonitoringAnalyticsTelemetry({
   dataScopeKey,
   enabled = true,
   allowWhenDisabled = false,
+  paused = false,
+  keepPreviousData = false,
+  securityScopeKey,
 }: UseMonitoringAnalyticsTelemetryParams): UseMonitoringAnalyticsTelemetryReturn {
   const filtersKey = useMemo(() => JSON.stringify(filters ?? {}), [filters]);
 
@@ -106,5 +112,8 @@ export function useMonitoringAnalyticsTelemetry({
     fetcher: monitoringAnalyticsApi.getAnalyticsTelemetry,
     enabled,
     allowWhenDisabled,
+    paused,
+    keepPreviousData,
+    securityScopeKey,
   });
 }

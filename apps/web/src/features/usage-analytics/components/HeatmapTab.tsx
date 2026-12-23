@@ -1,5 +1,7 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Button } from '@/components/ui/Button';
+import { IconInfo, IconX } from '@/components/ui/icons';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import { UsageHeatmapChart } from '../charts/UsageHeatmapChart';
 import { heatmapMetricOptions, heatmapScaleOptions } from '../model/displayHelpers';
@@ -19,6 +21,15 @@ export function HeatmapTab({
   pricingUnavailable: boolean;
 }) {
   const { t, i18n } = useTranslation();
+  const [dismissedSparseKey, setDismissedSparseKey] = useState<string | null>(null);
+  const sparseSpanMs = usage.bounds ? usage.bounds.toMs - usage.bounds.fromMs : null;
+  const sparseNoticeKey = usage.bounds
+    ? `${usage.filters.timeRange}:${usage.bounds.fromMs}:${usage.bounds.toMs}`
+    : null;
+  const showSparseRangeHint =
+    sparseSpanMs !== null &&
+    sparseSpanMs < 6.5 * 24 * 60 * 60 * 1000 &&
+    dismissedSparseKey !== sparseNoticeKey;
 
   const heatmapSummaryCards = useMemo(
     () =>
@@ -104,6 +115,33 @@ export function HeatmapTab({
             />
           </div>
         </div>
+        {showSparseRangeHint ? (
+          <div className={styles.heatmapSparseNotice} data-testid="heatmap-sparse-range-notice">
+            <div className={styles.heatmapSparseNoticeLead}>
+              <IconInfo size={14} aria-hidden="true" />
+              <span>{t('usage_analytics.heatmap_sparse_range_hint')}</span>
+            </div>
+            <div className={styles.heatmapSparseNoticeActions}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                data-testid="heatmap-switch-month-btn"
+                onClick={() => usage.setFilters({ timeRange: 'this_month' })}
+              >
+                {t('usage_analytics.heatmap_switch_to_month')}
+              </Button>
+              <button
+                type="button"
+                className={styles.inlineIconButton}
+                aria-label={t('common.close')}
+                onClick={() => setDismissedSparseKey(sparseNoticeKey)}
+              >
+                <IconX size={14} />
+              </button>
+            </div>
+          </div>
+        ) : null}
         {usage.heatmapFirstStoredMs &&
         usage.bounds &&
         usage.heatmapFirstStoredMs > usage.bounds.fromMs ? (

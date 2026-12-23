@@ -70,6 +70,7 @@ export function InsightsTab({ usage, onInspectEntity }: InsightsTabProps) {
         activeMetric={usage.effectiveMetric}
         onSelectMetric={usage.setMetric}
         compareEnabled={usage.compare}
+        compareMode={usage.cubeCompareMode}
         isFiltered={usage.isCubeDimensionFiltered}
       />
 

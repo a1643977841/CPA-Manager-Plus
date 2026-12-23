@@ -12,7 +12,7 @@ import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import { formatCompactNumber, formatUsd, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
-import type { CubeTrendResult } from '../model/cubePivot';
+import { formatUsageUsd, type CubeTrendResult } from '../model/cubePivot';
 import type { UsageCubeGroupBy, UsageCubeMetricKey } from '../model/types';
 import { CUBE_GROUP_BY_OPTIONS } from '../model/urlState';
 import {
@@ -49,7 +49,7 @@ const formatSeriesMetricValue = (
     return UNAVAILABLE_COST_DISPLAY;
   }
   if (metric === 'cost') {
-    return pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatUsd(value);
+    return pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatUsageUsd(value);
   }
   if (metric === 'latency') {
     return `${Math.round(value)} ms`;
@@ -119,7 +119,8 @@ export function CubeTrendChart({
       return {
         name: seriesItem.label,
         type: 'line',
-        smooth: true,
+        smooth: 0.25,
+        smoothMonotone: 'x',
         showSymbol: trend.buckets.length <= 2,
         symbolSize: 6,
         connectNulls: trend.metric === 'latency',
@@ -154,7 +155,8 @@ export function CubeTrendChart({
       lineSeries.push({
         name: t('usage_analytics.previous_window_baseline'),
         type: 'line',
-        smooth: true,
+        smooth: 0.25,
+        smoothMonotone: 'x',
         showSymbol: false,
         connectNulls: trend.metric === 'latency',
         data: trend.comparisonValues,
@@ -171,7 +173,7 @@ export function CubeTrendChart({
       animationDuration: 260,
       grid: {
         top: showLegend && lineSeries.length > 1 ? 40 : 18,
-        right: 16,
+        right: 28,
         bottom: 24,
         left: 12,
         containLabel: true,

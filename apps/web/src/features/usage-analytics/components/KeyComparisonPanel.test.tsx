@@ -247,9 +247,83 @@ describe('KeyComparisonPanel partial pricing & zero-call behavior', () => {
     ]);
 
     expect(html).toContain('gpt-priced');
-    expect(html).toContain('$1.50');
     expect(html).toContain('gpt-unpriced');
     expect(html).toContain('—');
     expect(html).not.toContain('gpt-zero');
+  });
+
+  it('formats tiny positive costs cleanly and toggles Key × Model chart between absolute and 100% share', () => {
+    const tinyRows: CubeEntityRow[] = [
+      {
+        ...sampleRows[0],
+        costUsd: 0.004,
+        costUsdRaw: 0.004,
+        costPerCall: 0.0004,
+      },
+    ];
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <KeyComparisonPanel
+          apiKeyRows={tinyRows}
+          composition={createPartialPricingComposition()}
+          activeApiKeyHash="all"
+          activeModel="all"
+          apiKeyKeyword=""
+          onApiKeyKeywordChange={vi.fn()}
+          viewMode="table"
+          onViewModeChange={vi.fn()}
+          pricingUnavailable={false}
+          onToggleApiKey={vi.fn()}
+          onSelectKeyModelPair={vi.fn()}
+          onInspectApiKey={vi.fn()}
+        />
+      );
+    });
+
+    const tableText = getText(renderer.root.findByProps({ 'data-testid': 'key-comparison-table' }));
+    expect(tableText).toContain('<$0.01');
+    expect(tableText).toContain('$0.0004');
+    expect(tableText).toContain('usage_analytics.key_action_inspect');
+    renderer.unmount();
+
+    const twoModelComp = createPartialPricingComposition();
+    twoModelComp.series = [
+      { modelId: 'gpt-priced', label: 'gpt-priced', isOther: false, values: [3] },
+      { modelId: 'gpt-unpriced', label: 'gpt-unpriced', isOther: false, values: [1] },
+      { modelId: 'gpt-zero', label: 'gpt-zero', isOther: false, values: [0] },
+    ];
+    act(() => {
+      renderer = create(
+        <KeyComparisonPanel
+          apiKeyRows={sampleRows}
+          composition={twoModelComp}
+          activeApiKeyHash="all"
+          activeModel="all"
+          apiKeyKeyword=""
+          onApiKeyKeywordChange={vi.fn()}
+          viewMode="chart"
+          onViewModeChange={vi.fn()}
+          pricingUnavailable={false}
+          onToggleApiKey={vi.fn()}
+          onSelectKeyModelPair={vi.fn()}
+          onInspectApiKey={vi.fn()}
+        />
+      );
+    });
+
+    const percentBtn = renderer.root
+      .findAllByType('button')
+      .find((b) => getText(b).includes('usage_analytics.composition_scale_percent'));
+    expect(percentBtn).toBeDefined();
+    act(() => {
+      (percentBtn!.props.onClick as () => void)();
+    });
+
+    const chart = renderer.root.findByType(EChartsView);
+    expect(chart.props.option.grid.right).toBe(36);
+    expect(chart.props.option.xAxis.max).toBe(100);
+    expect(chart.props.option.series[0].data).toEqual([75]);
+    expect(chart.props.option.series[1].data).toEqual([25]);
   });
 });

@@ -29,9 +29,8 @@ import {
   UNAVAILABLE_COST_DISPLAY,
   formatCompactNumber,
   formatDurationMs,
-  formatUsd,
 } from '@/utils/usage';
-import type { CubeEntityRow } from '../model/cubePivot';
+import { formatUsageUsd, type CubeEntityRow } from '../model/cubePivot';
 import {
   applyCredentialDrillFilters,
   buildMonitoringDetailUrl,
@@ -46,7 +45,7 @@ import type {
   UsageTokenAnatomyScope,
 } from '../model/types';
 import { TokenAnatomyStrip } from './TokenAnatomyStrip';
-
+import styles from '../UsageAnalyticsPage.module.scss';
 export type EntityDrawerTarget =
   | { kind: 'cube'; row: CubeEntityRow }
   | {
@@ -193,7 +192,10 @@ export function EntityDetailDrawer({
             iconBoxed
             title={identityTitle}
             titleTrailing={
-              <DrawerStatusPill tone={successRate >= 0.95 ? 'success' : 'warning'} dot>
+              <DrawerStatusPill
+                tone={successRate < 0.8 ? 'danger' : successRate >= 0.95 ? 'success' : 'warning'}
+                dot
+              >
                 {(successRate * 100).toFixed(1)}% {t('usage_analytics.success_short')}
               </DrawerStatusPill>
             }
@@ -237,59 +239,91 @@ export function EntityDetailDrawer({
           <DrawerViewport>
             <DrawerSectionCard title={t('usage_analytics.drawer_kpi_section')}>
               {target.kind === 'cube' ? (
-                <DrawerDefinitionList>
-                  <DrawerDlRow label={t('usage_analytics.col_requests')}>
-                    {formatCompactNumber(target.row.calls)}
-                  </DrawerDlRow>
-                  <DrawerDlRow label={t('usage_analytics.col_tokens')}>
-                    {formatCompactNumber(target.row.totalTokens)}
-                  </DrawerDlRow>
-                  <DrawerDlRow label={t('usage_analytics.col_cost')}>
-                    {pricingUnavailable || target.row.costUsd === null
-                      ? UNAVAILABLE_COST_DISPLAY
-                      : formatUsd(target.row.costUsd)}
-                  </DrawerDlRow>
-                  <DrawerDlRow label={t('usage_analytics.col_cost_per_call')}>
-                    {pricingUnavailable || target.row.costPerCall === null
-                      ? UNAVAILABLE_COST_DISPLAY
-                      : formatUsd(target.row.costPerCall)}
-                  </DrawerDlRow>
-                  <DrawerDlRow label={t('usage_analytics.col_avg_latency')}>
-                    {target.row.avgLatencyMs === null
-                      ? UNAVAILABLE_COST_DISPLAY
-                      : formatDurationMs(target.row.avgLatencyMs)}
-                  </DrawerDlRow>
-                  <DrawerDlRow label={t('usage_analytics.col_avg_ttft')}>
-                    {target.row.avgTtftMs === null
-                      ? UNAVAILABLE_COST_DISPLAY
-                      : formatDurationMs(target.row.avgTtftMs)}
-                  </DrawerDlRow>
-                  <DrawerDlRow label={t('usage_analytics.stream_tps_label')}>
-                    {target.row.avgStreamTps === null
-                      ? UNAVAILABLE_COST_DISPLAY
-                      : `${target.row.avgStreamTps.toFixed(1)} tok/s`}
-                  </DrawerDlRow>
-                  <DrawerDlRow label={t('usage_analytics.col_share')}>
-                    {(target.row.share * 100).toFixed(1)}%
-                  </DrawerDlRow>
-                </DrawerDefinitionList>
+                <div className={styles.drawerKpiGrid} data-testid="drawer-kpi-grid">
+                  {[
+                    {
+                      label: t('usage_analytics.col_requests'),
+                      value: formatCompactNumber(target.row.calls),
+                    },
+                    {
+                      label: t('usage_analytics.col_tokens'),
+                      value: formatCompactNumber(target.row.totalTokens),
+                    },
+                    {
+                      label: t('usage_analytics.col_cost'),
+                      value:
+                        pricingUnavailable || target.row.costUsd === null
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : formatUsageUsd(target.row.costUsd),
+                    },
+                    {
+                      label: t('usage_analytics.col_cost_per_call'),
+                      value:
+                        pricingUnavailable || target.row.costPerCall === null
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : formatUsageUsd(target.row.costPerCall, { unitPrice: true }),
+                    },
+                    {
+                      label: t('usage_analytics.col_avg_latency'),
+                      value:
+                        target.row.avgLatencyMs === null
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : formatDurationMs(target.row.avgLatencyMs),
+                    },
+                    {
+                      label: t('usage_analytics.col_avg_ttft'),
+                      value:
+                        target.row.avgTtftMs === null
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : formatDurationMs(target.row.avgTtftMs),
+                    },
+                    {
+                      label: t('usage_analytics.stream_tps_label'),
+                      value:
+                        target.row.avgStreamTps === null
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : `${target.row.avgStreamTps.toFixed(1)} tok/s`,
+                    },
+                    {
+                      label: t('usage_analytics.col_share'),
+                      value: `${(target.row.share * 100).toFixed(1)}%`,
+                    },
+                  ].map((item) => (
+                    <div key={item.label} className={styles.drawerKpiCard}>
+                      <span className={styles.drawerKpiLabel}>{item.label}</span>
+                      <strong className={styles.drawerKpiValue}>{item.value}</strong>
+                    </div>
+                  ))}
+                </div>
               ) : (
-                <DrawerDefinitionList>
-                  <DrawerDlRow label={t('usage_analytics.col_requests')}>
-                    {formatCompactNumber(target.row.calls)}
-                  </DrawerDlRow>
-                  <DrawerDlRow label={t('usage_analytics.col_tokens')}>
-                    {formatCompactNumber(target.row.total_tokens)}
-                  </DrawerDlRow>
-                  <DrawerDlRow label={t('usage_analytics.col_avg_latency')}>
-                    {target.row.avg_latency_ms === null
-                      ? UNAVAILABLE_COST_DISPLAY
-                      : formatDurationMs(target.row.avg_latency_ms)}
-                  </DrawerDlRow>
-                  <DrawerDlRow label={t('usage_analytics.col_share')}>
-                    {(target.row.share_pct ?? 0).toFixed(1)}%
-                  </DrawerDlRow>
-                </DrawerDefinitionList>
+                <div className={styles.drawerKpiGrid} data-testid="drawer-kpi-grid">
+                  {[
+                    {
+                      label: t('usage_analytics.col_requests'),
+                      value: formatCompactNumber(target.row.calls),
+                    },
+                    {
+                      label: t('usage_analytics.col_tokens'),
+                      value: formatCompactNumber(target.row.total_tokens),
+                    },
+                    {
+                      label: t('usage_analytics.col_avg_latency'),
+                      value:
+                        target.row.avg_latency_ms === null
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : formatDurationMs(target.row.avg_latency_ms),
+                    },
+                    {
+                      label: t('usage_analytics.col_share'),
+                      value: `${(target.row.share_pct ?? 0).toFixed(1)}%`,
+                    },
+                  ].map((item) => (
+                    <div key={item.label} className={styles.drawerKpiCard}>
+                      <span className={styles.drawerKpiLabel}>{item.label}</span>
+                      <strong className={styles.drawerKpiValue}>{item.value}</strong>
+                    </div>
+                  ))}
+                </div>
               )}
             </DrawerSectionCard>
 
@@ -304,62 +338,82 @@ export function EntityDetailDrawer({
 
             {target.kind === 'cube' && target.row.relatedBreakdown.length > 0 ? (
               <DrawerSectionCard title={t('usage_analytics.drawer_related_section')}>
-                <DrawerDefinitionList>
-                  {target.row.relatedBreakdown.map((rel) => (
-                    <DrawerDlRow key={rel.id} label={rel.label}>
-                      {formatCompactNumber(rel.calls)} {t('usage_analytics.requests_unit')} ·{' '}
-                      {(rel.share * 100).toFixed(1)}%
-                      {!pricingUnavailable && rel.costUsd !== null
-                        ? ` · ${formatUsd(rel.costUsd)}`
-                        : ''}
-                    </DrawerDlRow>
-                  ))}
-                </DrawerDefinitionList>
+                <ul className={styles.drawerRelatedList} data-testid="drawer-related-list">
+                  {target.row.relatedBreakdown.map((rel) => {
+                    const sharePct = Math.min(100, Math.max(0, rel.share * 100));
+                    return (
+                      <li key={rel.id} className={styles.drawerRelatedItem}>
+                        <div className={styles.drawerRelatedRowTop}>
+                          <span className={styles.drawerRelatedLabel} title={rel.label}>
+                            {rel.label}
+                          </span>
+                          <span className={styles.drawerRelatedValue}>
+                            {formatCompactNumber(rel.calls)} {t('usage_analytics.requests_unit')} ·{' '}
+                            {sharePct.toFixed(1)}%
+                            {!pricingUnavailable && rel.costUsd !== null
+                              ? ` · ${formatUsageUsd(rel.costUsd)}`
+                              : ''}
+                          </span>
+                        </div>
+                        <div className={styles.drawerRelatedTrack} aria-hidden="true">
+                          <div
+                            className={styles.drawerRelatedFill}
+                            style={{ width: sharePct > 0 ? `${Math.max(1.5, sharePct)}%` : '0%' }}
+                          />
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
               </DrawerSectionCard>
             ) : null}
 
-            <DrawerSectionCard title={t('usage_analytics.drawer_identity_section')}>
-              <DrawerDefinitionList>
-                {target.kind === 'cube' ? (
-                  <>
-                    {target.row.dimension === 'apiKey' ? (
-                      <DrawerDlRow label={t('usage_analytics.api_key_hash_masked')} mono>
-                        {maskApiKeyHash(target.row.rawKey)}
+            {target.kind === 'client' ||
+            target.row.dimension === 'apiKey' ||
+            Boolean(target.row.provider || target.row.account || target.row.authFile) ? (
+              <DrawerSectionCard title={t('usage_analytics.drawer_identity_section')}>
+                <DrawerDefinitionList>
+                  {target.kind === 'cube' ? (
+                    <>
+                      {target.row.dimension === 'apiKey' ? (
+                        <DrawerDlRow label={t('usage_analytics.api_key_hash_masked')} mono>
+                          {maskApiKeyHash(target.row.rawKey)}
+                        </DrawerDlRow>
+                      ) : null}
+                      {target.row.provider ? (
+                        <DrawerDlRow label={t('usage_analytics.filter_provider')}>
+                          {target.row.provider}
+                        </DrawerDlRow>
+                      ) : null}
+                      {target.row.account ? (
+                        <DrawerDlRow label={t('usage_analytics.account_label')}>
+                          {target.row.account}
+                        </DrawerDlRow>
+                      ) : null}
+                      {target.row.authFile ? (
+                        <DrawerDlRow label={t('usage_analytics.filter_auth_file')} mono>
+                          {target.row.authFile}
+                        </DrawerDlRow>
+                      ) : null}
+                    </>
+                  ) : (
+                    <>
+                      <DrawerDlRow label={t('usage_analytics.filter_client_category')}>
+                        {target.row.category}
                       </DrawerDlRow>
-                    ) : null}
-                    {target.row.provider ? (
-                      <DrawerDlRow label={t('usage_analytics.filter_provider')}>
-                        {target.row.provider}
-                      </DrawerDlRow>
-                    ) : null}
-                    {target.row.account ? (
-                      <DrawerDlRow label={t('usage_analytics.account_label')}>
-                        {target.row.account}
-                      </DrawerDlRow>
-                    ) : null}
-                    {target.row.authFile ? (
-                      <DrawerDlRow label={t('usage_analytics.filter_auth_file')} mono>
-                        {target.row.authFile}
-                      </DrawerDlRow>
-                    ) : null}
-                  </>
-                ) : (
-                  <>
-                    <DrawerDlRow label={t('usage_analytics.filter_client_category')}>
-                      {target.row.category}
-                    </DrawerDlRow>
-                    {target.coverage ? (
-                      <DrawerDlRow label={t('usage_analytics.client_coverage_label')}>
-                        {t('usage_analytics.client_coverage_caption', {
-                          retained: formatCompactNumber(target.coverage.retained_requests),
-                          fact: formatCompactNumber(target.coverage.fact_requests),
-                        })}
-                      </DrawerDlRow>
-                    ) : null}
-                  </>
-                )}
-              </DrawerDefinitionList>
-            </DrawerSectionCard>
+                      {target.coverage ? (
+                        <DrawerDlRow label={t('usage_analytics.client_coverage_label')}>
+                          {t('usage_analytics.client_coverage_caption', {
+                            retained: formatCompactNumber(target.coverage.retained_requests),
+                            fact: formatCompactNumber(target.coverage.fact_requests),
+                          })}
+                        </DrawerDlRow>
+                      ) : null}
+                    </>
+                  )}
+                </DrawerDefinitionList>
+              </DrawerSectionCard>
+            ) : null}
           </DrawerViewport>
         </DrawerBodyShell>
       ) : null}

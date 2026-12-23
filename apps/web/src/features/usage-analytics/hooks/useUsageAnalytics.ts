@@ -11,6 +11,7 @@ import type { RequestMonitoringUnavailableReason } from '@/hooks/useRequestMonit
 import { useDebounce } from '@/hooks/useDebounce';
 import type {
   AnalyticsClientsResponse,
+  AnalyticsCubeCompareMode,
   AnalyticsCubeResponse,
   AnalyticsTelemetryDimension,
   AnalyticsTelemetryResponse,
@@ -159,6 +160,7 @@ export interface UseUsageAnalyticsReturn {
   resolvedGranularity: UsageAnalyticsResolvedGranularity;
   browserTimeZone: string;
   loading: boolean;
+  isTransitioning: boolean;
   clientsLoading: boolean;
   telemetryLoading: boolean;
   apiKeyResolutionFailed: boolean;
@@ -178,6 +180,7 @@ export interface UseUsageAnalyticsReturn {
   isCubeFiltered: boolean;
   isCubeDimensionFiltered: boolean;
   cube: AnalyticsCubeResponse | null;
+  cubeCompareMode: AnalyticsCubeCompareMode;
   cubeSource: 'cube' | 'raw' | null;
   cubeCoarsened: boolean;
   cubeResolvedGranularity: 'hour' | 'day' | 'week';
@@ -584,7 +587,17 @@ export function useUsageAnalytics(
   );
   const canFetchAnalytics =
     !awaitingApiKeyIdResolution && !apiKeyResolutionFailed && !isSentinelBlocked && bounds !== null;
-  const isCubeTabActive = activeTabState === 'insights' || activeTabState === 'performance';
+  const analyticsSecurityScopeKey = JSON.stringify([
+    filters.apiKeyId ?? '',
+    filters.apiKeyHash,
+    filters.apiKeyHashes ?? [],
+  ]);
+  const requestedCubeCompareMode: AnalyticsCubeCompareMode | undefined =
+    filters.timeRange === 'today'
+      ? 'same_time_previous_day'
+      : filters.timeRange === 'this_week'
+        ? 'same_time_previous_week'
+        : undefined;
 
   const cubeScopeKey = useMemo(
     () =>
@@ -592,21 +605,32 @@ export function useUsageAnalytics(
         endpoint: 'cube',
         presentationRangeScopeKey,
         granularity: filters.granularity,
+        compareMode: requestedCubeCompareMode ?? 'previous_span',
         timezone: browserTimeZone,
         filters: cubeServerFilters,
       }),
-    [browserTimeZone, cubeServerFilters, filters.granularity, presentationRangeScopeKey]
+    [
+      browserTimeZone,
+      cubeServerFilters,
+      filters.granularity,
+      presentationRangeScopeKey,
+      requestedCubeCompareMode,
+    ]
   );
 
   const cubeQuery = useMonitoringAnalyticsCube({
-    fromMs: canFetchAnalytics && isCubeTabActive ? bounds?.fromMs : undefined,
-    toMs: canFetchAnalytics && isCubeTabActive ? bounds?.toMs : undefined,
+    fromMs: canFetchAnalytics ? bounds?.fromMs : undefined,
+    toMs: canFetchAnalytics ? bounds?.toMs : undefined,
     timezone: browserTimeZone,
     granularity: filters.granularity,
+    compareMode: requestedCubeCompareMode,
     includeComparison: true,
     filters: cubeServerFilters,
     dataScopeKey: cubeScopeKey,
-    enabled: canFetchAnalytics && isCubeTabActive,
+    enabled: canFetchAnalytics,
+    paused: activeTabState !== 'insights',
+    keepPreviousData: true,
+    securityScopeKey: analyticsSecurityScopeKey,
     allowWhenDisabled: true,
   });
 
@@ -621,11 +645,14 @@ export function useUsageAnalytics(
   );
 
   const clientsQuery = useMonitoringAnalyticsClients({
-    fromMs: canFetchAnalytics && activeTabState === 'insights' ? bounds?.fromMs : undefined,
-    toMs: canFetchAnalytics && activeTabState === 'insights' ? bounds?.toMs : undefined,
+    fromMs: canFetchAnalytics ? bounds?.fromMs : undefined,
+    toMs: canFetchAnalytics ? bounds?.toMs : undefined,
     filters: clientsServerFilters,
     dataScopeKey: clientsScopeKey,
-    enabled: canFetchAnalytics && activeTabState === 'insights',
+    enabled: canFetchAnalytics,
+    paused: activeTabState !== 'insights',
+    keepPreviousData: true,
+    securityScopeKey: analyticsSecurityScopeKey,
     allowWhenDisabled: true,
   });
 
@@ -653,8 +680,8 @@ export function useUsageAnalytics(
   );
 
   const telemetryQuery = useMonitoringAnalyticsTelemetry({
-    fromMs: canFetchAnalytics && activeTabState === 'performance' ? bounds?.fromMs : undefined,
-    toMs: canFetchAnalytics && activeTabState === 'performance' ? bounds?.toMs : undefined,
+    fromMs: canFetchAnalytics ? bounds?.fromMs : undefined,
+    toMs: canFetchAnalytics ? bounds?.toMs : undefined,
     timezone: browserTimeZone,
     granularity: filters.granularity,
     tpsMode: displayState.tpsMode,
@@ -662,10 +689,12 @@ export function useUsageAnalytics(
     searchQuery: debouncedSearchQuery,
     filters: telemetryServerFilters,
     dataScopeKey: telemetryScopeKey,
-    enabled: canFetchAnalytics && activeTabState === 'performance',
+    enabled: canFetchAnalytics,
+    paused: activeTabState !== 'performance',
+    keepPreviousData: true,
+    securityScopeKey: analyticsSecurityScopeKey,
     allowWhenDisabled: true,
   });
-
   const heatmapRangeContext = useMemo(
     () => buildUsageHeatmapRangeContext(bounds, language || 'en-US', browserTimeZone),
     [bounds, browserTimeZone, language]
@@ -756,11 +785,13 @@ export function useUsageAnalytics(
     allowWhenDisabled: true,
   });
 
-  const cubeData = !canFetchAnalytics || cubeQuery.dataStale ? null : cubeQuery.data;
-  const clientsData: AnalyticsClientsResponse | null =
-    !canFetchAnalytics || clientsQuery.dataStale ? null : clientsQuery.data;
-  const telemetryData: AnalyticsTelemetryResponse | null =
-    !canFetchAnalytics || telemetryQuery.dataStale ? null : telemetryQuery.data;
+  const cubeData = !canFetchAnalytics ? null : cubeQuery.data;
+  const clientsData: AnalyticsClientsResponse | null = !canFetchAnalytics
+    ? null
+    : clientsQuery.data;
+  const telemetryData: AnalyticsTelemetryResponse | null = !canFetchAnalytics
+    ? null
+    : telemetryQuery.data;
 
   const activeCubeFilters = useMemo<CubeInteractiveFilters>(
     () => ({
@@ -821,7 +852,9 @@ export function useUsageAnalytics(
     [cubeData?.comparison, cubeData?.pricing, filteredCubeRows, isCubeDimensionFiltered]
   );
 
+  const cubeSettled = Boolean(cubeData && !cubeQuery.loading && !cubeQuery.dataStale);
   const effectiveMetric: UsageCubeMetricKey =
+    cubeSettled &&
     (headlineMetrics.pricingUnavailable || headlineMetrics.pricedCalls === 0) &&
     displayState.metric === 'cost'
       ? 'tokens'
@@ -1162,13 +1195,11 @@ export function useUsageAnalytics(
     setNowMs(Date.now());
     void loadApiKeyAliases();
     void loadMonitoringMeta();
-    if (isCubeTabActive) {
+    if (activeTabState === 'insights') {
       void cubeQuery.refresh({ force: true });
-      if (activeTabState === 'insights') {
-        void clientsQuery.refresh({ force: true });
-      } else if (activeTabState === 'performance') {
-        void telemetryQuery.refresh({ force: true });
-      }
+      void clientsQuery.refresh({ force: true });
+    } else if (activeTabState === 'performance') {
+      void telemetryQuery.refresh({ force: true });
     } else if (activeTabState === 'rhythm') {
       void heatmapQuery.refresh({ force: true });
       if (selectedHeatmapDate) {
@@ -1181,18 +1212,36 @@ export function useUsageAnalytics(
     cubeQuery,
     heatmapDateQuery,
     heatmapQuery,
-    isCubeTabActive,
     loadApiKeyAliases,
     loadMonitoringMeta,
     selectedHeatmapDate,
     telemetryQuery,
   ]);
 
-  const activeQuery = activeTabState === 'rhythm' ? heatmapQuery : cubeQuery;
+  const activeQuery =
+    activeTabState === 'rhythm'
+      ? heatmapQuery
+      : activeTabState === 'performance'
+        ? telemetryQuery
+        : cubeQuery;
+  const isTransitioning =
+    activeTabState === 'insights'
+      ? cubeQuery.isTransitioning
+      : activeTabState === 'performance'
+        ? telemetryQuery.isTransitioning
+        : false;
+  const cubeCompareMode: AnalyticsCubeCompareMode =
+    cubeData?.comparison?.compare_mode ?? 'previous_span';
   const activeCoverage =
     activeTabState === 'rhythm'
       ? (heatmapResponseData?.coverage ?? null)
-      : (cubeData?.coverage ?? telemetryData?.coverage.analytics_coverage ?? null);
+      : activeTabState === 'performance'
+        ? (telemetryData?.coverage.analytics_coverage ??
+          (!cubeQuery.dataStale ? cubeData?.coverage : null) ??
+          null)
+        : (cubeData?.coverage ??
+            (!telemetryQuery.dataStale ? telemetryData?.coverage.analytics_coverage : null) ??
+            null);
   const pricingUnavailable =
     activeTabState === 'rhythm'
       ? heatmapPricingUnavailable
@@ -1242,10 +1291,16 @@ export function useUsageAnalytics(
       activeTabState === 'performance'
         ? cubeQuery.loading || telemetryQuery.loading
         : activeQuery.loading,
+    isTransitioning,
     clientsLoading: clientsQuery.loading,
     telemetryLoading: telemetryQuery.loading,
     apiKeyResolutionFailed,
-    error: activeQuery.error || monitoringMetaError,
+    error:
+      (activeTabState === 'rhythm'
+        ? heatmapQuery.error
+        : activeTabState === 'insights'
+          ? cubeQuery.error
+          : '') || monitoringMetaError,
     clientsError: clientsQuery.error,
     telemetryError: telemetryQuery.error,
     enabled: activeQuery.enabled,
@@ -1267,6 +1322,7 @@ export function useUsageAnalytics(
     isCubeFiltered,
     isCubeDimensionFiltered,
     cube: cubeData,
+    cubeCompareMode,
     cubeSource: cubeData?.source ?? null,
     cubeCoarsened: Boolean(cubeData?.window.coarsened),
     cubeResolvedGranularity: cubeData?.window.granularity ?? resolvedGranularity,

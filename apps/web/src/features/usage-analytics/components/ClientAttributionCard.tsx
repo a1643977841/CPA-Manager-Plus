@@ -71,11 +71,19 @@ export function ClientAttributionCard({
           {categories.map((row) => {
             const isSelected = activeCategory === row.category;
             const shareRatio = Math.min(1, Math.max(0, (row.share_pct ?? 0) / 100));
-            // Privacy invariant: raw_prefixes appear ONLY inside hover title tooltip, never in URLs, CSV, or visible DOM text.
-            const hoverPrefixes =
-              Array.isArray(row.raw_prefixes) && row.raw_prefixes.length > 0
-                ? row.raw_prefixes.join(', ')
-                : undefined;
+            const rawPrefixes = Array.isArray(row.raw_prefixes)
+              ? row.raw_prefixes.filter((prefix) => Boolean(prefix && prefix.trim()))
+              : [];
+            const topPrefixes = rawPrefixes.slice(0, 3);
+            // Redacted client prefixes are displayed inline (top 3) and in tooltip; never included in URLs or CSV exports.
+            const hoverPrefixes = rawPrefixes.length > 0 ? rawPrefixes.join(', ') : undefined;
+            const successRatePct = row.success_rate ?? 0;
+            const successRateClass =
+              successRatePct < 80
+                ? styles.rateDanger
+                : successRatePct < 95
+                  ? styles.rateWarning
+                  : styles.rateGood;
 
             return (
               <li key={row.category} className={styles.rankItemWrap}>
@@ -101,7 +109,7 @@ export function ClientAttributionCard({
                     <span className={styles.rankRowStats}>
                       <strong>{formatCompactNumber(row.calls)}</strong>
                       <span>{(row.share_pct ?? 0).toFixed(1)}%</span>
-                      <span>{(row.success_rate ?? 0).toFixed(1)}%</span>
+                      <span className={successRateClass}>{successRatePct.toFixed(1)}%</span>
                       <span>
                         {row.avg_latency_ms === null
                           ? UNAVAILABLE_COST_DISPLAY
@@ -120,6 +128,19 @@ export function ClientAttributionCard({
                       }
                     />
                   </div>
+                  {topPrefixes.length > 0 ? (
+                    <div
+                      className={styles.clientPrefixList}
+                      aria-label={t('usage_analytics.client_top_prefixes_label')}
+                      data-testid={`client-prefixes-${row.category}`}
+                    >
+                      {topPrefixes.map((prefix) => (
+                        <span key={prefix} className={styles.clientPrefixPill}>
+                          {prefix}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
                 </button>
                 <button
                   type="button"

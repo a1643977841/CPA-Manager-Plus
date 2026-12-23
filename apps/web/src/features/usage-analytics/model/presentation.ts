@@ -594,7 +594,7 @@ export const buildUsageHeatmapSummaryCards = ({
     accent: 'red',
     icon: 'failure',
     label: t('usage_analytics.failure_rate'),
-    meta: t('usage_analytics.metric_failure_count'),
+    meta: `${t('usage_analytics.metric_failure_count')} ${formatCompactNumber(summary.failureCount)}`,
     tone: summary.failureCount > 0 ? 'bad' : 'good',
     value: formatPercent(
       summary.requestCount > 0 ? summary.failureCount / summary.requestCount : 0

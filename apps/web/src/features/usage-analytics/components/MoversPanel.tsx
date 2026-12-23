@@ -9,7 +9,7 @@ import { formatCompactNumber, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
 import { resolveCredentialMetadata } from '../model/filters';
 import type { UsageCredentialDisplayContext } from '../model/types';
 import styles from '../UsageAnalyticsPage.module.scss';
-
+import panelStyles from './PerformancePanels.module.scss';
 export interface MoversPanelProps {
   movers: AnalyticsTelemetryResponse['movers'];
   dimension: AnalyticsTelemetryDimension;
@@ -22,8 +22,8 @@ const formatDeltaPercent = (deltaPct: number | null): string => {
   return `${sign}${deltaPct.toFixed(1)}%`;
 };
 
-const formatZScore = (zScore: number): string => {
-  if (!Number.isFinite(zScore)) return 'z = 0.0';
+const formatZScore = (zScore: number | null): string => {
+  if (zScore === null || !Number.isFinite(zScore)) return UNAVAILABLE_COST_DISPLAY;
   const sign = zScore > 0 ? '+' : '';
   return `z = ${sign}${zScore.toFixed(1)}`;
 };
@@ -48,21 +48,27 @@ export function MoversPanel({
         ? resolveCredentialMetadata(mover.key, credentialDisplayContext).label
         : mover.key || UNAVAILABLE_COST_DISPLAY;
 
-    const kindBadge =
-      mover.kind === 'new' ? (
-        <span className="status-pill is-info">{t('usage_analytics.telemetry_mover_new')}</span>
-      ) : mover.kind === 'silent' ? (
-        <span className="status-pill is-warning">{t('usage_analytics.telemetry_mover_silent')}</span>
-      ) : (
-        <span
-          className={[
-            styles.telemetryDeltaBadge,
-            mover.direction === 'riser' ? styles.deltaUp : styles.deltaDown,
-          ].join(' ')}
-        >
-          {formatDeltaPercent(mover.delta_pct)}
-        </span>
-      );
+    const hasZScore = mover.z_score !== null && Number.isFinite(mover.z_score);
+    const isNew = mover.kind === 'new';
+
+    const kindBadge = isNew ? (
+      <span className="status-pill is-info">
+        {t('usage_analytics.telemetry_mover_new_calls', {
+          calls: formatCompactNumber(mover.current_calls),
+        })}
+      </span>
+    ) : mover.kind === 'silent' ? (
+      <span className="status-pill is-warning">{t('usage_analytics.telemetry_mover_silent')}</span>
+    ) : (
+      <span
+        className={[
+          styles.telemetryDeltaBadge,
+          mover.direction === 'riser' ? styles.deltaUp : styles.deltaDown,
+        ].join(' ')}
+      >
+        {formatDeltaPercent(mover.delta_pct)}
+      </span>
+    );
 
     return (
       <li key={`${mover.direction}-${mover.key}-${idx}`} className={styles.telemetryMoverItem}>
@@ -77,9 +83,11 @@ export function MoversPanel({
         </div>
         <div className={styles.telemetryMoverMetrics}>
           {kindBadge}
-          <span className={styles.telemetryZScoreChip} data-testid="mover-z-score">
-            {formatZScore(mover.z_score)}
-          </span>
+          {!isNew && hasZScore ? (
+            <span className={styles.telemetryZScoreChip} data-testid="mover-z-score">
+              {formatZScore(mover.z_score)}
+            </span>
+          ) : null}
         </div>
       </li>
     );
@@ -117,7 +125,7 @@ export function MoversPanel({
           />
         </div>
       ) : (
-        <div className={styles.telemetryMoversGrid}>
+        <div className={`${styles.telemetryMoversGrid} ${panelStyles.moversGridCompact}`}>
           <div className={styles.telemetryMoverColumn} data-testid="movers-risers-column">
             <h4 className={styles.telemetryColumnHeading}>
               {t('usage_analytics.telemetry_movers_risers')}

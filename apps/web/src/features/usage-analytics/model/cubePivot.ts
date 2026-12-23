@@ -5,6 +5,7 @@ import type {
   AnalyticsCubePricing,
   AnalyticsCubeResponse,
 } from '@/services/api/usageService';
+import { UNAVAILABLE_COST_DISPLAY, formatUsd } from '@/utils/usage';
 import {
   DAY_MS,
   formatLocalBucketLabel,
@@ -223,6 +224,10 @@ export interface KeyModelCompositionCell {
   pricedCalls: number;
   avgLatencyMs: number | null;
   shareOfKey: number;
+  costSharePct?: number;
+  callsSharePct?: number;
+  displaySharePct?: number;
+  heatIntensity?: number;
 }
 
 export interface KeyModelCompositionResult {
@@ -321,6 +326,51 @@ const buildEmptyComparisonMetric = (current: number): AnalyticsComparisonMetric 
   delta_pct: null,
   kind: 'unavailable',
 });
+
+export function formatPartialPricingPercent(
+  pricedRequests: number,
+  totalRequests: number
+): string {
+  if (
+    !Number.isFinite(totalRequests) ||
+    !Number.isFinite(pricedRequests) ||
+    totalRequests <= 0 ||
+    pricedRequests <= 0
+  ) {
+    return '0%';
+  }
+  if (pricedRequests >= totalRequests) {
+    return '100%';
+  }
+  const pct = Math.min(99.9, Math.floor((pricedRequests / totalRequests) * 1000) / 10);
+  return pct % 1 === 0 ? `${pct.toFixed(0)}%` : `${pct.toFixed(1)}%`;
+}
+
+export function formatUsageUsd(
+  value: number | null | undefined,
+  options?: { unitPrice?: boolean }
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return UNAVAILABLE_COST_DISPLAY;
+  }
+  if (value === 0) {
+    return '$0.00';
+  }
+  const abs = Math.abs(value);
+  if (options?.unitPrice) {
+    if (abs < 0.0001) {
+      return value < 0 ? '-<$0.0001' : '<$0.0001';
+    }
+    if (abs < 0.01) {
+      return formatUsd(value, 4);
+    }
+    return formatUsd(value, 2);
+  }
+  if (abs < 0.01) {
+    return value < 0 ? '-<$0.01' : '<$0.01';
+  }
+  return formatUsd(value, 2);
+}
 
 export const hasActiveCubeDimensionFilters = (filters: CubeInteractiveFilters): boolean =>
   Boolean(
@@ -974,7 +1024,8 @@ export function computeTrendSeries(
 
   let comparisonValues: Array<number | null> | null = null;
   if (!options.isFiltered && Array.isArray(comparisonSeries) && comparisonSeries.length > 0) {
-    const aligned = new Array<number | null>(buckets.length).fill(null);
+    const isAdditive = metric === 'cost' || metric === 'tokens' || metric === 'calls';
+    const aligned = new Array<number | null>(buckets.length).fill(isAdditive ? 0 : null);
     const byOffset = new Map<number, AnalyticsCubeComparisonSeriesPoint>();
     for (const point of comparisonSeries) {
       byOffset.set(point.offset_index, point);
@@ -985,7 +1036,7 @@ export function computeTrendSeries(
       if (metric === 'cost') aligned[idx] = point.cost_usd;
       else if (metric === 'tokens') aligned[idx] = point.total_tokens;
       else if (metric === 'calls') aligned[idx] = point.calls;
-      else aligned[idx] = point.avg_latency_ms;
+      else aligned[idx] = point.calls > 0 ? point.avg_latency_ms : null;
     }
     comparisonValues = aligned;
   }
@@ -1618,6 +1669,10 @@ export function computeKeyModelComposition(
         pricedCalls: 0,
         avgLatencyMs: null,
         shareOfKey: 0,
+        costSharePct: 0,
+        callsSharePct: 0,
+        displaySharePct: 0,
+        heatIntensity: 0,
       };
       latAcc[modelCol.modelId] = { sum: 0, samples: 0 };
     }
@@ -1637,21 +1692,58 @@ export function computeKeyModelComposition(
       latAcc[targetModelId].samples += pEntry.latencySamples;
     }
 
+    const keyHasPricedSpend = hasCost && keyRow.pricedCalls > 0 && keyRow.totalCostUsdRaw > 0;
     for (const modelCol of models) {
       const cell = rowCells[modelCol.modelId];
       const lat = latAcc[modelCol.modelId];
       cell.successRate = cell.calls > 0 ? (cell.calls - cell.failedCalls) / cell.calls : 0;
       cell.costUsd = !pricingUnavailable && cell.pricedCalls > 0 ? cell.costUsdRaw : null;
       cell.avgLatencyMs = lat && lat.samples > 0 ? lat.sum / lat.samples : null;
-      cell.shareOfKey =
-        keyRow.totalTokens > 0
-          ? cell.totalTokens / keyRow.totalTokens
-          : keyRow.totalCalls > 0
-            ? cell.calls / keyRow.totalCalls
-            : 0;
+      const costShare =
+        keyHasPricedSpend && cell.costUsd !== null
+          ? cell.costUsd / keyRow.totalCostUsdRaw
+          : 0;
+      const callsShare = keyRow.totalCalls > 0 ? cell.calls / keyRow.totalCalls : 0;
+      const displayShare = keyHasPricedSpend ? costShare : callsShare;
+      cell.shareOfKey = displayShare;
+      cell.costSharePct = costShare * 100;
+      cell.callsSharePct = callsShare * 100;
+      cell.displaySharePct = displayShare * 100;
     }
 
     cells[keyRow.keyId] = rowCells;
+  }
+
+  let maxCost = 0;
+  let maxCalls = 0;
+  for (const keyRow of keys) {
+    const rowCells = cells[keyRow.keyId];
+    if (!rowCells) continue;
+    for (const modelCol of models) {
+      const cell = rowCells[modelCol.modelId];
+      if (!cell) continue;
+      if (cell.costUsd !== null && cell.costUsd > maxCost) {
+        maxCost = cell.costUsd;
+      }
+      if (cell.calls > maxCalls) {
+        maxCalls = cell.calls;
+      }
+    }
+  }
+  const heatUsesCost = hasCost && maxCost > 0;
+  for (const keyRow of keys) {
+    const rowCells = cells[keyRow.keyId];
+    if (!rowCells) continue;
+    for (const modelCol of models) {
+      const cell = rowCells[modelCol.modelId];
+      if (!cell) continue;
+      const raw = heatUsesCost
+        ? (cell.costUsd ?? 0) / maxCost
+        : maxCalls > 0
+          ? cell.calls / maxCalls
+          : 0;
+      cell.heatIntensity = Math.min(1, Math.max(0, Number.isFinite(raw) ? raw : 0));
+    }
   }
 
   const series = models.map((modelCol) => ({

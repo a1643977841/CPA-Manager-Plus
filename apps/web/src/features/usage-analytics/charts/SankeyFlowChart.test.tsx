@@ -518,7 +518,13 @@ describe('SankeyFlowChart', () => {
     expect(allGroups[0].props['aria-pressed']).toBeUndefined();
 
     const texts = renderer.root.findAllByType('text').map((el) => getText(el));
-    const truncated = texts.find((text) => text.startsWith('中文测试'));
-    expect(truncated).toBe('中文测试密钥名称…');
+    expect(texts).toContain('usage_analytics.sankey_col_api_key');
+    expect(texts).toContain('usage_analytics.sankey_col_model');
+    expect(texts).toContain('usage_analytics.sankey_col_provider');
+    const truncatedNodeLabel = renderer.root
+      .findAllByType('tspan')
+      .map((el) => getText(el))
+      .find((text) => text.startsWith('中文测试'));
+    expect(truncatedNodeLabel).toBe('中文测试密钥名称超级无敌…');
   });
 });
