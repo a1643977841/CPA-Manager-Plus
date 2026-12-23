@@ -294,6 +294,7 @@ export function MonitoringCenterPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const config = useConfigStore((state) => state.config);
+  const fetchConfig = useConfigStore((state) => state.fetchConfig);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
@@ -797,6 +798,18 @@ export function MonitoringCenterPage() {
     serviceBase: requestMonitoringAvailability.serviceBase,
     managementKey,
   });
+
+  useEffect(() => {
+    if (!isCurrentLayer || connectionStatus !== 'connected' || config !== null) {
+      return;
+    }
+    if (typeof fetchConfig !== 'function') {
+      return;
+    }
+    fetchConfig().catch(() => {
+      // ignore transient config load failure; monitoring data still renders
+    });
+  }, [config, connectionFingerprint, connectionStatus, fetchConfig, isCurrentLayer]);
 
   useLayoutEffect(() => {
     if (accountQuotaContextKeyRef.current === accountQuotaContextKey) return;
@@ -2648,7 +2661,7 @@ export function MonitoringCenterPage() {
             apiKeyOptions={apiKeyOptions}
             statusOptions={statusOptions}
             combinedError={combinedError}
-            usageStatisticsEnabled={Boolean(config?.usageStatisticsEnabled)}
+            usageStatisticsEnabled={config === null ? true : Boolean(config.usageStatisticsEnabled)}
             overallLoading={overallLoading}
             activeDrilldownFilters={[
               ...(drilldownAuthIndex

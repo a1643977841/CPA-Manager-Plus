@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1557,61 +1558,74 @@ func verifyRollbackInstall(ctx context.Context, sourceRoot, targetRoot, bundleDi
 			"the private snapshot of the backup database would be created inside a root this operation never writes, so the retained rows cannot be counted; point TMPDIR at a directory on a separate volume and record the verdict again", err)
 	}
 
-	manifest, digest, err := verifyRecordedBackup(ctx, bundleDir)
+	verified, err := verifyUpgradeBackup(ctx, bundleDir)
 	if err != nil {
 		return newUpgradeError(UpgradeErrorRollbackUnproven,
 			"the recorded backup snapshot cannot be verified read-only, so there is nothing to compare the live volume with", err)
 	}
-	if digest != recorded.BackupManifestSHA256 {
+	if verified.ManifestSHA256 != recorded.BackupManifestSHA256 {
 		return newUpgradeError(UpgradeErrorRollbackIdentityForeign,
 			"the backup snapshot read here is not the one this operation recorded, so it cannot describe the volume being rolled back", nil)
 	}
 
-	bundleDatabasePath := maintenancebundle.BundleLayout(bundleDir).DatabasePath
-	bundleInfo, err := os.Stat(bundleDatabasePath)
-	if err != nil || !bundleInfo.Mode().IsRegular() {
-		return newUpgradeError(UpgradeErrorRollbackUnproven,
-			"the backup snapshot database does not open read-only with a passing quick_check", err)
-	}
-	if bundleInfo.Size() == 0 {
-		if walInfo, walErr := os.Stat(bundleDatabasePath + "-wal"); walErr != nil || !walInfo.Mode().IsRegular() || walInfo.Size() == 0 {
-			return newUpgradeError(UpgradeErrorRollbackUnproven,
-				"the backup snapshot database does not open read-only with a passing quick_check", nil)
-		}
-	}
-
 	scratchBase := strings.TrimSpace(scratchDir)
-	backupSnapshot, err := OpenSnapshot(ctx, bundleDatabasePath, scratchBase)
-	if err != nil {
-		if errors.Is(err, ErrSnapshotFailed) {
-			return newUpgradeError(UpgradeErrorSnapshotFailed,
-				"the private snapshot of the backup database could not be created, so the retained rows cannot be counted", err)
+	var backupRows map[string]int64
+	if verified.IsThin {
+		backupRows = make(map[string]int64, len(rollbackRetainedRows))
+		for _, group := range rollbackRetainedRows {
+			count, ok := verified.ThinManifest.SourceDatabase.RetainedCounts[group.name]
+			if !ok || count < 0 {
+				return newUpgradeError(UpgradeErrorRollbackUnproven,
+					"the thin reference backup does not record valid retained row counts, so the live volume cannot be compared", nil)
+			}
+			backupRows[group.name] = count
 		}
-		return newUpgradeError(UpgradeErrorRollbackUnproven,
-			"the backup snapshot database does not open read-only with a passing quick_check", err)
-	}
-	backupClosed := false
-	closeBackup := func() error {
-		if backupClosed {
-			return nil
+	} else {
+		bundleDatabasePath := maintenancebundle.BundleLayout(bundleDir).DatabasePath
+		bundleInfo, err := os.Stat(bundleDatabasePath)
+		if err != nil || !bundleInfo.Mode().IsRegular() {
+			return newUpgradeError(UpgradeErrorRollbackUnproven,
+				"the backup snapshot database does not open read-only with a passing quick_check", err)
 		}
-		backupClosed = true
-		return backupSnapshot.Close()
-	}
-	defer func() { _ = closeBackup() }()
-	backupDB := backupSnapshot.DB()
-	if err := quickCheckSource(ctx, backupDB); err != nil {
-		return newUpgradeError(UpgradeErrorRollbackUnproven,
-			"the backup snapshot database does not open read-only with a passing quick_check", err)
-	}
-	backupRows, err := countRetainedRows(ctx, backupDB)
-	if err != nil {
-		return newUpgradeError(UpgradeErrorRollbackUnproven,
-			"the retained rows of the backup snapshot cannot be counted", err)
-	}
-	if err := closeBackup(); err != nil {
-		return newUpgradeError(UpgradeErrorRollbackUnproven,
-			"the backup snapshot database changed while counting retained rows", err)
+		if bundleInfo.Size() == 0 {
+			if walInfo, walErr := os.Stat(bundleDatabasePath + "-wal"); walErr != nil || !walInfo.Mode().IsRegular() || walInfo.Size() == 0 {
+				return newUpgradeError(UpgradeErrorRollbackUnproven,
+					"the backup snapshot database does not open read-only with a passing quick_check", nil)
+			}
+		}
+
+		backupSnapshot, err := OpenSnapshot(ctx, bundleDatabasePath, scratchBase)
+		if err != nil {
+			if errors.Is(err, ErrSnapshotFailed) {
+				return newUpgradeError(UpgradeErrorSnapshotFailed,
+					"the private snapshot of the backup database could not be created, so the retained rows cannot be counted", err)
+			}
+			return newUpgradeError(UpgradeErrorRollbackUnproven,
+				"the backup snapshot database does not open read-only with a passing quick_check", err)
+		}
+		backupClosed := false
+		closeBackup := func() error {
+			if backupClosed {
+				return nil
+			}
+			backupClosed = true
+			return backupSnapshot.Close()
+		}
+		defer func() { _ = closeBackup() }()
+		backupDB := backupSnapshot.DB()
+		if err := quickCheckSource(ctx, backupDB); err != nil {
+			return newUpgradeError(UpgradeErrorRollbackUnproven,
+				"the backup snapshot database does not open read-only with a passing quick_check", err)
+		}
+		backupRows, err = countRetainedRows(ctx, backupDB)
+		if err != nil {
+			return newUpgradeError(UpgradeErrorRollbackUnproven,
+				"the retained rows of the backup snapshot cannot be counted", err)
+		}
+		if err := closeBackup(); err != nil {
+			return newUpgradeError(UpgradeErrorRollbackUnproven,
+				"the backup snapshot database changed while counting retained rows", err)
+		}
 	}
 
 	var liveRows map[string]int64
@@ -1648,7 +1662,10 @@ func verifyRollbackInstall(ctx context.Context, sourceRoot, targetRoot, bundleDi
 					liveRows[group.name], group.name, backupRows[group.name]), nil)
 		}
 	}
-	return requireRecordedArchives(ctx, sourceRoot, manifest)
+	if verified.IsThin {
+		return requireRecordedThinMembers(ctx, sourceRoot, verified.ThinManifest)
+	}
+	return requireRecordedArchives(ctx, sourceRoot, verified.FullManifest)
 }
 
 // requireRecordedArchives requires every archived segment and the data key the
@@ -1679,6 +1696,56 @@ func requireRecordedArchives(ctx context.Context, sourceRoot string, manifest ma
 				return newUpgradeError(UpgradeErrorRollbackIdentityForeign,
 					"the live 1.x volume holds a different data key than the recorded backup, so it cannot decrypt the copied data", nil)
 			}
+		}
+	}
+	return nil
+}
+
+// requireRecordedThinMembers requires the data key and every archived segment
+// recorded in a thin upgrade reference manifest to still match the live 1.x
+// volume byte for byte. The archive tree is append-only, so new segments are
+// fine while missing or altered recorded members are refused.
+func requireRecordedThinMembers(ctx context.Context, sourceRoot string, manifest ThinReferenceManifest) error {
+	keyEntry, ok := manifest.Files[thinDataKeyMemberName]
+	if !ok {
+		return newUpgradeError(UpgradeErrorRollbackUnproven,
+			"the thin reference backup names no data key, so the live volume cannot be verified", nil)
+	}
+	matchingKey, err := thinFileEntryMatches(ctx, filepath.Join(sourceRoot, dataKeyFileName), keyEntry)
+	if err != nil {
+		return fmt.Errorf("inspect the live 1.x data key: %w", err)
+	}
+	if !matchingKey {
+		return newUpgradeError(UpgradeErrorRollbackIdentityForeign,
+			"the live 1.x volume holds a different data key than the recorded backup, so it cannot decrypt the copied data", nil)
+	}
+	keys := make([]string, 0, len(manifest.Files))
+	for name := range manifest.Files {
+		if strings.HasPrefix(name, archivesDirName+"/") {
+			keys = append(keys, name)
+		}
+	}
+	sort.Strings(keys)
+	for _, name := range keys {
+		if err := ensureNoSymlinkUnder(sourceRoot, name); err != nil {
+			if os.IsNotExist(err) {
+				return newUpgradeError(UpgradeErrorRollbackIdentityForeign,
+					"the live 1.x volume no longer holds an archived segment the recorded backup describes, so it is not the install this operation copied", nil)
+			}
+			var pathErr *os.PathError
+			if errors.As(err, &pathErr) {
+				return fmt.Errorf("inspect the live 1.x archive member: %w", err)
+			}
+			return newUpgradeError(UpgradeErrorRollbackIdentityForeign,
+				"the live 1.x volume contains an unexpected symbolic link or non-directory where an archived segment belongs, so it is not the install this operation copied", err)
+		}
+		matching, err := thinFileEntryMatches(ctx, filepath.Join(sourceRoot, filepath.FromSlash(name)), manifest.Files[name])
+		if err != nil {
+			return fmt.Errorf("inspect the live 1.x archive member: %w", err)
+		}
+		if !matching {
+			return newUpgradeError(UpgradeErrorRollbackIdentityForeign,
+				"the live 1.x volume no longer holds an archived segment the recorded backup describes, so it is not the install this operation copied", nil)
 		}
 	}
 	return nil

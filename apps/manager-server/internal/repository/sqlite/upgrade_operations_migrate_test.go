@@ -319,3 +319,37 @@ func TestUpgradeOperationsInferenceCommittedMigrationAndStagedRestart(t *testing
 		t.Fatalf("reopened staged inference_committed = %d, want 0", infCommitted)
 	}
 }
+
+func TestUpgradeHistoricalBackfillTableCreatedWithoutGenerationBump(t *testing.T) {
+	if CurrentSchemaGeneration != 1 {
+		t.Fatalf("CurrentSchemaGeneration = %d, want 1", CurrentSchemaGeneration)
+	}
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var count int
+	if err := db.QueryRow(`select count(*) from sqlite_master where type = 'table' and name = 'upgrade_historical_backfill'`).Scan(&count); err != nil {
+		t.Fatalf("query upgrade_historical_backfill: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("upgrade_historical_backfill table count = %d, want 1", count)
+	}
+
+	// OpenUpgradeOperations must also create upgrade_historical_backfill.
+	opPath := filepath.Join(t.TempDir(), "ops-only.sqlite")
+	opDB, err := OpenUpgradeOperations(opPath)
+	if err != nil {
+		t.Fatalf("OpenUpgradeOperations: %v", err)
+	}
+	defer func() { _ = opDB.Close() }()
+	if err := opDB.QueryRow(`select count(*) from sqlite_master where type = 'table' and name = 'upgrade_historical_backfill'`).Scan(&count); err != nil {
+		t.Fatalf("query ops-only upgrade_historical_backfill: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("ops-only upgrade_historical_backfill table count = %d, want 1", count)
+	}
+}

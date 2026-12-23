@@ -41,19 +41,20 @@ const (
 )
 
 var (
-	ErrArchiveUnavailable           = errors.New("usage archive is not configured")
-	ErrArchiveInvalidRequest        = errors.New("invalid usage archive request")
-	ErrArchiveDeleteUnavailable     = errors.New("usage archive delete requires permanent hourly aggregate reads")
-	ErrArchiveInvalidID             = errors.New("invalid usage archive run id")
-	ErrArchiveNotFound              = usagearchive.ErrNotFound
-	ErrArchiveNoEvents              = usagearchive.ErrNoEvents
-	ErrArchiveInvalidState          = usagearchive.ErrInvalidState
-	ErrArchiveCancelUnsafe          = usagearchive.ErrCancelUnsafe
-	ErrArchiveCancelPublished       = usagearchive.ErrCancelPublished
-	ErrArchiveCancelCleanupFailed   = errors.New("usage archive cancel cleanup failed")
-	ErrArchiveMaintenanceLocked     = usagearchive.ErrMaintenanceLocked
-	ErrArchiveCoverageIncomplete    = usagearchive.ErrCoverageIncomplete
-	ErrArchiveUnrestorableEventHash = usagearchive.ErrUnrestorableEventHash
+	ErrArchiveUnavailable               = errors.New("usage archive is not configured")
+	ErrArchiveInvalidRequest            = errors.New("invalid usage archive request")
+	ErrArchiveDeleteUnavailable         = errors.New("usage archive delete requires permanent hourly aggregate reads")
+	ErrArchiveInvalidID                 = errors.New("invalid usage archive run id")
+	ErrArchiveNotFound                  = usagearchive.ErrNotFound
+	ErrArchiveNoEvents                  = usagearchive.ErrNoEvents
+	ErrArchiveInvalidState              = usagearchive.ErrInvalidState
+	ErrArchiveCancelUnsafe              = usagearchive.ErrCancelUnsafe
+	ErrArchiveCancelPublished           = usagearchive.ErrCancelPublished
+	ErrArchiveCancelCleanupFailed       = errors.New("usage archive cancel cleanup failed")
+	ErrArchiveMaintenanceLocked         = usagearchive.ErrMaintenanceLocked
+	ErrArchiveCoverageIncomplete        = usagearchive.ErrCoverageIncomplete
+	ErrArchiveUnrestorableEventHash     = usagearchive.ErrUnrestorableEventHash
+	ErrArchiveHistoricalBackfillPending = usagearchive.ErrHistoricalBackfillPending
 )
 
 type ArchiveConfig struct {

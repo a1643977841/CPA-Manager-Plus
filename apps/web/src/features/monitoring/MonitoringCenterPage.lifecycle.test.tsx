@@ -19,12 +19,15 @@ import { MonitoringCenterPage } from './MonitoringCenterPage';
 const mocks = vi.hoisted(() => ({
   apiBase: 'http://cpa-a.local:8317',
   managementKey: 'manager-key-a',
+  config: {} as Record<string, unknown> | null,
+  fetchConfig: vi.fn(async () => ({})),
   authFiles: [] as AuthFileItem[],
   nextAuthFiles: null as AuthFileItem[] | null,
   lastAccountOverviewProps: null as null | {
     accountQuotaStatesByRowId: Record<string, AccountQuotaState>;
     onLoadAccountQuota: (rowId: string, force: boolean) => void | Promise<void>;
   },
+  lastFiltersPanelProps: null as null | { usageStatisticsEnabled: boolean },
   lastHeaderRefresh: null as null | (() => void | Promise<void>),
   loadHeaderSnapshots: vi.fn(async () => undefined),
   refreshMeta: vi.fn(),
@@ -71,7 +74,7 @@ vi.mock('@/stores', async () => {
         connectionStatus: 'connected',
       }),
     useConfigStore: (selector: (state: Record<string, unknown>) => unknown) =>
-      selector({ config: {} }),
+      selector({ config: mocks.config, fetchConfig: mocks.fetchConfig }),
     useNotificationStore: (selector: (state: Record<string, unknown>) => unknown) =>
       selector({ showNotification: vi.fn(), showConfirmation: vi.fn() }),
     useQuotaStore: quotaStore.useQuotaStore,
@@ -311,7 +314,10 @@ vi.mock('@/features/monitoring/components/MonitoringDatabaseMaintenanceHint', ()
   MonitoringDatabaseMaintenanceHint: () => null,
 }));
 vi.mock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
-  MonitoringFiltersPanel: () => null,
+  MonitoringFiltersPanel: (props: { usageStatisticsEnabled: boolean }) => {
+    mocks.lastFiltersPanelProps = props;
+    return null;
+  },
 }));
 vi.mock('@/features/monitoring/components/UsageImportProgressModal', () => ({
   UsageImportProgressModal: () => null,
@@ -361,9 +367,12 @@ describe('MonitoringCenterPage credential quota revision lifecycle', () => {
     useQuotaStore.getState().clearQuotaCache();
     mocks.apiBase = 'http://cpa-a.local:8317';
     mocks.managementKey = 'manager-key-a';
+    mocks.config = {};
+    mocks.fetchConfig.mockClear();
     mocks.authFiles = [makeCodexFile('1', 'codex-old.json')];
     mocks.nextAuthFiles = null;
     mocks.lastAccountOverviewProps = null;
+    mocks.lastFiltersPanelProps = null;
     mocks.lastHeaderRefresh = null;
     mocks.loadHeaderSnapshots.mockClear();
     // Default: refreshMeta resolves with a successful auth-files payload so the
@@ -1179,6 +1188,27 @@ describe('MonitoringCenterPage credential quota revision lifecycle', () => {
       mocks.lastAccountOverviewProps?.accountQuotaStatesByRowId['workspace-a']?.entries[0]?.windows[0]
         ?.remainingPercent
     ).toBe(90);
+  });
+
+  it('does not show usage-disabled warning while config is null and recovers via fetchConfig', async () => {
+    mocks.config = null;
+    await act(async () => {
+      renderer = create(<MonitoringCenterPage />);
+      rendererMounted = true;
+      await flushPromises();
+    });
+
+    expect(mocks.lastFiltersPanelProps?.usageStatisticsEnabled).toBe(true);
+    expect(mocks.fetchConfig).toHaveBeenCalledTimes(1);
+
+    mocks.config = { usageStatisticsEnabled: false };
+    await act(async () => {
+      renderer.update(<MonitoringCenterPage />);
+      await flushPromises();
+    });
+
+    expect(mocks.lastFiltersPanelProps?.usageStatisticsEnabled).toBe(false);
+    expect(mocks.fetchConfig).toHaveBeenCalledTimes(1);
   });
 
   afterEach(async () => {

@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/maintenancebundle"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade/copyinmarker"
 )
@@ -16,6 +18,11 @@ const (
 	// minWALHeadroomBytes enforces a conservative 64 MiB floor for SQLite WAL
 	// and migration headroom when sourceBytes is small.
 	minWALHeadroomBytes int64 = 64 * 1024 * 1024
+
+	// minThinBackupHeadroomBytes is the floor budget reserved on $backup_volume
+	// for a B1 thin upgrade reference manifest and data key when archive files
+	// are small or absent.
+	minThinBackupHeadroomBytes int64 = 16 * 1024 * 1024
 
 	// overlayMergeAvailableToleranceBytes is the maximum raw available-space
 	// delta (256 MiB) under which an overlayfs pool with matching total capacity
@@ -79,6 +86,16 @@ var (
 // back to the configured scratch directory, and then to the OS temporary
 // directory; neither is the process cwd.
 func diskCheck(sourceBytes int64, sourceRoot string, targetDir string, bundleDir string, options Options, snapshot *Snapshot, sourceHasNonEmptyWAL bool) (Check, bool) {
+	effectiveMode := options.HistoryMode.Effective()
+	if !effectiveMode.Valid() {
+		return Check{
+			Name:   CheckDisk,
+			Status: StatusBlocked,
+			Code:   CodeDiskProbeFailed,
+			Detail: fmt.Sprintf("unsupported upgrade history mode %q", options.HistoryMode),
+		}, true
+	}
+
 	trimmedTarget := strings.TrimSpace(targetDir)
 	effectiveTarget, defaultedTarget := diskTarget(trimmedTarget, options.ScratchDir)
 	effectiveScratch, _ := diskTarget("", options.ScratchDir)
@@ -92,9 +109,11 @@ func diskCheck(sourceBytes int64, sourceRoot string, targetDir string, bundleDir
 	}
 
 	targetReady := false
+	var existingTargetBytes int64
 	if options.ReconcileTargetReady && trimmedTarget != "" {
 		if info, err := os.Lstat(TargetDatabasePath(trimmedTarget)); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
 			targetReady = true
+			existingTargetBytes = info.Size()
 		}
 	}
 
@@ -104,9 +123,26 @@ func diskCheck(sourceBytes int64, sourceRoot string, targetDir string, bundleDir
 		needsReconcileScratch = sourceNeedsScratch || dbNeedsSnapshotScratch(TargetDatabasePath(trimmedTarget))
 	}
 
-	backupExists := !targetReady && backupAlreadyExistsForSource(effectiveBundle, sourceRoot)
-	stages, scratchRolePeak := diskStagesForUpgrade(sourceBytes, targetReady, backupExists, needsReconcileScratch)
-
+	backupExists := !targetReady && backupAlreadyExistsForSourceForMode(effectiveBundle, sourceRoot, effectiveMode)
+	var (
+		stages          []diskStage
+		scratchRolePeak int64
+	)
+	if effectiveMode == model.UpgradeHistoryModeDeferred {
+		archiveBytes, archiveErr := thinBackupArchiveBytes(sourceRoot)
+		if archiveErr != nil {
+			return Check{
+				Name:   CheckDisk,
+				Status: StatusBlocked,
+				Code:   CodeDiskProbeFailed,
+				Detail: fmt.Sprintf("unable to measure source usage archives for thin backup budget: %s; sourceBytes=%d",
+					rootCause(archiveErr), sourceBytes),
+			}, true
+		}
+		stages, scratchRolePeak = diskStagesForDeferredUpgrade(sourceBytes, targetReady, backupExists, archiveBytes, needsReconcileScratch, existingTargetBytes)
+	} else {
+		stages, scratchRolePeak = diskStagesForUpgrade(sourceBytes, targetReady, backupExists, needsReconcileScratch)
+	}
 	volumeSuffix := ""
 	if defaultedTarget {
 		volumeSuffix = "; targetVolume=scratch (no --target-dir given)"
@@ -286,6 +322,84 @@ func diskStagesForUpgrade(sourceBytes int64, targetReady bool, backupExists bool
 		},
 	}
 	return stages, dbWithMargin
+}
+
+// diskStagesForDeferredUpgrade computes disk budgets for --history-mode=deferred:
+//   - $backup_volume holds only thin reference metadata + data-key + archives
+//     (archiveBytes + 16 MiB headroom, or 0 when a matching thin backup exists).
+//   - cutover scratch is 0 when the source is WAL-free (immutable read-only open),
+//     falling back to 1x sourceBytes only when a WAL snapshot is required.
+//   - $target_root STILL reserves full eventual DB + WAL headroom (dbWithMargin)
+//     so background backfill cannot exhaust disk space mid-run.
+func diskStagesForDeferredUpgrade(sourceBytes int64, targetReady bool, backupExists bool, archiveBytes int64, needsSourceScratch bool, existingTargetBytes int64) ([]diskStage, int64) {
+	margin := walHeadroomBytes(sourceBytes)
+	dbWithMargin := addClampInt64(sourceBytes, margin)
+	reconcileScratch := int64(0)
+	if needsSourceScratch {
+		reconcileScratch = sourceBytes
+	}
+	if targetReady {
+		targetRemaining := dbWithMargin
+		if existingTargetBytes > 0 {
+			if remaining := dbWithMargin - existingTargetBytes; remaining > margin {
+				targetRemaining = remaining
+			} else {
+				targetRemaining = margin
+			}
+		}
+		return []diskStage{
+			{
+				name:    "reconcile",
+				target:  targetRemaining,
+				bundle:  0,
+				scratch: reconcileScratch,
+			},
+		}, reconcileScratch
+	}
+	bundleDelta := addClampInt64(archiveBytes, minThinBackupHeadroomBytes)
+	if backupExists {
+		bundleDelta = 0
+	}
+	stages := []diskStage{
+		{
+			name:    "backup_create_validate",
+			target:  0,
+			bundle:  bundleDelta,
+			scratch: reconcileScratch,
+		},
+		{
+			name:    "target_materialize_migrate",
+			target:  dbWithMargin,
+			bundle:  bundleDelta,
+			scratch: reconcileScratch,
+		},
+		{
+			name:    "reconcile",
+			target:  dbWithMargin,
+			bundle:  bundleDelta,
+			scratch: reconcileScratch,
+		},
+	}
+	return stages, reconcileScratch
+}
+
+func thinBackupArchiveBytes(sourceRoot string) (int64, error) {
+	sourceRoot = strings.TrimSpace(sourceRoot)
+	if sourceRoot == "" {
+		return 0, nil
+	}
+	entries, err := collectArchiveEntries(context.Background(), sourceRoot, filepath.Join(sourceRoot, archivesDirName))
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, entry := range entries {
+		if entry.directory || entry.size <= 0 {
+			continue
+		}
+		total = addClampInt64(total, entry.size)
+	}
+	return total, nil
 }
 
 func stagePeakForRole(stages []diskStage, role string) int64 {
@@ -492,16 +606,46 @@ func creditReclaimableSnapshotBytes(pools []*diskPool, snapDir string, snapFS fs
 }
 
 func backupAlreadyExistsForSource(bundleDir string, sourceRoot string) bool {
+	return backupAlreadyExistsForSourceForMode(bundleDir, sourceRoot, model.UpgradeHistoryModeFull)
+}
+
+func backupAlreadyExistsForSourceForMode(bundleDir string, sourceRoot string, historyMode model.UpgradeHistoryMode) bool {
 	bundleDir = strings.TrimSpace(bundleDir)
 	sourceRoot = strings.TrimSpace(sourceRoot)
 	if bundleDir == "" || sourceRoot == "" {
+		return false
+	}
+	effectiveMode := historyMode.Effective()
+	if !effectiveMode.Valid() {
 		return false
 	}
 	dirInfo, err := os.Lstat(bundleDir)
 	if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
 		return false
 	}
-	manifestPath := filepath.Join(bundleDir, "manifest.json")
+	_, fullErr := os.Lstat(filepath.Join(bundleDir, fullBundleManifestFilename))
+	_, thinErr := os.Lstat(filepath.Join(bundleDir, ThinReferenceManifestFilename))
+	if fullErr != nil && !os.IsNotExist(fullErr) {
+		return false
+	}
+	if thinErr != nil && !os.IsNotExist(thinErr) {
+		return false
+	}
+	hasFullManifest := fullErr == nil
+	hasThinManifest := thinErr == nil
+	if hasFullManifest && hasThinManifest {
+		return false
+	}
+	if effectiveMode == model.UpgradeHistoryModeDeferred {
+		if hasFullManifest || !hasThinManifest {
+			return false
+		}
+		return thinBackupAlreadyExistsForSource(bundleDir, sourceRoot)
+	}
+	if hasThinManifest || !hasFullManifest {
+		return false
+	}
+	manifestPath := filepath.Join(bundleDir, fullBundleManifestFilename)
 	raw, manifestInfo, err := readRegularFileNoFollow(manifestPath, maxBackupManifestBytes)
 	if err != nil || manifestInfo.Size() <= 0 || len(raw) == 0 {
 		return false
@@ -545,6 +689,72 @@ func backupAlreadyExistsForSource(bundleDir string, sourceRoot string) bool {
 		return false
 	}
 	return true
+}
+
+func thinBackupAlreadyExistsForSource(bundleDir, sourceRoot string) bool {
+	manifestPath := filepath.Join(bundleDir, ThinReferenceManifestFilename)
+	raw, manifestInfo, err := readRegularFileNoFollow(manifestPath, maxBackupManifestBytes)
+	if err != nil || manifestInfo.Size() <= 0 || len(raw) == 0 {
+		return false
+	}
+	manifest, err := decodeThinReferenceManifest(raw)
+	if err != nil {
+		return false
+	}
+	sourceDBPath := SourceDatabasePath(sourceRoot)
+	sourceDBInfo, err := os.Lstat(sourceDBPath)
+	if err != nil || sourceDBInfo.Mode()&os.ModeSymlink != 0 || !sourceDBInfo.Mode().IsRegular() || sourceDBInfo.Size() != manifest.SourceDatabase.SizeBytes {
+		return false
+	}
+	for _, suffix := range []string{"-wal", "-journal"} {
+		sideInfo, sideErr := os.Lstat(sourceDBPath + suffix)
+		if os.IsNotExist(sideErr) {
+			continue
+		}
+		if sideErr != nil || sideInfo.Mode()&os.ModeSymlink != 0 || !sideInfo.Mode().IsRegular() || sideInfo.Size() > 0 {
+			return false
+		}
+	}
+	manifestArchiveCount := 0
+	for key, entry := range manifest.Files {
+		if err := ensureNoSymlinkUnder(bundleDir, key); err != nil {
+			return false
+		}
+		bundleMember := filepath.Join(bundleDir, filepath.FromSlash(key))
+		bInfo, bErr := os.Lstat(bundleMember)
+		if bErr != nil || bInfo.Mode()&os.ModeSymlink != 0 || !bInfo.Mode().IsRegular() || bInfo.Size() != entry.SizeBytes {
+			return false
+		}
+		var srcMember string
+		if key == thinDataKeyMemberName {
+			srcMember = filepath.Join(sourceRoot, dataKeyFileName)
+		} else {
+			if err := ensureNoSymlinkUnder(sourceRoot, key); err != nil {
+				return false
+			}
+			srcMember = filepath.Join(sourceRoot, filepath.FromSlash(key))
+			manifestArchiveCount++
+		}
+		sInfo, sErr := os.Lstat(srcMember)
+		if sErr != nil || sInfo.Mode()&os.ModeSymlink != 0 || !sInfo.Mode().IsRegular() || sInfo.Size() != entry.SizeBytes {
+			return false
+		}
+	}
+	sourceArchives, err := collectArchiveEntries(context.Background(), sourceRoot, filepath.Join(sourceRoot, archivesDirName))
+	if err != nil {
+		return false
+	}
+	sourceArchiveCount := 0
+	for _, entry := range sourceArchives {
+		if entry.directory {
+			continue
+		}
+		if _, ok := manifest.Files[entry.relative]; !ok {
+			return false
+		}
+		sourceArchiveCount++
+	}
+	return sourceArchiveCount == manifestArchiveCount
 }
 
 func hasNonEmptyWALFile(databasePath string) bool {

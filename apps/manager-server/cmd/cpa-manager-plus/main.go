@@ -11,6 +11,7 @@ import (
 	httppprof "net/http/pprof"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -557,7 +558,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 	identityProjectionWorker.SetPeriodicPhaseOffset(9 * time.Second)
 	usageArchiveRetentionWorker := newUsageArchiveRetentionWorker(cfg, serverApp)
 
-	serverApp.AppContext().UsageService.SetEventsInsertedNotifier(func() {
+	wakeRollupWorkers := func() {
 		accountHistoryRollupWorker.Wake()
 		usageDerivedRollupWorker.Wake()
 		if usageHourlyAggregateWorker != nil {
@@ -565,7 +566,8 @@ func runServerWithOptions(options legacypreflight.Options) {
 		}
 		usageAnalyticsCubeWorker.Wake()
 		identityProjectionWorker.Wake()
-	})
+	}
+	serverApp.AppContext().UsageService.SetEventsInsertedNotifier(wakeRollupWorkers)
 	automationRuntime := worker.NewAutomationRuntime(
 		automationSettingsService,
 		rateLimitAutoDisableWorker,
@@ -777,9 +779,6 @@ func runServerWithOptions(options legacypreflight.Options) {
 	if err := serverApp.AppContext().UsageService.StartImportSessionCleanup(ctx); err != nil {
 		log.Printf("[startup] start usage import session cleanup: %v", err)
 	}
-	if err := serverApp.AppContext().UsageService.StartArchiveJobs(ctx); err != nil {
-		log.Printf("[startup] start usage archive jobs: %v", err)
-	}
 
 	if !middleware.IsProcessTrialHoldActive() {
 		if err := db.RunDerivedStartupMaintenance(ctx); err != nil && ctx.Err() == nil {
@@ -828,16 +827,23 @@ func runServerWithOptions(options legacypreflight.Options) {
 			}
 			retentionStartMu.Unlock()
 		})
-		usageCacheAccountingMigrationWorker.SetDerivedInvalidatedCallback(func() {
-			accountHistoryRollupWorker.Wake()
-			usageDerivedRollupWorker.Wake()
-			if usageHourlyAggregateWorker != nil {
-				usageHourlyAggregateWorker.Wake()
-			}
-			usageAnalyticsCubeWorker.Wake()
-			identityProjectionWorker.Wake()
+		usageCacheAccountingMigrationWorker.SetDerivedInvalidatedCallback(wakeRollupWorkers)
+		upgradeHistoricalBackfillWorker := worker.NewUpgradeHistoricalBackfillWorker(db, worker.UpgradeHistoricalBackfillOptions{
+			ForbiddenTargetDir: filepath.Dir(cfg.DBPath),
+			WakeRollups:        wakeRollupWorkers,
+			OnCompleted: func() {
+				retentionStartMu.Lock()
+				stopped := retentionStopped || ctx.Err() != nil
+				if !stopped {
+					if err := serverApp.AppContext().UsageService.StartArchiveJobs(ctx); err != nil {
+						log.Printf("[startup] start usage archive jobs: %v", err)
+					}
+					usageCacheAccountingMigrationWorker.Start(ctx)
+				}
+				retentionStartMu.Unlock()
+			},
 		})
-		usageCacheAccountingMigrationWorker.Start(ctx)
+		upgradeHistoricalBackfillWorker.Start(ctx)
 
 		shutdownLegacyRuntime(
 			ctx,
@@ -864,9 +870,10 @@ func runServerWithOptions(options legacypreflight.Options) {
 					retentionStopped = true
 					retentionStartMu.Unlock()
 				},
-				waitMigration:        usageCacheAccountingMigrationWorker.Wait,
-				waitBackground:       bgWG.Wait,
-				waitUpgradeCanonical: upgradeCanonical.Wait,
+				waitHistoricalBackfill: upgradeHistoricalBackfillWorker.Wait,
+				waitMigration:          usageCacheAccountingMigrationWorker.Wait,
+				waitBackground:         bgWG.Wait,
+				waitUpgradeCanonical:   upgradeCanonical.Wait,
 				workerWaits: []func(){
 					automationRuntime.Wait,
 					accountHistoryRollupWorker.Wait,
@@ -932,16 +939,17 @@ func newUsageArchiveRetentionWorker(cfg config.Config, serverApp *httpapi.Server
 }
 
 type legacyRuntimeShutdownHooks struct {
-	collectorManager     interface{ StopAndWait(context.Context) error }
-	importSessions       interface{ StopAndWaitImportSessions(context.Context) error }
-	stopAsyncActivation  func(context.Context) error
-	stopRetentionStart   func()
-	waitMigration        func()
-	waitBackground       func()
-	waitUpgradeCanonical func()
-	workerWaits          []func()
-	httpShutdownTimeout  time.Duration
-	drainTimeout         time.Duration
+	collectorManager       interface{ StopAndWait(context.Context) error }
+	importSessions         interface{ StopAndWaitImportSessions(context.Context) error }
+	stopAsyncActivation    func(context.Context) error
+	stopRetentionStart     func()
+	waitHistoricalBackfill func()
+	waitMigration          func()
+	waitBackground         func()
+	waitUpgradeCanonical   func()
+	workerWaits            []func()
+	httpShutdownTimeout    time.Duration
+	drainTimeout           time.Duration
 }
 
 func shutdownLegacyRuntime(
@@ -1024,6 +1032,9 @@ func shutdownLegacyRuntime(
 		}
 	}
 	cancelCollector()
+	if hooks.waitHistoricalBackfill != nil {
+		hooks.waitHistoricalBackfill()
+	}
 	if hooks.waitMigration != nil {
 		hooks.waitMigration()
 	}

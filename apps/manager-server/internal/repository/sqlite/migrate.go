@@ -269,6 +269,29 @@ const (
 			observed_at_ms integer not null
 		)`
 
+	createUpgradeHistoricalBackfillTable = `create table if not exists upgrade_historical_backfill (
+			id integer primary key check(id = 1),
+			status text not null check(status in ('pending', 'running', 'paused', 'verifying', 'completed', 'failed')),
+			source_path text not null,
+			source_db_sha256 text not null,
+			source_fingerprint text not null,
+			hot_window_ms integer not null default 0,
+			hot_cutoff_timestamp_ms integer not null default 0,
+			source_min_event_id integer not null default 0,
+			source_max_event_id integer not null default 0,
+			cursor_source_event_id integer not null default 0,
+			total_source_events integer not null default 0,
+			hot_copied_events integer not null default 0,
+			backfilled_events integer not null default 0,
+			skipped_duplicate_events integer not null default 0,
+			failed_attempts integer not null default 0,
+			last_error text not null default '',
+			started_at_ms integer,
+			updated_at_ms integer not null default 0,
+			completed_at_ms integer,
+			verified_at_ms integer
+		)`
+
 	createUsageCoverageIncompleteDaysTable = `create table if not exists usage_coverage_incomplete_days (
 			day text primary key,
 			reason text not null,
@@ -1603,6 +1626,10 @@ func Migrate(db *sql.DB) error {
 		// without naming the CPA it connected. The evidence file under the data
 		// root is a projection of this row, never the record a rerun decides on.
 		createUpgradeExternalConnectTable,
+		// Singleton deferred historical backfill checkpoint created when a v1->v2
+		// upgrade runs with --history-mode=deferred. Lives in the upgrade_*
+		// namespace so legacy preflight always classifies it as v2-only.
+		createUpgradeHistoricalBackfillTable,
 		// A UTC day the v2 Upgrade reconciliation permanently marked incomplete:
 		// the source can never be read again for it, so its covered numbers stay
 		// a lower bound for the life of this store. The row is evidence, not a
@@ -1729,6 +1756,7 @@ func MigrateUpgradeOperations(db *sql.DB) error {
 	statements := []string{
 		createUpgradeOperationsTable,
 		createUpgradeExternalConnectTable,
+		createUpgradeHistoricalBackfillTable,
 		createUsageCoverageIncompleteDaysTable,
 	}
 	if err := execStatementsInImmediateTx(context.Background(), db, statements); err != nil {
