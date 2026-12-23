@@ -221,6 +221,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	switch args[0] {
 	case "worker":
 		return runWorker(ctx, args[1:], stdout, stderr)
+	case "backfill-reader":
+		return runBackfillReader(ctx, args[1:], stdout, stderr)
 	case "preflight":
 		return runPreflight(ctx, args[1:], stdout, stderr)
 	case "status":
@@ -251,6 +253,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 func writeUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage: cpamp upgrade <subcommand>")
 	_, _ = fmt.Fprintln(w, "  worker [--check | --restart-parent]    serve the authenticated Linux upgrade Unix socket")
+	_, _ = fmt.Fprintln(w, "  backfill-reader [--check [--db-path PATH]]")
+	_, _ = fmt.Fprintln(w, "                                      inspect pending deferred historical backfill or serve the read-only backfill Unix socket")
 	_, _ = fmt.Fprintln(w, "  preflight --legacy <dir> [--cpa-dir <dir>] [--source-version <vX.Y.Z>] [--target-dir DIR] [--history-mode full|deferred] [--hot-window 7d] [--scratch-dir DIR] [--json]")
 	_, _ = fmt.Fprintln(w, "                                      inspect a stopped 1.x source; writes nothing")
 	_, _ = fmt.Fprintln(w, "                                      --target-dir is required when the Manager database path cannot be derived")

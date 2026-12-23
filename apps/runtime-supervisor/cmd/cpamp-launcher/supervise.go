@@ -45,6 +45,8 @@ type SupervisorConfig struct {
 	ManagerSpec           ChildSpec
 	UpgradeSpec           *ChildSpec
 	UpgradeSocket         string
+	BackfillReaderSpec    *ChildSpec
+	BackfillReaderSocket  string
 	NativeMode            bool
 	NativeRunDir          string
 	IngressSpec           ChildSpec
@@ -279,6 +281,11 @@ func BuildManagerChildEnvWithPublicAddr(
 	delete(env, "CPAMP_LAUNCHER_CONTROL_ADDR")
 	delete(env, "CPAMP_STORAGE_ID")
 	delete(env, "CPAMP_ACTIVE_SLOT")
+	for k := range env {
+		if strings.HasPrefix(k, "CPAMP_BACKFILL_") && k != "CPAMP_BACKFILL_READER_SOCKET" {
+			delete(env, k)
+		}
+	}
 	return formatEnvMap(env)
 }
 
@@ -651,15 +658,18 @@ func copyPrefixedLines(r io.Reader, dst *syncLineWriter, prefix string) {
 }
 
 type managedService struct {
-	spec         ChildSpec
-	mu           sync.Mutex
-	current      *runningChild
-	stopped      bool
-	starts       int
-	reapedCount  int
-	nonZeroExits int
-	exitNotify   chan struct{}
-	doneCh       chan struct{}
+	spec              ChildSpec
+	mu                sync.Mutex
+	current           *runningChild
+	stopped           bool
+	starts            int
+	reapedCount       int
+	nonZeroExits      int
+	exitNotify        chan struct{}
+	doneCh            chan struct{}
+	retireOnCleanExit bool
+	readyForRetire    bool
+	retired           bool
 }
 
 func newManagedService(spec ChildSpec) *managedService {
@@ -668,6 +678,33 @@ func newManagedService(spec ChildSpec) *managedService {
 		exitNotify: make(chan struct{}, 1),
 		doneCh:     make(chan struct{}),
 	}
+}
+
+func (s *managedService) isRetired() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.retired
+}
+
+func (s *managedService) markReadyForRetire(gen int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if gen <= 0 || s.stopped || s.starts != gen || s.current == nil || s.reapedCount >= s.starts {
+		return false
+	}
+	select {
+	case <-s.current.exitCh:
+		return false
+	default:
+	}
+	s.readyForRetire = true
+	return true
+}
+
+func (s *managedService) totalExitCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reapedCount
 }
 
 func (s *managedService) notifyExit() {
@@ -856,6 +893,11 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 	if cfg.UpgradeSpec != nil {
 		upgradeSvc = newManagedService(*cfg.UpgradeSpec)
 	}
+	var backfillReaderSvc *managedService
+	if cfg.BackfillReaderSpec != nil {
+		backfillReaderSvc = newManagedService(*cfg.BackfillReaderSpec)
+		backfillReaderSvc.retireOnCleanExit = true
+	}
 
 	var (
 		trialMu       sync.Mutex
@@ -916,6 +958,9 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		if upgradeSvc != nil && (upgradeSvc.nonZeroFailureCount() > 0 || upgradeSvc.startCount() > 1) {
 			return FailureCodeManagerStartupFailed
 		}
+		if backfillReaderSvc != nil && (backfillReaderSvc.nonZeroFailureCount() > 0 || backfillReaderSvc.startCount() > 1) {
+			return FailureCodeManagerStartupFailed
+		}
 		if mgrSvc.startCount() != 1 || mgrSvc.nonZeroFailureCount() > 0 || !mgrSvc.isCurrentlyRunning() {
 			return FailureCodeManagerStartupFailed
 		}
@@ -929,6 +974,10 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		var upgradeExitCh <-chan struct{}
 		if upgradeSvc != nil {
 			upgradeExitCh = upgradeSvc.exitNotify
+		}
+		var backfillReaderExitCh <-chan struct{}
+		if backfillReaderSvc != nil {
+			backfillReaderExitCh = backfillReaderSvc.exitNotify
 		}
 		trialDeadline = time.Now().UTC().Add(cfg.Timings.TrialWatchdogTimeout)
 		if cfg.SlotControl != nil {
@@ -953,6 +1002,10 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 						recordTrialFailure(FailureCodeManagerStartupFailed)
 						return
 					}
+					if backfillReaderSvc != nil && (backfillReaderSvc.nonZeroFailureCount() > 0 || backfillReaderSvc.startCount() > 1) {
+						recordTrialFailure(FailureCodeManagerStartupFailed)
+						return
+					}
 					if mgrSvc.nonZeroFailureCount() > 0 || mgrSvc.startCount() > 1 || (mgrSvc.startCount() == 1 && !mgrSvc.isCurrentlyRunning()) {
 						recordTrialFailure(FailureCodeManagerStartupFailed)
 						return
@@ -971,6 +1024,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 					return
 				case <-supSvc.exitNotify:
 				case <-upgradeExitCh:
+				case <-backfillReaderExitCh:
 				case <-mgrSvc.exitNotify:
 				case <-ingSvc.exitNotify:
 				case <-timer.C:
@@ -1033,8 +1087,47 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		}
 	}
 
+	var (
+		backfillReaderCtx         context.Context
+		cancelBackfillReader      context.CancelFunc
+		backfillReaderSupervision sync.WaitGroup
+	)
+	if backfillReaderSvc != nil {
+		backfillReaderCtx, cancelBackfillReader = context.WithCancel(context.Background())
+		defer cancelBackfillReader()
+	}
+
+	startBackfillReader := func(firstStart chan struct{}) {
+		backfillReaderSupervision.Add(1)
+		go func() {
+			defer backfillReaderSupervision.Done()
+			superviseService(backfillReaderCtx, backfillReaderSvc, reaper, cfg, stdoutW, stderrW, false, firstStart, nil)
+		}()
+	}
+
+	stopBackfillReader := func(loopDone <-chan struct{}, stopCtx context.Context) error {
+		return stopUpgradeWorkerService(stopCtx, backfillReaderSvc, cancelBackfillReader, loopDone, reaper, cfg.Timings, stderrW)
+	}
+
+	waitBackfillReaderSupervision := func() {
+		exited := make(chan struct{})
+		go func() {
+			defer close(exited)
+			backfillReaderSupervision.Wait()
+		}()
+		reapTimer := time.NewTimer(upgradeWorkerReapTimeout(cfg.Timings))
+		defer reapTimer.Stop()
+		select {
+		case <-exited:
+		case <-reapTimer.C:
+		}
+	}
+
 	shutdownAll := func() {
 		beginShutdown()
+		if cancelBackfillReader != nil {
+			cancelBackfillReader()
+		}
 		var upgradeStopped chan struct{}
 		if upgradeSvc != nil {
 			upgradeSvc.mu.Lock()
@@ -1049,9 +1142,29 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 				waitUpgradeSupervision(shutdownCtx)
 			}()
 		}
-		shutdownServices(ingSvc, mgrSvc, supSvc, reaper, cfg.Timings, stderrW)
+		var backfillReaderStopped chan struct{}
+		startStopBackfillReader := func() {
+			if backfillReaderSvc == nil {
+				return
+			}
+			backfillReaderSvc.mu.Lock()
+			alreadyStopped := backfillReaderSvc.stopped
+			backfillReaderSvc.mu.Unlock()
+			backfillReaderStopped = make(chan struct{})
+			go func() {
+				defer close(backfillReaderStopped)
+				if !alreadyStopped {
+					_ = stopBackfillReader(nil, shutdownCtx)
+				}
+				waitBackfillReaderSupervision()
+			}()
+		}
+		shutdownServices(ingSvc, mgrSvc, supSvc, reaper, cfg.Timings, stderrW, startStopBackfillReader)
 		if upgradeStopped != nil {
 			<-upgradeStopped
+		}
+		if backfillReaderStopped != nil {
+			<-backfillReaderStopped
 		}
 	}
 
@@ -1236,6 +1349,55 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 			}
 			stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf(
 				"upgrade worker not ready (%s); stopped upgrade worker and proceeding to start manager and ingress in degraded recovery mode",
+				warnReason,
+			))
+		}
+	}
+
+	if backfillReaderSvc != nil {
+		backfillFirstStart := make(chan struct{})
+		startBackfillReader(backfillFirstStart)
+
+		ready, warnReason, fatalErr, canceled := waitBackfillReaderStartup(
+			opCtx,
+			shutdownCtx,
+			backfillReaderSvc,
+			backfillFirstStart,
+			fatalErrCh,
+			cfg.BackfillReaderSocket,
+			cfg.Timings,
+		)
+		if fatalErr != nil {
+			if cfg.Trial != nil {
+				return rollbackTrialAndReturn(FailureCodeSupervisorStartupFailed)
+			}
+			shutdownAll()
+			return nil, fatalErr
+		}
+		if canceled || shutdownCtx.Err() != nil || opCtx.Err() != nil {
+			return shutdownAndReturn()
+		}
+		if !ready {
+			if cfg.Trial != nil {
+				return rollbackTrialAndReturn(FailureCodeManagerStartupFailed)
+			}
+			stopErr := stopBackfillReader(backfillReaderSvc.doneCh, opCtx)
+			waitBackfillReaderSupervision()
+			if shutdownCtx.Err() != nil || opCtx.Err() != nil || getTrialFailure() != "" {
+				return shutdownAndReturn()
+			}
+			if stopErr != nil {
+				shutdownAll()
+				return nil, stopErr
+			}
+			if rmErr := removeStaleBackfillReaderSocket(cfg.BackfillReaderSocket); rmErr != nil {
+				stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf(
+					"warning: failed removing stale backfill reader socket (%v)",
+					rmErr,
+				))
+			}
+			stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf(
+				"warning: backfill reader not ready (%s); stopped backfill reader and proceeding to start manager and ingress with historical backfill paused",
 				warnReason,
 			))
 		}
@@ -1577,6 +1739,16 @@ func superviseService(
 			stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf("failed to start %s: %v", svc.spec.Name, err))
 			uptime = 0
 			svc.recordNonZeroExit()
+			svc.mu.Lock()
+			prematureStop := svc.retireOnCleanExit && !svc.readyForRetire
+			if prematureStop {
+				svc.stopped = true
+			}
+			svc.mu.Unlock()
+			if prematureStop {
+				notifyStarted()
+				return
+			}
 		} else {
 			if cfg.OnChildStart != nil {
 				cfg.OnChildStart(svc.spec.Name, child.pid)
@@ -1593,7 +1765,24 @@ func superviseService(
 			if svc.current == child {
 				svc.current = nil
 			}
+			cleanRetired := svc.retireOnCleanExit && svc.readyForRetire && child.reaped && child.waitStatus.Exited() && child.waitStatus.ExitStatus() == 0
+			prematureStop := svc.retireOnCleanExit && !svc.readyForRetire
+			if cleanRetired {
+				svc.stopped = true
+				svc.retired = true
+			} else if prematureStop {
+				svc.stopped = true
+			}
 			svc.mu.Unlock()
+			if cleanRetired {
+				svc.notifyExit()
+				stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf("%s exited cleanly (status 0); retired without restart", svc.spec.Name))
+				return
+			}
+			if prematureStop {
+				svc.notifyExit()
+				return
+			}
 		}
 
 		svc.mu.Lock()
@@ -1639,6 +1828,7 @@ func shutdownServices(
 	reaper *centralReaper,
 	timings TimingConfig,
 	stderrW *syncLineWriter,
+	afterManagerStopped func(),
 ) {
 	for _, svc := range []*managedService{ingSvc, mgrSvc, supSvc} {
 		if svc == nil {
@@ -1653,6 +1843,9 @@ func shutdownServices(
 	stopSingleService(ingSvc, reaper, timings.DrainTimeout+timings.IngressDrainGraceExtra, false, 0, timings.SIGKILLReapWait, timings.ChildIODrainTimeout, stderrW)
 	// 2. SIGTERM Manager; wait up to 15s; then SIGKILL.
 	stopSingleService(mgrSvc, reaper, timings.ManagerShutdownTimeout, false, 0, timings.SIGKILLReapWait, timings.ChildIODrainTimeout, stderrW)
+	if afterManagerStopped != nil {
+		afterManagerStopped()
+	}
 	// 3. SIGTERM Supervisor; wait up to 15s; then kill and reap its process group (CPA).
 	stopSingleService(supSvc, reaper, timings.SupervisorShutdownTimeout, true, timings.ProcessGroupKillGrace, timings.SIGKILLReapWait, timings.ChildIODrainTimeout, stderrW)
 }
@@ -1960,6 +2153,131 @@ func waitUpgradeWorkerStartup(
 			pollTimer.Stop()
 		case <-deadlineTimer.C:
 			pollTimer.Stop()
+			return false, fmt.Sprintf("socket not ready after %s", timeout), nil, false
+		case err := <-fatalErrCh:
+			pollTimer.Stop()
+			return false, "", err, false
+		case <-shutdownCtx.Done():
+			pollTimer.Stop()
+			return false, "", nil, true
+		case <-ctx.Done():
+			pollTimer.Stop()
+			return false, "", nil, true
+		}
+	}
+}
+
+func waitBackfillReaderStartup(
+	ctx, shutdownCtx context.Context,
+	svc *managedService,
+	firstStart <-chan struct{},
+	fatalErrCh <-chan error,
+	socketPath string,
+	timings TimingConfig,
+) (ready bool, reason string, fatalErr error, canceled bool) {
+	timeout := timings.BackfillReaderReadyTimeout
+	if timeout <= 0 {
+		timeout = BackfillReaderReadyTimeout
+	}
+	pollInterval := timings.ReadinessPollInterval
+	if pollInterval <= 0 {
+		pollInterval = DefaultReadinessPollInterval
+	}
+
+	deadlineTimer := time.NewTimer(timeout)
+	defer deadlineTimer.Stop()
+
+	prematureExitReason := func() (string, bool) {
+		if failures := svc.nonZeroFailureCount(); failures > 0 {
+			return "exited non-zero before becoming ready", true
+		}
+		if exits := svc.totalExitCount(); exits > 0 {
+			return "exited cleanly before becoming ready", true
+		}
+		select {
+		case <-svc.doneCh:
+			return "supervision exited before becoming ready", true
+		default:
+		}
+		return "", false
+	}
+
+	started := false
+	for {
+		if shutdownCtx.Err() != nil || ctx.Err() != nil {
+			return false, "", nil, true
+		}
+		if reason, exited := prematureExitReason(); exited {
+			return false, reason, nil, false
+		}
+		if !started {
+			select {
+			case <-firstStart:
+				started = true
+			default:
+			}
+		}
+		if !started {
+			select {
+			case <-firstStart:
+				started = true
+				continue
+			case <-svc.exitNotify:
+				continue
+			case <-svc.doneCh:
+				continue
+			case <-deadlineTimer.C:
+				if shutdownCtx.Err() != nil || ctx.Err() != nil {
+					return false, "", nil, true
+				}
+				return false, fmt.Sprintf("did not start within %s", timeout), nil, false
+			case err := <-fatalErrCh:
+				return false, "", err, false
+			case <-shutdownCtx.Done():
+				return false, "", nil, true
+			case <-ctx.Done():
+				return false, "", nil, true
+			}
+		}
+
+		startGen := svc.startCount()
+		if socketPath == "" {
+			if svc.markReadyForRetire(startGen) {
+				return true, "", nil, false
+			}
+			if reason, exited := prematureExitReason(); exited {
+				return false, reason, nil, false
+			}
+			return false, "exited before becoming ready", nil, false
+		}
+		if backfillReaderHealthOK(ctx, socketPath, max(pollInterval*2, 250*time.Millisecond)) {
+			if svc.markReadyForRetire(startGen) {
+				return true, "", nil, false
+			}
+			if reason, exited := prematureExitReason(); exited {
+				return false, reason, nil, false
+			}
+			return false, "exited before becoming ready", nil, false
+		}
+		if shutdownCtx.Err() != nil || ctx.Err() != nil {
+			return false, "", nil, true
+		}
+		if reason, exited := prematureExitReason(); exited {
+			return false, reason, nil, false
+		}
+
+		pollTimer := time.NewTimer(pollInterval)
+		select {
+		case <-pollTimer.C:
+		case <-svc.exitNotify:
+			pollTimer.Stop()
+		case <-svc.doneCh:
+			pollTimer.Stop()
+		case <-deadlineTimer.C:
+			pollTimer.Stop()
+			if shutdownCtx.Err() != nil || ctx.Err() != nil {
+				return false, "", nil, true
+			}
 			return false, fmt.Sprintf("socket not ready after %s", timeout), nil, false
 		case err := <-fatalErrCh:
 			pollTimer.Stop()

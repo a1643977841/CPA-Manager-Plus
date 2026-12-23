@@ -236,6 +236,9 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	if err := configureUpgradeWorker(ctx, &supCfg); err != nil {
 		return rollbackPreSupervision(FailureCodeManagerStartupFailed, prepared.DataDir, err, ctrlSrv)
 	}
+	if err := configureBackfillReader(ctx, &supCfg); err != nil {
+		return rollbackPreSupervision(FailureCodeManagerStartupFailed, prepared.DataDir, err, ctrlSrv)
+	}
 
 	tr, err := RunSupervisorWithSlotTransition(ctx, supCfg)
 	stop()
