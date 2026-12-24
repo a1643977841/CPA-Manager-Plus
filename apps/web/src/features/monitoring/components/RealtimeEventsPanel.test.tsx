@@ -929,4 +929,19 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).not.toContain(`<span>h:${validHash}</span>`);
     expect(markup).not.toContain('<span>k:');
   });
+
+  it('omits trailing masked suffix from API Key line when a distinct key name is present', () => {
+    const markup = renderPanel(
+      baseRow({
+        apiKeyHash: 'aabbccddeeff0011',
+        apiKeyLabel: 'OMP',
+        apiKeyMasked: '…i671',
+        apiKeyDisplayName: 'OMP (…i671)',
+      })
+    );
+
+    expect(markup).toContain('>API Key: OMP</small>');
+    expect(markup).not.toContain('API Key: OMP (…i671)');
+    expect(markup).toContain('Masked key: …i671');
+  });
 });

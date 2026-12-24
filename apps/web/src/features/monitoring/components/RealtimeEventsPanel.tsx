@@ -250,21 +250,31 @@ const resolveUsageTooltipPosition = (anchor: HTMLElement): UsageTooltipPosition 
       };
 };
 
+const stripTrailingKeyMaskFromDisplayName = (displayName: string, masked: string): string => {
+  if (!displayName) return '';
+  const suffixIndex = displayName.indexOf(' · ');
+  const basePart = suffixIndex >= 0 ? displayName.slice(0, suffixIndex) : displayName;
+  const statusSuffix = suffixIndex >= 0 ? displayName.slice(suffixIndex) : '';
+  const cleanedBase = masked
+    ? basePart.replace(` (${masked})`, '').trim()
+    : basePart.replace(/\s+\((?:…|\.{3,}|[*•]{2,})[^)]+\)$/, '').trim();
+  if (!cleanedBase) return displayName;
+  return `${cleanedBase}${statusSuffix}`;
+};
+
 const buildRealtimeApiKeyDisplay = (row: MonitoringEventRow, t: TFunction) => {
   const displayName = formatReadableText(row.apiKeyDisplayName);
   const label = formatReadableText(row.apiKeyLabel);
   const masked = formatReadableText(row.apiKeyMasked);
   const hash = formatReadableText(row.apiKeyHash);
   const shortHash = formatShortHash(hash);
-  const display =
-    displayName ||
-    (label && masked && label !== masked && !masked.startsWith('sha256:')
-      ? `${label} (${masked})`
-      : label || masked || shortHash);
-
-  if (!display) {
-    return null;
-  }
+  const hasDistinctLabel = Boolean(label && label !== masked);
+  const display = hasDistinctLabel
+    ? displayName
+      ? stripTrailingKeyMaskFromDisplayName(displayName, masked)
+      : label
+    : masked || displayName || shortHash;
+  if (!display) return null;
 
   const titleParts = [
     `${t('monitoring.realtime_api_key_label')}: ${display}`,
