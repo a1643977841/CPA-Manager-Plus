@@ -1850,6 +1850,9 @@ func TestCompletedUpgradeBridgeV8CredentialsAndOAuth(t *testing.T) {
 	manager := collector.NewManager(cfg, st)
 	t.Cleanup(func() { manager.Stop() })
 	serverApp := httpapi.New(cfg, st, manager)
+	if _, err := wireEmbeddedIdentity(serverApp, st, rt); err != nil {
+		t.Fatalf("wireEmbeddedIdentity: %v", err)
+	}
 	var canonical *upgradeCanonicalServer
 	if err := attachCompletedUpgradeRouting(t.Context(), cfg, st, serverApp, func(context.Context) bool { return true }, upgradeCanonicalDependencies{
 		Protector:    protector,

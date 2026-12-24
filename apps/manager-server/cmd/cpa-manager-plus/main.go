@@ -47,6 +47,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	identitystoreports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identitystore"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradeoperation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	bootstrapservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrapdiscovery"
@@ -489,35 +490,6 @@ func runServerWithOptions(options legacypreflight.Options) {
 		}()
 	}
 	serverApp.AppContext().DatabaseMaintenance = walMaintenance
-	runtimeMode := model.RuntimeModeExternal
-	var runtimeClient runtimeservice.RuntimeClient
-	var artifactClient *runtimeservice.ArtifactClient
-	if cfg.EmbeddedRuntimeConfigured() {
-		runtimeMode = model.RuntimeModeEmbedded
-		tokenSource := runtimeservice.NewFileRuntimeTokenSource(cfg.RuntimeTokenFile)
-		runtimeClient = runtimeservice.NewEmbeddedClientWithTokenSource(
-			cfg.RuntimeURL,
-			tokenSource,
-		)
-		artifactClient = runtimeservice.NewArtifactClientWithTokenSource(
-			cfg.RuntimeURL,
-			tokenSource,
-		)
-	} else {
-		managerConfigService := serverApp.AppContext().ManagerConfigService
-		runtimeClient = runtimeservice.NewExternalClientWithConnectionSource(
-			func(statusCtx context.Context) (string, string, error) {
-				externalConfig, _, _, resolveErr := managerConfigService.ResolveManagerConfigWithSource(statusCtx)
-				if resolveErr != nil {
-					return "", "", resolveErr
-				}
-				return externalConfig.CPAConnection.CPABaseURL, externalConfig.CPAConnection.ManagementKey, nil
-			},
-		)
-	}
-	serverApp.AppContext().CPAUpdateService = cpaupdateservice.New(db, runtimeClient, runtimeMode).
-		WithArtifactClient(artifactClient).
-		WithProductCompleteProbe(newServerProductCompleteProbe(serverApp))
 	recoveryCtx, cancelRecovery := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := serverApp.AppContext().CodexInspectionService.Recover(recoveryCtx); err != nil && !errors.Is(err, codexinspectionservice.ErrTrialHoldActive) {
 		log.Printf("recover codex inspection runs: %v", err)
@@ -603,88 +575,15 @@ func runServerWithOptions(options legacypreflight.Options) {
 
 	codexInspectionWorker := worker.NewCodexInspectionWorker(serverApp.AppContext().Store, serverApp.AppContext().CodexInspectionService)
 	codexInspectionWorker.SetInitialDelay(12 * time.Second)
-	var identityProcessInstanceID string
-	var mutationSvc *identitymutation.Service
-	var credentialDeleteSvc *credentialdeletemutation.Service
-	identityClock := identitymutation.NewMonotonicMillis(nil)
-	if cfg.EmbeddedRuntimeConfigured() {
-		instanceID, err := identity.NewAPIKeyID()
-		if err != nil {
-			log.Fatalf("create identity process instance: %v", err)
-		}
-		identityProcessInstanceID = string(instanceID)
-		mutationRepo, ok := db.Identities.(identitystoreports.MutationRepository)
-		if !ok {
-			log.Fatal("identity store does not support API-key mutation intents")
-		}
-		mutationSvc, err = identitymutation.NewService(identitymutation.Config{
-			RuntimeObserver:   runtimeClient,
-			InventoryClient:   cpaidentityinventory.New(nil, nil),
-			Repository:        mutationRepo,
-			ProcessInstanceID: identityProcessInstanceID,
-			TimeSource:        identityClock,
-		})
-		if err != nil {
-			log.Fatalf("initialize API-key mutation service: %v", err)
-		}
-		serverApp.AppContext().ProxyService.SetAPIKeyMutationService(mutationSvc)
-		credentialRepo, ok := db.Identities.(identitystoreports.CredentialDeleteRepository)
-		if !ok {
-			log.Fatal("identity store does not support credential delete intents")
-		}
-		credentialDeleteSvc, err = credentialdeletemutation.NewService(credentialdeletemutation.Config{
-			RuntimeObserver:   runtimeClient,
-			Repository:        credentialRepo,
-			ProcessInstanceID: identityProcessInstanceID,
-			TimeSource:        identityClock,
-		})
-		if err != nil {
-			log.Fatalf("initialize credential delete service: %v", err)
-		}
-		serverApp.AppContext().ProxyService.SetCredentialDeleteService(credentialDeleteSvc)
-	}
-	// Only after the complete writable Manager graph is assembled do unrelated
-	// routes become reachable. The fixed discovery path remains captured by the
-	// outer handler for its independent Bootstrap lifecycle. Graph readiness
-	// grants no Completed authority; the invalidated projection stays unavailable.
-	upgradeUsageSvc := usageapp.New(identityusagerepo.New(db.SQLDB()), func() usageapp.CollectionPhase { return collectionPhaseFor(manager.Status().Collector) })
-	upgradeKeysHandler, closeUpgradeKeys, err := newUpgradeAPIKeysHandler(upgradeAPIKeysConfig{
-		DB: db.SQLDB(), Protector: protector, Runtime: runtimeClient,
-		SupervisorRoots: cfg.TrustedSupervisorRoots(),
-		Usage:           upgradeUsageSvc,
-		WakeProjection:  identityProjectionWorker.Wake,
-	})
-	if err != nil {
-		log.Fatalf("initialize upgraded key workspace failed: %v", err)
-	}
-	defer closeUpgradeKeys()
+	runtimeWiring, err := wireLegacyOrUpgradeRuntime(ctx, cfg, db, serverApp, manager, collectorWorker, protector, startupHandler, identityProjectionWorker.Wake)
+	defer runtimeWiring.close()
 	defer func() {
 		stopCtx, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancelStop()
 		_ = manager.StopAndWait(stopCtx)
 	}()
-	attachUpgradeUsageStartupObserver(manager, upgradeUsageStartupConfig{
-		DB:                   db.SQLDB(),
-		Store:                db,
-		Protector:            protector,
-		Runtime:              runtimeClient,
-		ManagerConfigService: serverApp.AppContext().ManagerConfigService,
-		Usage:                upgradeUsageSvc,
-		Rejection:            upgradeKeysHandler.rejection,
-		CollectorWorker:      collectorWorker,
-	})
-	serverApp.SetUpgradeAPIKeys(upgradeKeysHandler.serveHTTP)
-	var upgradeCanonical *upgradeCanonicalServer
-	var reconcilerDesiredStore runtimeservice.DesiredStateStore = db
-	if err := attachCompletedUpgradeRouting(ctx, cfg, db, serverApp, upgradeKeysHandler.gatewayAdmitted, upgradeCanonicalDependencies{
-		Protector:       protector,
-		Workspace:       upgradeKeysHandler,
-		Runtime:         runtimeClient,
-		CollectorWorker: collectorWorker,
-		DesiredStateOut: &reconcilerDesiredStore,
-		Startup:         startupHandler,
-		CanonicalOut:    &upgradeCanonical,
-	}); err != nil {
+	upgradeCanonical := runtimeWiring.canonical
+	if err != nil {
 		if ctx.Err() != nil {
 			shutdownHTTPServer(server, freshHTTPShutdownTimeout)
 			if pprofServer != nil {
@@ -699,78 +598,9 @@ func runServerWithOptions(options legacypreflight.Options) {
 			upgradeCanonical.Wait()
 			return
 		}
-		failStartup("attach completed upgrade routing: %v", err)
+		failStartup("wire runtime: %v", err)
 	}
-	var runtimeReconciler *runtimeservice.Reconciler
-	if cfg.EmbeddedRuntimeConfigured() {
-		runtimeReconciler = runtimeservice.NewReconciler(
-			runtimeClient,
-			reconcilerDesiredStore,
-			runtimeservice.DefaultReconcileInterval,
-			log.Printf,
-		)
-	}
-	startupHandler.SetTrialReadiness(legacyOrUpgradeTrialReadiness(cfg, upgradeCanonical, reconcilerDesiredStore, runtimeClient, runtimeReconciler))
-	startupHandler.SetReady(serverApp.Handler())
-	if cfg.EmbeddedRuntimeConfigured() {
-		bgWG.Add(1)
-		go func() {
-			defer bgWG.Done()
-			runtimeReconciler.Run(ctx)
-		}()
-		managerConfigSvc := serverApp.AppContext().ManagerConfigService
-		identityReconcileSvc, err := identityreconcile.NewService(identityreconcile.Config{
-			RuntimeObserver: runtimeClient,
-			ConnectionResolver: func(connCtx context.Context) (string, string, error) {
-				setup, ok, err := managerConfigSvc.ResolveSetup(connCtx)
-				if err != nil {
-					return "", "", err
-				}
-				if !ok {
-					return "", "", errors.New("CPA connection setup is not available")
-				}
-				return setup.CPAUpstreamURL, setup.ManagementKey, nil
-			},
-			InventoryClient:   cpaidentityinventory.New(nil, nil),
-			IdentityRepo:      db.Identities,
-			ProcessInstanceID: identityProcessInstanceID,
-			TimeSource:        identityClock,
-			BeforeCapture: func(captureCtx context.Context) error {
-				return retryIdentityForwardCompletions(captureCtx,
-					mutationSvc.RetryForwardCompletions, credentialDeleteSvc.RetryForwardCompletions)
-			},
-			CredentialDeletePhysicalObserver: func(captureCtx context.Context, baseURL, managementKey, runtimeIdentity string) (map[string]identitystoreports.PhysicalSourceEvidence, error) {
-				pending, err := credentialDeleteSvc.PendingPhysicalSources(captureCtx, runtimeIdentity)
-				if err != nil {
-					return nil, err
-				}
-				evidence := make(map[string]identitystoreports.PhysicalSourceEvidence, len(pending))
-				client := cpaauthfiles.New(nil)
-				for _, item := range pending {
-					present, probeErr := client.PhysicalFileExists(captureCtx, baseURL, managementKey, item.PhysicalName)
-					if probeErr != nil {
-						continue
-					}
-					if present {
-						evidence[item.IntentID] = identitystoreports.PhysicalSourcePresent
-					} else {
-						evidence[item.IntentID] = identitystoreports.PhysicalSourceAbsent
-					}
-				}
-				return evidence, nil
-			},
-		})
-		if err != nil {
-			log.Fatalf("initialize identity reconcile service: %v", err)
-		}
-		identityWorker := identityreconcile.NewWorker(identityReconcileSvc, log.Printf)
-		identityWorker.SetPeriodicPhaseOffset(15 * time.Second)
-		bgWG.Add(1)
-		go func() {
-			defer bgWG.Done()
-			identityWorker.Run(ctx)
-		}()
-	}
+	runtimeWiring.startWorkers(ctx, &bgWG)
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
@@ -924,6 +754,228 @@ func runServerWithOptions(options legacypreflight.Options) {
 			},
 		},
 	)
+}
+
+type legacyOrUpgradeRuntimeWiring struct {
+	canonical         *upgradeCanonicalServer
+	runtimeReconciler *runtimeservice.Reconciler
+	identityWorker    *identityreconcile.Worker
+	closeUpgradeKeys  func()
+}
+
+// wireLegacyOrUpgradeRuntime assembles the runtime-dependent graph and makes
+// it visible only once authority, mutation policy and trial readiness agree.
+// Workers start separately, after the initial Ingress publication attempt.
+func wireLegacyOrUpgradeRuntime(
+	ctx context.Context,
+	cfg config.Config,
+	db *store.Store,
+	serverApp *httpapi.Server,
+	manager *collector.Manager,
+	collectorWorker *worker.CollectorWorker,
+	protector *security.Protector,
+	startup *startupHTTPHandler,
+	wakeProjection func(),
+) (*legacyOrUpgradeRuntimeWiring, error) {
+	wiring := &legacyOrUpgradeRuntimeWiring{}
+	authority := loadCompletedUpgradeRouting(ctx, upgradeoperation.New(db.SQLDB()))
+	dep := upgradeCanonicalDependencies{authority: &authority}
+	if authority.err != nil {
+		return wiring, attachCompletedUpgradeRouting(ctx, cfg, db, serverApp, nil, dep)
+	}
+	legacy := authority.op.Stage == ""
+	embedded := cfg.EmbeddedRuntimeConfigured() && (legacy || authority.evidence.TargetMode == model.UpgradeTargetManaged)
+	appCtx := serverApp.AppContext()
+	var runtimeClient runtimeservice.RuntimeClient
+	var artifactClient *runtimeservice.ArtifactClient
+	if embedded {
+		tokenSource := runtimeservice.NewFileRuntimeTokenSource(cfg.RuntimeTokenFile)
+		runtimeClient = runtimeservice.NewEmbeddedClientWithTokenSource(cfg.RuntimeURL, tokenSource)
+		artifactClient = runtimeservice.NewArtifactClientWithTokenSource(cfg.RuntimeURL, tokenSource)
+		identityWorker, err := wireEmbeddedIdentity(serverApp, db, runtimeClient)
+		if err != nil {
+			return wiring, err
+		}
+		wiring.identityWorker = identityWorker
+	} else if legacy {
+		runtimeClient = runtimeservice.NewExternalClientWithConnectionSource(
+			func(statusCtx context.Context) (string, string, error) {
+				externalConfig, _, _, err := appCtx.ManagerConfigService.ResolveManagerConfigWithSource(statusCtx)
+				if err != nil {
+					return "", "", err
+				}
+				return externalConfig.CPAConnection.CPABaseURL, externalConfig.CPAConnection.ManagementKey, nil
+			},
+		)
+	}
+	if legacy {
+		mode := model.RuntimeModeExternal
+		if embedded {
+			mode = model.RuntimeModeEmbedded
+		}
+		appCtx.CPAUpdateService = cpaupdateservice.New(db, runtimeClient, mode).
+			WithArtifactClient(artifactClient).
+			WithProductCompleteProbe(newServerProductCompleteProbe(serverApp))
+	}
+	upgradeUsageSvc := usageapp.New(identityusagerepo.New(db.SQLDB()), func() usageapp.CollectionPhase { return collectionPhaseFor(manager.Status().Collector) })
+	upgradeKeysHandler, closeUpgradeKeys, err := newUpgradeAPIKeysHandler(upgradeAPIKeysConfig{
+		DB: db.SQLDB(), Protector: protector, Runtime: runtimeClient,
+		SupervisorRoots: cfg.TrustedSupervisorRoots(),
+		Usage:           upgradeUsageSvc,
+		WakeProjection:  wakeProjection,
+	})
+	if err != nil {
+		return wiring, fmt.Errorf("initialize upgraded key workspace: %w", err)
+	}
+	wiring.closeUpgradeKeys = closeUpgradeKeys
+	attachUpgradeUsageStartupObserver(manager, upgradeUsageStartupConfig{
+		DB:                   db.SQLDB(),
+		Store:                db,
+		Protector:            protector,
+		Runtime:              runtimeClient,
+		ManagerConfigService: appCtx.ManagerConfigService,
+		Usage:                upgradeUsageSvc,
+		Rejection:            upgradeKeysHandler.rejection,
+		CollectorWorker:      collectorWorker,
+	})
+	serverApp.SetUpgradeAPIKeys(upgradeKeysHandler.serveHTTP)
+	trialReadiness := func(canonical *upgradeCanonicalServer, desiredStore runtimeservice.DesiredStateStore) middleware.TrialReadinessFunc {
+		if embedded {
+			// The upgrade desired store already holds the lifecycle lock during
+			// reconciliation. Use the raw client, not the lock-taking adapter.
+			wiring.runtimeReconciler = runtimeservice.NewReconciler(runtimeClient, desiredStore, runtimeservice.DefaultReconcileInterval, log.Printf)
+		}
+		return legacyOrUpgradeTrialReadiness(cfg, canonical, desiredStore, runtimeClient, wiring.runtimeReconciler)
+	}
+	if legacy {
+		// No Completed upgrade authority is published for a legacy store.
+		startup.SetTrialReadiness(trialReadiness(nil, db))
+		startup.SetReady(serverApp.Handler())
+		return wiring, nil
+	}
+	dep.Protector = protector
+	dep.Workspace = upgradeKeysHandler
+	dep.Runtime = runtimeClient
+	dep.Artifact = artifactClient
+	dep.CollectorWorker = collectorWorker
+	dep.Startup = startup
+	dep.CanonicalOut = &wiring.canonical
+	dep.trialReadiness = trialReadiness
+	return wiring, attachCompletedUpgradeRouting(ctx, cfg, db, serverApp, upgradeKeysHandler.gatewayAdmitted, dep)
+}
+
+func (w *legacyOrUpgradeRuntimeWiring) close() {
+	if w == nil {
+		return
+	}
+	if w.closeUpgradeKeys != nil {
+		w.closeUpgradeKeys()
+	}
+}
+
+func (w *legacyOrUpgradeRuntimeWiring) startWorkers(ctx context.Context, wg *sync.WaitGroup) {
+	if w == nil {
+		return
+	}
+	if w.runtimeReconciler != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.runtimeReconciler.Run(ctx)
+		}()
+	}
+	if w.identityWorker != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.identityWorker.Run(ctx)
+		}()
+	}
+}
+
+func wireEmbeddedIdentity(serverApp *httpapi.Server, db *store.Store, runtimeClient runtimeservice.RuntimeClient) (*identityreconcile.Worker, error) {
+	instanceID, err := identity.NewAPIKeyID()
+	if err != nil {
+		return nil, fmt.Errorf("create identity process instance: %w", err)
+	}
+	identityClock := identitymutation.NewMonotonicMillis(nil)
+	mutationRepo, ok := db.Identities.(identitystoreports.MutationRepository)
+	if !ok {
+		return nil, errors.New("identity store does not support API-key mutation intents")
+	}
+	mutationSvc, err := identitymutation.NewService(identitymutation.Config{
+		RuntimeObserver:   runtimeClient,
+		InventoryClient:   cpaidentityinventory.New(nil, nil),
+		Repository:        mutationRepo,
+		ProcessInstanceID: string(instanceID),
+		TimeSource:        identityClock,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize API-key mutation service: %w", err)
+	}
+	credentialRepo, ok := db.Identities.(identitystoreports.CredentialDeleteRepository)
+	if !ok {
+		return nil, errors.New("identity store does not support credential delete intents")
+	}
+	credentialDeleteSvc, err := credentialdeletemutation.NewService(credentialdeletemutation.Config{
+		RuntimeObserver:   runtimeClient,
+		Repository:        credentialRepo,
+		ProcessInstanceID: string(instanceID),
+		TimeSource:        identityClock,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize credential delete service: %w", err)
+	}
+	appCtx := serverApp.AppContext()
+	identityReconcileSvc, err := identityreconcile.NewService(identityreconcile.Config{
+		RuntimeObserver: runtimeClient,
+		ConnectionResolver: func(connCtx context.Context) (string, string, error) {
+			setup, ok, err := appCtx.ManagerConfigService.ResolveSetup(connCtx)
+			if err != nil {
+				return "", "", err
+			}
+			if !ok {
+				return "", "", errors.New("CPA connection setup is not available")
+			}
+			return setup.CPAUpstreamURL, setup.ManagementKey, nil
+		},
+		InventoryClient:   cpaidentityinventory.New(nil, nil),
+		IdentityRepo:      db.Identities,
+		ProcessInstanceID: string(instanceID),
+		TimeSource:        identityClock,
+		BeforeCapture: func(captureCtx context.Context) error {
+			return retryIdentityForwardCompletions(captureCtx,
+				mutationSvc.RetryForwardCompletions, credentialDeleteSvc.RetryForwardCompletions)
+		},
+		CredentialDeletePhysicalObserver: func(captureCtx context.Context, baseURL, managementKey, runtimeIdentity string) (map[string]identitystoreports.PhysicalSourceEvidence, error) {
+			pending, err := credentialDeleteSvc.PendingPhysicalSources(captureCtx, runtimeIdentity)
+			if err != nil {
+				return nil, err
+			}
+			evidence := make(map[string]identitystoreports.PhysicalSourceEvidence, len(pending))
+			client := cpaauthfiles.New(nil)
+			for _, item := range pending {
+				present, probeErr := client.PhysicalFileExists(captureCtx, baseURL, managementKey, item.PhysicalName)
+				if probeErr != nil {
+					continue
+				}
+				if present {
+					evidence[item.IntentID] = identitystoreports.PhysicalSourcePresent
+				} else {
+					evidence[item.IntentID] = identitystoreports.PhysicalSourceAbsent
+				}
+			}
+			return evidence, nil
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize identity reconcile service: %w", err)
+	}
+	appCtx.ProxyService.SetAPIKeyMutationService(mutationSvc)
+	appCtx.ProxyService.SetCredentialDeleteService(credentialDeleteSvc)
+	identityWorker := identityreconcile.NewWorker(identityReconcileSvc, log.Printf)
+	identityWorker.SetPeriodicPhaseOffset(15 * time.Second)
+	return identityWorker, nil
 }
 
 func newUsageArchiveRetentionWorker(cfg config.Config, serverApp *httpapi.Server) *worker.UsageArchiveRetentionWorker {
@@ -1260,15 +1312,8 @@ func legacyOrUpgradeTrialReadiness(
 	reconciler *runtimeservice.Reconciler,
 ) middleware.TrialReadinessFunc {
 	return func(ctx context.Context) (middleware.TrialReadinessStatus, bool) {
-		if !cfg.EmbeddedRuntimeConfigured() {
-			return middleware.TrialReadinessStatus{
-				Required: false,
-				Ready:    true,
-				Failed:   false,
-				Reason:   "external_mode",
-			}, true
-		}
-		if upgradeCanonical != nil && upgradeCanonical.targetMode != model.UpgradeTargetManaged {
+		if (upgradeCanonical == nil && !cfg.EmbeddedRuntimeConfigured()) ||
+			(upgradeCanonical != nil && upgradeCanonical.targetMode == model.UpgradeTargetExternal) {
 			return middleware.TrialReadinessStatus{
 				Required: false,
 				Ready:    true,
