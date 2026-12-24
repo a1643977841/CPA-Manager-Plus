@@ -27,7 +27,7 @@ import { FreshKeyDetails, FreshKeyRenameModal } from './FreshKeyDetails';
 import { FreshKeyRevocation } from './FreshKeyRevocation';
 import { FreshKeyRegenerate } from './FreshKeyRegenerate';
 import { AccessInfoSummary, type AccessInfo } from './FreshAccessInfo';
-import { parseUsageSummary, type UsageSummary } from './freshKeyUsage';
+import { formatKeyPreviewDisplay, parseUsageSummary, type UsageSummary } from './freshKeyUsage';
 import {
   customSecretValidationTextKey,
   effectBlockerTextKey,
@@ -2567,7 +2567,7 @@ export function FreshApiKeys({
                 label: (
                   <span className="key-tab-label">
                     <span>{k('workspaceTabKeys')}</span>
-                    <span className="key-tab-badge">{keys === null ? '—' : savedCount}</span>
+                    <span className="key-tab-badge">{keys === null ? '--' : savedCount}</span>
                   </span>
                 ),
               },
@@ -2653,7 +2653,7 @@ export function FreshApiKeys({
                   items={(['saved', 'all', 'replaced'] as const).map((value) => {
                     const count =
                       keys === null
-                        ? '—'
+                        ? '--'
                         : value === 'all'
                           ? keys.length
                           : value === 'saved'
@@ -2923,7 +2923,7 @@ export function FreshApiKeys({
           ? (keys || []).find((item) => item.id === pendingOp.targetId) || null
           : null;
         const affectedLabel = affectedKey
-          ? `${keyDisplayName(affectedKey, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))} (${affectedKey.maskedPreview})`
+          ? `${keyDisplayName(affectedKey, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))} (${formatKeyPreviewDisplay(affectedKey.maskedPreview)})`
           : pendingOp?.targetId || '';
         return (
           <>
@@ -3329,7 +3329,7 @@ export function FreshApiKeys({
                   </details>
                 )}
               <p>
-                <code>{recoveryKey.key.maskedPreview}</code>
+                <code>{formatKeyPreviewDisplay(recoveryKey.key.maskedPreview)}</code>
               </p>
               {canDismissRecovery && !recoveryRetired && (
                 <p className="key-field-help">{k('recoveryManageLaterHelp')}</p>
