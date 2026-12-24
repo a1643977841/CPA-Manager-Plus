@@ -2888,7 +2888,10 @@
     "duration_minute": "{{minutes}} 分钟",
     "duration_less_than_minute": "小于 1 分钟",
     "refresh_button": "刷新额度",
-    "fetch_all": "获取全部"
+    "fetch_all": "获取全部",
+    "verify_account": "请验证账号以继续。",
+    "open_verification_link": "打开验证链接",
+    "open_appeal_link": "打开申诉链接"
   },
   "antigravity_subscription": {
     "subscription_label": "订阅",

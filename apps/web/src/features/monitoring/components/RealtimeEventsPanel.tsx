@@ -12,6 +12,7 @@ import {
 import { createPortal } from 'react-dom';
 import type { TFunction } from 'i18next';
 import { Button } from '@/components/ui/Button';
+import { ErrorActionLink } from '@/components/common/ErrorActionLink';
 import { IconCopy, IconEye, IconEyeOff, IconFilter } from '@/components/ui/icons';
 import { PaginationControls } from '@/features/monitoring/components/MonitoringShared';
 import { MonitoringPanel } from '@/features/monitoring/components/MonitoringPanel';
@@ -21,6 +22,7 @@ import type { MonitoringEventRow } from '@/features/monitoring/hooks/useMonitori
 import type { AccountDisplayMode } from '@/features/monitoring/accountOverviewState';
 import { useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
+import { extractAntigravityActionLinkFromText } from '@/utils/antigravityErrorLinks';
 import { maskSensitiveText, truncateText } from '@/utils/format';
 import { getPlanLabel, getPlanPresentation, type PlanDisplayMode } from '@/utils/plans';
 import {
@@ -549,6 +551,9 @@ const buildRequestDiagnosticDetails = (row: MonitoringEventRow, t: TFunction, lo
   if (!row.failed) return null;
 
   const summary = maskSensitiveText(row.failSummary || '');
+  const actionLink = extractAntigravityActionLinkFromText(summary, {
+    provider: row.provider,
+  });
   const diagnostics = buildHeaderDiagnosticParts(row, t, locale, 'full');
   if (!row.failStatusCode && !summary && diagnostics.length === 0) return null;
   const statusText = row.failStatusCode
@@ -559,6 +564,7 @@ const buildRequestDiagnosticDetails = (row: MonitoringEventRow, t: TFunction, lo
     statusCode: row.failStatusCode,
     statusText,
     summary,
+    actionLink,
     diagnostics,
     label: buildRequestDiagnosticMetaText(row, t, locale),
     copyText: [statusText, summary, ...diagnostics].filter(Boolean).join('\n'),
@@ -620,11 +626,33 @@ function RealtimeRequestDiagnosticStatus({
     });
   }, [updateTooltipPosition]);
 
+  const suppressNextFocusOpenRef = useRef(false);
+
+  const focusTriggerWithoutReopen = useCallback(() => {
+    suppressNextFocusOpenRef.current = true;
+    try {
+      triggerRef.current?.focus();
+    } finally {
+      suppressNextFocusOpenRef.current = false;
+    }
+  }, []);
   const showTooltip = useCallback(() => {
     clearCloseTimer();
     updateTooltipPosition();
     setOpen(true);
   }, [clearCloseTimer, updateTooltipPosition]);
+
+  const handleTriggerFocus = useCallback(
+    (event: FocusEvent<HTMLSpanElement>) => {
+      if (event.target !== event.currentTarget) return;
+      if (suppressNextFocusOpenRef.current) {
+        suppressNextFocusOpenRef.current = false;
+        return;
+      }
+      showTooltip();
+    },
+    [showTooltip]
+  );
 
   const requestHideTooltip = useCallback(() => {
     clearCloseTimer();
@@ -652,11 +680,59 @@ function RealtimeRequestDiagnosticStatus({
     [requestHideTooltip]
   );
 
-  const handleKeyDown = useCallback((event: KeyboardEvent<HTMLSpanElement>) => {
-    if (event.key !== 'Escape') return;
-    event.preventDefault();
-    setOpen(false);
+  const getTooltipFocusables = useCallback((): HTMLElement[] => {
+    if (!tooltipRef.current) return [];
+    return Array.from(
+      tooltipRef.current.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    );
   }, []);
+
+  const handleKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLSpanElement>) => {
+      if (event.target !== event.currentTarget) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setOpen(false);
+        return;
+      }
+      if (event.key === 'Tab' && !event.shiftKey && open) {
+        const focusables = getTooltipFocusables();
+        if (focusables.length > 0) {
+          event.preventDefault();
+          focusables[0].focus();
+        }
+      }
+    },
+    [getTooltipFocusables, open]
+  );
+
+  const handleTooltipKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLSpanElement>) => {
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setOpen(false);
+        focusTriggerWithoutReopen();
+        return;
+      }
+      if (event.key === 'Tab') {
+        const focusables = getTooltipFocusables();
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey && event.target === first) {
+          event.preventDefault();
+          triggerRef.current?.focus();
+        } else if (!event.shiftKey && event.target === last) {
+          setOpen(false);
+          focusTriggerWithoutReopen();
+        }
+      }
+    },
+    [focusTriggerWithoutReopen, getTooltipFocusables]
+  );
 
   useEffect(() => {
     return () => {
@@ -700,6 +776,7 @@ function RealtimeRequestDiagnosticStatus({
       onMouseLeave={requestHideTooltip}
       onFocus={showTooltip}
       onBlur={handleBlur}
+      onKeyDown={handleTooltipKeyDown}
     >
       <button
         type="button"
@@ -718,6 +795,9 @@ function RealtimeRequestDiagnosticStatus({
       {details.summary ? (
         <span className={styles.realtimeFailureTooltipBody}>{details.summary}</span>
       ) : null}
+      {details.actionLink ? (
+        <ErrorActionLink link={details.actionLink} variant="tooltip" />
+      ) : null}
       {details.diagnostics.map((item) => (
         <span key={item} className={styles.realtimeFailureTooltipBody}>
           {item}
@@ -735,7 +815,7 @@ function RealtimeRequestDiagnosticStatus({
       aria-label={details.label}
       onMouseEnter={showTooltip}
       onMouseLeave={requestHideTooltip}
-      onFocus={showTooltip}
+      onFocus={handleTriggerFocus}
       onBlur={handleBlur}
       onKeyDown={handleKeyDown}
     >

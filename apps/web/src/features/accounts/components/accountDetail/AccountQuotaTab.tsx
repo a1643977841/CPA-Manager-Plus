@@ -4,6 +4,7 @@ import type { JSX, ReactNode } from 'react';
 import type { ClaudeResetStatus } from '@/types';
 import { getClaudeResetsRemaining, listClaudeResetGrants } from '@/utils/quota/claudeReset';
 import { Button } from '@/components/ui/Button';
+import { ErrorActionLink } from '@/components/common/ErrorActionLink';
 import {
   DrawerEmptyBox,
   DrawerNotice,
@@ -353,6 +354,23 @@ export function AccountQuotaTab({
       {windowUsageError ? (
         <DrawerNotice tone="danger" role="alert">
           {windowUsageError}
+        </DrawerNotice>
+      ) : null}
+      {detailView.quota.error || detailView.quota.actionLink ? (
+        <DrawerNotice
+          tone="danger"
+          role="alert"
+          testId="account-quota-error-notice"
+          action={
+            detailView.quota.actionLink ? (
+              <ErrorActionLink link={detailView.quota.actionLink} variant="inline" />
+            ) : undefined
+          }
+        >
+          {detailView.quota.error ||
+            (detailView.quota.validation
+              ? t('antigravity_quota.verify_account', { defaultValue: '请验证账号以继续。' })
+              : t('common.unknown_error'))}
         </DrawerNotice>
       ) : null}
 

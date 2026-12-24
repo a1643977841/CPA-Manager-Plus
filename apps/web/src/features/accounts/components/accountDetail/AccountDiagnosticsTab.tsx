@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
+import { ErrorActionLink } from '@/components/common/ErrorActionLink';
 import {
   DrawerEmptyBox,
   DrawerNotice,
@@ -33,6 +34,8 @@ import {
   translateDetailEnum,
 } from '@/features/accounts/model/accountsPagePresentation';
 import { formatCompactNumber } from '@/utils/usage';
+import { extractAntigravityActionLinkFromText } from '@/utils/antigravityErrorLinks';
+import { maskSensitiveText } from '@/utils/format';
 import { CopyableText } from '../CopyableText';
 import { AccountDetailFieldList } from './AccountDetailFieldList';
 import styles from '@/features/accounts/AccountsPage.module.scss';
@@ -227,17 +230,28 @@ export function AccountDiagnosticsTab({
               </article>
             </div>
 
-            {activity.recentFailure ? (
-              <div className={styles.diagnosticRecentFailure}>
-                <span>{t('accounts.detail_activity_latest_failure')}</span>
-                <strong>
-                  {activity.recentFailure.reason || t('accounts.detail_event_failed_reason_empty')}
-                </strong>
-                {recentFailureMeta.length > 0 ? (
-                  <small>{recentFailureMeta.join(' · ')}</small>
-                ) : null}
-              </div>
-            ) : null}
+            {activity.recentFailure ? (() => {
+              const recentFailureActionLink = extractAntigravityActionLinkFromText(
+                maskSensitiveText(activity.recentFailure.reason || ''),
+                { provider: row.provider }
+              );
+              return (
+                <div className={styles.diagnosticRecentFailure}>
+                  <span>{t('accounts.detail_activity_latest_failure')}</span>
+                  <strong>
+                    {activity.recentFailure.reason || t('accounts.detail_event_failed_reason_empty')}
+                  </strong>
+                  {recentFailureActionLink ? (
+                    <div className={styles.diagnosticRecentFailureAction}>
+                      <ErrorActionLink link={recentFailureActionLink} variant="banner" />
+                    </div>
+                  ) : null}
+                  {recentFailureMeta.length > 0 ? (
+                    <small>{recentFailureMeta.join(' · ')}</small>
+                  ) : null}
+                </div>
+              );
+            })() : null}
 
             {events.length === 0 ? (
               <div className={styles.diagnosticActivityFooter}>
@@ -300,11 +314,22 @@ export function AccountDiagnosticsTab({
                             TTFT: <b>{formatDurationMs(event.ttft_ms)}</b>
                           </span>
                         </div>
-                        {event.failed ? (
-                          <p className={styles.diagnosticRequestFailure}>
-                            {failureReason || t('accounts.detail_event_failed_reason_empty')}
-                          </p>
-                        ) : null}
+                        {event.failed ? (() => {
+                          const failureActionLink = extractAntigravityActionLinkFromText(
+                            maskSensitiveText(event.fail_summary || failureReason || ''),
+                            { provider: row.provider }
+                          );
+                          return (
+                            <div className={styles.diagnosticRequestFailureBlock}>
+                              <p className={styles.diagnosticRequestFailure}>
+                                {failureReason || t('accounts.detail_event_failed_reason_empty')}
+                              </p>
+                              {failureActionLink ? (
+                                <ErrorActionLink link={failureActionLink} variant="inline" />
+                              ) : null}
+                            </div>
+                          );
+                        })() : null}
                       </article>
                     );
                   })}

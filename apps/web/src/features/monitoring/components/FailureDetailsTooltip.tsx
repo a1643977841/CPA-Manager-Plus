@@ -11,6 +11,8 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useIsRouteActive } from '@/router/routeActivity';
+import { ErrorActionLink } from '@/components/common/ErrorActionLink';
+import type { AntigravityErrorActionLink } from '@/utils/antigravityErrorLinks';
 import { IconCopy } from '@/components/ui/icons';
 import styles from './FailureDetailsTooltip.module.scss';
 
@@ -32,6 +34,7 @@ type FailureDetailsTooltipProps = {
   ariaLabel: string;
   statusText?: string;
   detailLines: string[];
+  actionLink?: AntigravityErrorActionLink | null;
   copyText: string;
   copyLabel: string;
   tooltipId?: string;
@@ -95,6 +98,7 @@ export function FailureDetailsTooltip({
   ariaLabel,
   statusText,
   detailLines,
+  actionLink,
   copyText,
   copyLabel,
   tooltipId,
@@ -139,12 +143,34 @@ export function FailureDetailsTooltip({
     });
   }, [updateTooltipPosition]);
 
+  const suppressNextFocusOpenRef = useRef(false);
+
+  const focusTriggerWithoutReopen = useCallback(() => {
+    suppressNextFocusOpenRef.current = true;
+    try {
+      triggerRef.current?.focus();
+    } finally {
+      suppressNextFocusOpenRef.current = false;
+    }
+  }, []);
   const showTooltip = useCallback(() => {
     if (!isRouteActive) return;
     clearCloseTimer();
     updateTooltipPosition();
     setOpen(true);
   }, [clearCloseTimer, isRouteActive, updateTooltipPosition]);
+
+  const handleTriggerFocus = useCallback(
+    (event: FocusEvent<HTMLSpanElement>) => {
+      if (event.target !== event.currentTarget) return;
+      if (suppressNextFocusOpenRef.current) {
+        suppressNextFocusOpenRef.current = false;
+        return;
+      }
+      showTooltip();
+    },
+    [showTooltip]
+  );
 
   const requestHideTooltip = useCallback(() => {
     clearCloseTimer();
@@ -172,11 +198,59 @@ export function FailureDetailsTooltip({
     [requestHideTooltip]
   );
 
-  const handleKeyDown = useCallback((event: KeyboardEvent<HTMLSpanElement>) => {
-    if (event.key !== 'Escape') return;
-    event.preventDefault();
-    setOpen(false);
+  const getTooltipFocusables = useCallback((): HTMLElement[] => {
+    if (!tooltipRef.current) return [];
+    return Array.from(
+      tooltipRef.current.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    );
   }, []);
+
+  const handleKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLSpanElement>) => {
+      if (event.target !== event.currentTarget) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setOpen(false);
+        return;
+      }
+      if (event.key === 'Tab' && !event.shiftKey && effectiveOpen) {
+        const focusables = getTooltipFocusables();
+        if (focusables.length > 0) {
+          event.preventDefault();
+          focusables[0].focus();
+        }
+      }
+    },
+    [effectiveOpen, getTooltipFocusables]
+  );
+
+  const handleTooltipKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLSpanElement>) => {
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setOpen(false);
+        focusTriggerWithoutReopen();
+        return;
+      }
+      if (event.key === 'Tab') {
+        const focusables = getTooltipFocusables();
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey && event.target === first) {
+          event.preventDefault();
+          triggerRef.current?.focus();
+        } else if (!event.shiftKey && event.target === last) {
+          setOpen(false);
+          focusTriggerWithoutReopen();
+        }
+      }
+    },
+    [focusTriggerWithoutReopen, getTooltipFocusables]
+  );
 
   useEffect(() => {
     return () => {
@@ -239,6 +313,7 @@ export function FailureDetailsTooltip({
       onMouseLeave={requestHideTooltip}
       onFocus={showTooltip}
       onBlur={handleBlur}
+      onKeyDown={handleTooltipKeyDown}
     >
       <button
         type="button"
@@ -259,6 +334,7 @@ export function FailureDetailsTooltip({
           {line}
         </span>
       ))}
+      {actionLink ? <ErrorActionLink link={actionLink} variant="tooltip" /> : null}
     </span>
   );
 
@@ -272,7 +348,7 @@ export function FailureDetailsTooltip({
       aria-expanded={effectiveOpen}
       onMouseEnter={showTooltip}
       onMouseLeave={requestHideTooltip}
-      onFocus={showTooltip}
+      onFocus={handleTriggerFocus}
       onBlur={handleBlur}
       onClick={showTooltip}
       onKeyDown={handleKeyDown}

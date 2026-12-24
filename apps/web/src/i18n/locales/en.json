@@ -2888,7 +2888,10 @@
     "duration_minute": "{{minutes}}m",
     "duration_less_than_minute": "<1m",
     "refresh_button": "Refresh Quota",
-    "fetch_all": "Fetch All"
+    "fetch_all": "Fetch All",
+    "verify_account": "Verify your account to continue.",
+    "open_verification_link": "Open verification link",
+    "open_appeal_link": "Open appeal link"
   },
   "antigravity_subscription": {
     "subscription_label": "Subscription",
