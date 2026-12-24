@@ -30,11 +30,13 @@ import {
   IconX,
 } from '@/components/ui/icons';
 import { copyToClipboard } from '@/utils/clipboard';
+import { ProviderFailurePopover } from '../ProviderFailurePopover';
 import { ProviderStatusBar } from '../ProviderStatusBar';
 import {
   formatCompactHistoryUsd,
   formatCompactTimestamp,
   formatCompactTokens,
+  formatProviderFailureSummary,
 } from './formatters';
 import { getProviderKindIcon, PROVIDER_KIND_LABELS } from './kindMeta';
 import type { ProviderModelEntry, ProviderRow } from './rowData';
@@ -849,8 +851,11 @@ export function ProviderRecentRequestsBlock({ row }: { row: ProviderRow }) {
   const failureTimestamp = latestFailure
     ? formatCompactTimestamp(latestFailure.timestampMs, i18n?.language).full
     : null;
+  const parsedFailureSummary = formatProviderFailureSummary(
+    latestFailure?.summary || latestFailure?.errorCode
+  ).headline;
   const failureTitle = latestFailure
-    ? [failureBadgeLabel, latestFailure.summary, failureTimestamp].filter(Boolean).join(' · ')
+    ? [failureBadgeLabel, parsedFailureSummary, failureTimestamp].filter(Boolean).join(' · ')
     : undefined;
   const showActiveFailureBadge = Boolean(latestFailure?.isMostRecent && failureBadgeLabel);
 
@@ -882,10 +887,14 @@ export function ProviderRecentRequestsBlock({ row }: { row: ProviderRow }) {
           <ProviderStatusBar statusData={row.statusData} hideRate />
         </div>
         <div className={styles.recentTrailingSlot}>
-          {showActiveFailureBadge && failureBadgeLabel ? (
-            <span className={styles.latestFailureBadge} title={failureTitle}>
+          {showActiveFailureBadge && failureBadgeLabel && latestFailure ? (
+            <ProviderFailurePopover
+              failure={latestFailure}
+              className={styles.latestFailureBadge}
+              ariaLabel={failureTitle ?? failureBadgeLabel}
+            >
               {failureBadgeLabel}
-            </span>
+            </ProviderFailurePopover>
           ) : totalCalls > 0 && lastSeenCompact ? (
             <span className={styles.recentTrailingTime} title={lastSeenFull ?? undefined}>
               {lastSeenCompact}
@@ -906,12 +915,19 @@ export function ProviderRecentRequestsBlock({ row }: { row: ProviderRow }) {
               {`${totalCalls} ${t('ai_providers.calls_unit', { defaultValue: '次' })}`}
             </span>
             {row.stats.failure > 0 ? (
-              <span
-                className={styles.statFailure}
-                title={failureTitle ?? t('stats.failure')}
-              >
-                <IconX size={11} /> {row.stats.failure}
-              </span>
+              latestFailure ? (
+                <ProviderFailurePopover
+                  failure={latestFailure}
+                  className={styles.statFailure}
+                  ariaLabel={failureTitle ?? t('stats.failure')}
+                >
+                  <IconX size={11} /> {row.stats.failure}
+                </ProviderFailurePopover>
+              ) : (
+                <span className={styles.statFailure} title={t('stats.failure')}>
+                  <IconX size={11} /> {row.stats.failure}
+                </span>
+              )
             ) : null}
           </div>
           {historyTokensCompact ? (

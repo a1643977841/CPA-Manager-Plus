@@ -32,6 +32,7 @@ import {
 import { FullWebIcon } from './FullWebIcon';
 import { keyDisplayName, keyUnifiedStatus, type Key } from './freshKeyMetadata';
 import {
+  formatKeyPreviewDisplay,
   usageCompactNumberText,
   usageCompactTimeText,
   usageCompactUsdText,
@@ -82,18 +83,18 @@ function formatUsageCostText(
   if (state === 'unknown' || state === 'unavailable') return null;
   if (cost === 0) return state === 'complete' ? '$0.00' : null;
   const formatted = usageCompactUsdText(cost, state);
-  return formatted === '—' ? null : formatted;
+  return formatted === '--' ? null : formatted;
 }
 
 function formatUsageExactCostText(
-  cost: number | undefined,
+  value: number | null | undefined,
   state: UsageState
 ): string | null {
-  if (cost === undefined || !Number.isFinite(cost) || cost < 0) return null;
-  if (state === 'unknown' || state === 'unavailable') return null;
-  if (cost === 0) return state === 'complete' ? '$0.00' : null;
-  const formatted = usageExactUsdText(cost, state);
-  return formatted === '—' ? null : formatted;
+  if (value === undefined || value === null || !Number.isFinite(value)) {
+    return null;
+  }
+  const formatted = usageExactUsdText(value, state);
+  return formatted === '--' ? null : formatted;
 }
 
 function computeLargestRemainderPercentages(weights: number[], total: number): number[] {
@@ -333,7 +334,7 @@ function KeyModelsInteractive({
       <>
         {emptyFallback ?? (
           <span className="key-muted-dash" aria-label={k('noModelsInWindow')}>
-            —
+            --
           </span>
         )}
       </>
@@ -545,7 +546,7 @@ function KeyUsageBreakdownPopover({
             </span>
           </div>
         )}
-        {costText && costText !== '—' && (
+        {costText && costText !== '--' && (
           <div className="key-usage-popover-row">
             <span className="key-usage-popover-label">{k('sortFieldCost')}</span>
             <span className="key-usage-popover-val is-mono">
@@ -578,7 +579,7 @@ function buildKeyHistoryMetrics(
 ): KeyHistoryMetricView[] {
   const state: UsageState = item?.coverage.state ?? 'unknown';
   const proven = state === 'complete' || state === 'partial';
-  const emptySymbol = state === 'complete' ? '-' : '—';
+  const emptySymbol = '--';
   const calls = item?.calls ?? 0;
   const hasCalls = proven && calls > 0;
   const failure = item?.failure ?? 0;
@@ -601,13 +602,13 @@ function buildKeyHistoryMetrics(
     formattedCost !== null
       ? formattedCost
       : hasCalls && state === 'partial' && estimatedCostUsd === 0
-        ? '—'
+        ? '--'
         : emptySymbol;
   const costExact =
     formattedCostExact !== null
       ? formattedCostExact
       : hasCalls && state === 'partial' && estimatedCostUsd === 0
-        ? '—'
+        ? '--'
         : emptySymbol;
   const successRatio = hasCalls ? success / calls : 0;
   const successValue = hasCalls
@@ -1025,14 +1026,14 @@ function KeyCardRecentStatusSection({
             title={`${k('usageSuccessShort')}: ${usageCountText(successCount, state)}`}
           >
             <span className="key-metric-dot" aria-hidden="true" />
-            <strong>{proven ? usageCompactNumberText(successCount, state) : '—'}</strong>
+            <strong>{proven ? usageCompactNumberText(successCount, state) : '--'}</strong>
           </span>
           <span
-            className={'key-card-recent-pill-failure' + (failureCount > 0 ? ' has-failure' : '')}
-            title={`${k('usageFailureShort')}: ${usageCountText(failureCount, state)}`}
+            className={`key-card-recent-stat is-failure ${failureCount === 0 ? 'is-zero' : ''}`}
+            aria-label={`${k('usageFailureShort')} ${usageCountText(failureCount, state)}`}
           >
-            <span className="key-metric-dot" aria-hidden="true" />
-            <strong>{proven ? usageCompactNumberText(failureCount, state) : '—'}</strong>
+            <span className="key-card-recent-dot" aria-hidden="true" />
+            <strong>{proven ? usageCompactNumberText(failureCount, state) : '--'}</strong>
           </span>
         </div>
       </div>
@@ -1083,7 +1084,7 @@ function KeyCardRecentStatusSection({
                       </span>
                     ) : (
                       <span className="key-status-tooltip-stats">
-                        {state === 'complete' ? k('noUsageInWindow') : '—'}
+                        {state === 'complete' ? k('noUsageInWindow') : '--'}
                       </span>
                     )}
                   </div>
@@ -1628,10 +1629,14 @@ export function FreshApiKeyListViews({
                             onCopySecret(keyItem);
                           }}
                         >
-                          <span className="key-card-secret-file">{keyItem.maskedPreview}</span>
+                          <span className="key-card-secret-file">
+                            {formatKeyPreviewDisplay(keyItem.maskedPreview)}
+                          </span>
                         </button>
                       ) : (
-                        <span className="key-card-secret-file">{keyItem.maskedPreview}</span>
+                        <span className="key-card-secret-file">
+                          {formatKeyPreviewDisplay(keyItem.maskedPreview)}
+                        </span>
                       )}
                       {rowCopied && (
                         <strong className="key-card-copy-hint is-copied">{k('copiedShort')}</strong>
@@ -1889,7 +1894,7 @@ export function FreshApiKeyListViews({
             const rowCopied =
               rowCopyState?.id === keyItem.id && rowCopyState.status === 'copied';
             const createdCompactText =
-              usageCompactTimeText(keyItem.createdAtMs, 'created') || '—';
+              usageCompactTimeText(keyItem.createdAtMs, 'created') || '--';
             const createdFullText = usageTimeText(keyItem.createdAtMs);
             const rotatedCompactText = keyItem.lastRotatedAtMs
               ? usageCompactTimeText(keyItem.lastRotatedAtMs, 'created')
@@ -1952,7 +1957,7 @@ export function FreshApiKeyListViews({
                         {originText && <span className="key-origin-pill">{originText}</span>}
                       </div>
                       <small className="key-secret-inline" data-row-interactive="true">
-                        <code>{keyItem.maskedPreview}</code>
+                        <code>{formatKeyPreviewDisplay(keyItem.maskedPreview)}</code>
                         {!isSuperseded && (
                           <button
                             type="button"
@@ -2045,7 +2050,7 @@ export function FreshApiKeyListViews({
                         data-testid={'key-last-used-' + keyItem.id}
                       >
                         <span className="key-time-prefix">{k('timeActiveShort')}</span>
-                        <span className="key-time-val">—</span>
+                        <span className="key-time-val">--</span>
                       </span>
                     )}
 

@@ -408,7 +408,7 @@ describe('Fresh client key persistence UI', () => {
     await click(t('keysDismiss'));
     expect(view()).not.toContain(secret);
     expect(view()).not.toContain(t('keysCopied'));
-    expect(view()).toContain(key.maskedPreview);
+    expect(view()).toContain('cpamp_sk_****cccc');
     expect(localStorage.setItem).not.toHaveBeenCalled();
     expect(sessionStorage.setItem).not.toHaveBeenCalled();
   });
@@ -973,7 +973,7 @@ describe('Fresh client key persistence UI', () => {
         .onClick()
     );
     const targetCard = renderer.root.findByProps({ 'data-testid': 'key-regenerate-target-card' });
-    expect(targetCard.findByType('code').props.children).toBe(activeA.maskedPreview);
+    expect(targetCard.findByType('code').props.children).toBe('cpamp_sk_****cccc');
     expect(renderer.root.findByProps({ 'data-testid': 'confirm-regenerate-key' })).toBeTruthy();
   });
   it('renders the usage column with lower-bound and unknown states instead of fake zeroes', async () => {
@@ -1018,7 +1018,7 @@ describe('Fresh client key persistence UI', () => {
       items: [{ keyId: key.id, calls: 0, lastUsedAtMs: null, coverage: { state: 'unavailable', reason: 'binding_missing' } }],
     });
     renderer.root.findByProps({ 'data-testid': 'key-usage-' + key.id });
-    expect(view()).toContain('—');
+    expect(view()).toContain('--');
     expect(view()).not.toContain(k('usageStateUnavailable'));
     expect(
       renderer.root.findByProps({ 'data-testid': 'open-key-usage-' + key.id }).props.title
@@ -1075,10 +1075,10 @@ describe('Fresh client key persistence UI', () => {
     });
     const completeZeroCell = renderer.root.findByProps({ 'data-testid': 'key-usage-' + completeZeroKey.id });
     const partialZeroCell = renderer.root.findByProps({ 'data-testid': 'key-usage-' + partialZeroKey.id });
-    expect(readText(completeZeroCell)).toContain('-');
+    expect(readText(completeZeroCell)).toContain('--');
     expect(readText(completeZeroCell)).not.toContain('—');
-    expect(readText(partialZeroCell)).toContain('—');
-    expect(readText(partialZeroCell)).not.toContain('-');
+    expect(readText(partialZeroCell)).toContain('--');
+    expect(readText(partialZeroCell)).not.toContain('—');
     expect(readText(partialZeroCell)).not.toContain(k('usageStatePartial'));
     const partialZeroTrigger = renderer.root.findByProps({ 'data-testid': 'open-key-usage-' + partialZeroKey.id });
     expect(partialZeroTrigger.props.title).toBe(k('usageReasonWindowPartial'));
@@ -1259,7 +1259,7 @@ describe('Fresh client key persistence UI', () => {
       renderer.root.findByProps({ 'data-testid': 'key-usage-' + key.id })
     );
     expect(usageCellText).not.toContain(k('usageStateUnknown'));
-    expect(usageCellText).toContain('—');
+    expect(usageCellText).toContain('--');
     expect(
       renderer.root.findByProps({ 'data-testid': 'open-key-usage-' + key.id }).props.title
     ).toBe(k('usageStateUnknown'));
@@ -4138,7 +4138,7 @@ describe('Fresh client key persistence UI', () => {
     // Before dismiss, newly created key is in list without new usage entry yet.
     expect(
       readText(renderer.root.findByProps({ 'data-testid': `key-usage-${created.id}` }))
-    ).toContain('—');
+    ).toContain('--');
 
     // Dismissing created secret modal triggers silent usage-summary refresh without clearing keys.
     await act(async () => {
@@ -4153,7 +4153,7 @@ describe('Fresh client key persistence UI', () => {
     const createdUsageCell = renderer.root.findByProps({
       'data-testid': `key-usage-${created.id}`,
     });
-    expect(readText(createdUsageCell)).toBe('----');
+    expect(readText(createdUsageCell)).toBe('--------');
     expect(
       createdUsageCell.findAll(
         (node) =>
@@ -5561,7 +5561,7 @@ describe('Fresh client key persistence UI', () => {
       renderer.root.findByProps({ 'data-testid': 'key-usage-' + adoptedKey.id })
     );
     expect(initialUsageText).not.toContain(k('usageStateUnknown'));
-    expect(initialUsageText).toContain('—');
+    expect(initialUsageText).toContain('--');
     expect(
       renderer.root.findByProps({ 'data-testid': 'open-key-usage-' + adoptedKey.id }).props.title
     ).toBe(k('usageReasonCollectionStarting'));
@@ -5573,7 +5573,7 @@ describe('Fresh client key persistence UI', () => {
     expect(summaryCalls).toBe(2);
     expect(
       readText(renderer.root.findByProps({ 'data-testid': 'key-usage-' + adoptedKey.id }))
-    ).toContain('—');
+    ).toContain('--');
     expect(
       renderer.root.findByProps({ 'data-testid': 'open-key-usage-' + adoptedKey.id }).props.title
     ).toBe(k('usageReasonProjectionCatchingUp'));
@@ -6107,13 +6107,13 @@ describe('Fresh client key persistence UI', () => {
       renderer.root.findByProps({ 'data-testid': `key-last-used-${partialZeroKey.id}` })
     );
     expect(partialZeroLastUsedText).not.toContain(k('neverUsedShort'));
-    expect(partialZeroLastUsedText).toBe(`${k('timeActiveShort')}—`);
+    expect(partialZeroLastUsedText).toBe(`${k('timeActiveShort')}--`);
     const partialUsedLastUsedText = readText(
       renderer.root.findByProps({ 'data-testid': `key-last-used-${partialUsedKey.id}` })
     );
     expect(partialUsedLastUsedText).toContain(k('timeActiveShort'));
     expect(partialUsedLastUsedText).not.toContain(k('neverUsedShort'));
-    expect(partialUsedLastUsedText).not.toContain('—');
+    expect(partialUsedLastUsedText).not.toContain('--');
 
     await act(async () =>
       renderer.root.findByProps({ 'data-testid': 'key-view-cards' }).props.onClick()
@@ -6145,7 +6145,7 @@ describe('Fresh client key persistence UI', () => {
     await act(async () => {
       partialSlot.props.onPointerEnter({ pointerType: 'mouse' });
     });
-    expect(readText(partialCard.findByProps({ className: 'key-status-tooltip-stats' }))).toBe('—');
+    expect(readText(partialCard.findByProps({ className: 'key-status-tooltip-stats' }))).toBe('--');
   });
 
   it('keeps random mode payload unchanged and supports creating, validating, toggling, and rejecting custom client keys', async () => {
