@@ -787,7 +787,11 @@ describe('ProviderCardGrid', () => {
 
     const priorityBtn = card
       .findAll((node) => node.type === 'button')
-      .find((btn) => String(btn.props['aria-label'] ?? '').includes('12'));
+      .find(
+        (btn) =>
+          String(btn.props['aria-label'] ?? '').includes('优先级') &&
+          String(btn.props['aria-label'] ?? '').includes('12')
+      );
     act(() => {
       priorityBtn!.props.onClick({ stopPropagation: vi.fn() });
     });
