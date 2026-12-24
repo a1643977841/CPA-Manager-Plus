@@ -16,6 +16,11 @@ import { isValidQuotaResetAtMs } from '@/utils/quota/formatters';
 import { isCodexMainQuotaWindow } from '@/utils/quota/codexQuota';
 import { resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
 import { sumRecentRequests, type RecentRequestBucket } from '@/utils/recentRequests';
+import {
+  resolveAntigravityActionLink,
+  type AntigravityErrorActionLink,
+  type AntigravityQuotaValidation,
+} from '@/utils/antigravityErrorLinks';
 import type { AccountRow } from './accountRows';
 import {
   buildAccountListItem,
@@ -63,10 +68,13 @@ import {
   classifyAccountCredentialStatusEvidence,
   getAccountRequestCredentialEvidence,
   isAccountCredentialStatusProblemCurrent,
+  isAccountCredentialStatusSupersededByPositiveEvidence,
   isAccountInspectionAuthenticationFailure,
   isAccountInspectionHealthyEvidence,
   isAccountRequestCredentialEvidenceCurrent,
+  isAccountQuotaRefreshEvidenceSuperseded,
   isAccountRequestHealthEvidenceCurrent,
+  type AccountRequestHealthEvidence,
   mergeAccountRequestEvidenceInputs,
   resolveAccountRequestHealthEvidence,
   type AccountRequestEvidenceDirection,
@@ -251,6 +259,7 @@ export interface AccountDetailOverviewDecision {
   observedAtMs: number | null;
   basisLabelKey: string;
   targetTab: AccountDetailOverviewTargetTab;
+  actionLink?: AntigravityErrorActionLink | null;
 }
 
 export interface AccountDetailOverviewCapacity {
@@ -278,6 +287,7 @@ export interface AccountDetailOverviewRecentStatus {
   successRate: number | null;
   recentRequests: RecentRequestBucket[];
   statusMessage: string;
+  actionLink?: AntigravityErrorActionLink | null;
 }
 
 export interface AccountDetailOverviewActivity {
@@ -340,6 +350,10 @@ export interface AccountDetailViewModel {
     cooldown: QuotaCooldownInfo | null;
     resetCreditsAvailableCount: number | null;
     resetCreditExpiries: AccountDetailResetCreditExpiry[];
+    error?: string;
+    errorStatus?: number;
+    validation?: AntigravityQuotaValidation;
+    actionLink?: AntigravityErrorActionLink | null;
   };
   auth: {
     fields: AccountDetailField[];
@@ -666,8 +680,9 @@ const buildQuotaDiagnostics = (
   const xaiBilling = xaiQuota?.billing;
   const spendControlLimit = row.quota.spendControlIndividualLimit;
   const zeroSpendControlBudget = isZeroSpendControlBudget(row);
-  const quotaErrorGuidance =
-    row.quota.errorStatus === 404
+  const quotaErrorGuidance = row.quota.validation
+    ? null
+    : row.quota.errorStatus === 404
       ? 'common.quota_update_required'
       : row.quota.errorStatus === 403
         ? 'common.quota_check_credential'
@@ -976,13 +991,56 @@ const resolveOverviewDecisionBasis = (
   };
 };
 
+const resolveCurrentCredentialStatusPresentation = (
+  row: AccountRow,
+  requestEvidence: AccountRequestHealthEvidence | null = null
+): {
+  statusMessage: string;
+  actionLink: AntigravityErrorActionLink | null;
+} => {
+  const credentialStatusKind = classifyAccountCredentialStatusEvidence(row);
+  const superseded = isAccountCredentialStatusSupersededByPositiveEvidence(row, requestEvidence);
+  const hasProblemStatusMessage =
+    credentialStatusKind === 'quota' ||
+    (credentialStatusKind === 'credential_failure'
+      ? isAccountCredentialStatusProblemCurrent(row, requestEvidence)
+      : credentialStatusKind === 'transient_failure');
+  const statusMessage = hasProblemStatusMessage ? row.statusMessage : '';
+  const currentTosAppealUrl =
+    row.tosAppealUrl && credentialStatusKind !== 'healthy' && !superseded
+      ? row.tosAppealUrl
+      : undefined;
+  const actionLink = superseded
+    ? null
+    : resolveAntigravityActionLink({
+        tosAppealUrl: currentTosAppealUrl,
+        statusMessage,
+        provider: row.provider,
+      });
+  return { statusMessage, actionLink };
+};
+
 const buildOverviewDecision = (
   row: AccountRow,
   listItem: AccountListPresentationItem,
-  quotaCooldown: QuotaCooldownInfo | null
+  quotaCooldown: QuotaCooldownInfo | null,
+  requestEvidence: AccountRequestHealthEvidence | null = null
 ): AccountDetailOverviewDecision => {
   const basis = resolveOverviewDecisionBasis(row, listItem, quotaCooldown);
-
+  const quotaSuperseded = isAccountQuotaRefreshEvidenceSuperseded(row, requestEvidence);
+  const quotaActionLink =
+    row.quota.status === 'error' && !quotaSuperseded
+      ? resolveAntigravityActionLink({
+          validation: row.quota.validation,
+          errorText: row.quota.error,
+          provider: row.provider,
+        })
+      : null;
+  const credentialActionLink = resolveCurrentCredentialStatusPresentation(
+    row,
+    requestEvidence
+  ).actionLink;
+  const actionLink = quotaActionLink ?? credentialActionLink;
   return {
     status: listItem.health.status,
     labelKey: listItem.health.labelKey,
@@ -991,6 +1049,7 @@ const buildOverviewDecision = (
     observedAtMs: basis.observedAtMs,
     basisLabelKey: basis.labelKey,
     targetTab: 'diagnostics',
+    ...(actionLink ? { actionLink } : {}),
   };
 };
 
@@ -1235,19 +1294,18 @@ export const buildOverviewRecentStatus = (
   const recentRequests = row.usage.recentRequests;
   const totals = sumRecentRequests(recentRequests);
   const total = totals.success + totals.failure;
-  const credentialStatusKind = classifyAccountCredentialStatusEvidence(row);
-  const hasProblemStatusMessage =
-    credentialStatusKind === 'quota' ||
-    (credentialStatusKind === 'credential_failure'
-      ? isAccountCredentialStatusProblemCurrent(row, requestEvidence)
-      : credentialStatusKind === 'transient_failure');
+  const { statusMessage, actionLink } = resolveCurrentCredentialStatusPresentation(
+    row,
+    requestEvidence
+  );
 
   return {
     success: totals.success,
     failure: totals.failure,
     successRate: total > 0 ? (totals.success / total) * 100 : null,
     recentRequests,
-    statusMessage: hasProblemStatusMessage ? row.statusMessage : '',
+    statusMessage,
+    ...(actionLink ? { actionLink } : {}),
   };
 };
 
@@ -1542,7 +1600,13 @@ export const buildAccountDetailViewModel = (
     ]),
     requestEvidence
   );
-  const overviewDecision = buildOverviewDecision(row, listItem, quotaCooldown);
+  const resolvedRequestEvidence = resolveAccountRequestHealthEvidence(requestEvidence);
+  const overviewDecision = buildOverviewDecision(
+    row,
+    listItem,
+    quotaCooldown,
+    resolvedRequestEvidence
+  );
   const overview = {
     decision: overviewDecision,
     capacity: buildOverviewCapacity(row, overviewQuotaWindows, listItem),
@@ -1553,11 +1617,7 @@ export const buildAccountDetailViewModel = (
       options.genericQuota,
       options.snapshotPlanType
     ),
-    recentStatus: buildOverviewRecentStatus(
-      row,
-      overviewDecision,
-      resolveAccountRequestHealthEvidence(requestEvidence)
-    ),
+    recentStatus: buildOverviewRecentStatus(row, overviewDecision, resolvedRequestEvidence),
     activity: buildOverviewActivity(row, value),
     attention: buildOverviewAttention(recommendation, actionCandidates),
   };
@@ -1629,6 +1689,24 @@ export const buildAccountDetailViewModel = (
         title: item.title,
         description: item.description,
       })),
+      ...(row.quota.status === 'error' &&
+      !isAccountQuotaRefreshEvidenceSuperseded(row, resolvedRequestEvidence)
+        ? (() => {
+            const actionLink = resolveAntigravityActionLink({
+              validation: row.quota.validation,
+              errorText: row.quota.error,
+              provider: row.provider,
+            });
+            return {
+              ...(row.quota.error ? { error: row.quota.error } : {}),
+              ...(row.quota.errorStatus !== undefined
+                ? { errorStatus: row.quota.errorStatus }
+                : {}),
+              ...(row.quota.validation ? { validation: row.quota.validation } : {}),
+              ...(actionLink ? { actionLink } : {}),
+            };
+          })()
+        : {}),
     },
     auth: {
       fields: buildAuthFields(row),

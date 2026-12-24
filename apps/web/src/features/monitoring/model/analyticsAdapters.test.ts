@@ -266,9 +266,90 @@ describe('buildUsageDetailsFromAnalyticsEvents', () => {
     expect(Math.round(unresolvedRow.totalCost * 1_000_000)).toBe(225);
     expect(unresolvedRow.totalTokens).toBe(120);
   });
+
+  it('forwards client_category and fail_code into usage details and normalized event rows', () => {
+    const events: MonitoringAnalyticsEventRow[] = [
+      {
+        event_hash: 'event-client-fail-1',
+        request_id: 'req-client-fail-1',
+        timestamp_ms: 1_797_901_200_000,
+        model: 'gpt-5.4',
+        auth_index: 'auth-1',
+        api_key_hash: 'hash-1',
+        source: 'auth-1',
+        source_hash: 'source-hash-1',
+        account_snapshot: '',
+        auth_label_snapshot: '',
+        auth_provider_snapshot: '',
+        endpoint: 'POST /v1/responses',
+        method: 'POST',
+        path: '/v1/responses',
+        input_tokens: 100,
+        output_tokens: 20,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 120,
+        latency_ms: null,
+        failed: true,
+        fail_status_code: 500,
+        fail_code: 'stream_truncated',
+        client_category: 'claude-code',
+      },
+    ];
+    const details = buildUsageDetailsFromAnalyticsEvents(events);
+
+    expect(details[0].client_category).toBe('claude-code');
+    expect(details[0].fail_code).toBe('stream_truncated');
+
+    const [row] = buildEventRows(
+      details,
+      new Map(),
+      new Map(),
+      buildSourceInfoMap({}),
+      new Map(),
+      {},
+      new Map()
+    );
+    expect(row.clientCategory).toBe('claude-code');
+    expect(row.failCode).toBe('stream_truncated');
+    expect(row.searchText).toContain('claude-code');
+    expect(row.searchText).toContain('stream_truncated');
+  });
 });
 
 describe('buildAnalyticsFilters', () => {
+  it('maps client_category and fail_code drilldown filters into analytics filters', () => {
+    const filters = buildAnalyticsFilters(
+      {
+        clientCategory: '  claude_code ',
+        failCode: ' rate_limit ',
+      },
+      new Map(),
+      []
+    );
+
+    expect(filters).toEqual({
+      client_category: 'claude_code',
+      fail_code: 'rate_limit',
+    });
+  });
+
+  it('omits inactive client_category and fail_code filters', () => {
+    const filters = buildAnalyticsFilters(
+      {
+        clientCategory: 'all',
+        failCode: '   ',
+      },
+      new Map(),
+      []
+    );
+
+    expect(filters).not.toHaveProperty('client_category');
+    expect(filters).not.toHaveProperty('fail_code');
+  });
+
   it('maps failed-only status and known accounts into backend filters', () => {
     const filters = buildAnalyticsFilters(
       {

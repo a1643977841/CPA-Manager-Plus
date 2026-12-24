@@ -85,7 +85,7 @@ vi.mock('@/stores', () => ({
       setState: () => undefined,
     }
   ),
-  useConfigStore: (selector?: (state: { clearCache: () => void }) => unknown) => {
+  useConfigStore: (selector?: (state: { clearCache: (section?: string) => void }) => unknown) => {
     const state = { clearCache: mocks.clearCache };
     return selector ? selector(state) : state;
   },
@@ -731,6 +731,8 @@ describe('PluginsPage installed view features', () => {
     );
     expect(mocks.storeInstall).toHaveBeenCalledTimes(1);
     expect(renderer!.root.findByType(PluginInstallGateModal).props.open).toBe(false);
+    expect(mocks.clearCache).toHaveBeenCalledWith('plugins');
+    expect(mocks.clearCache).not.toHaveBeenCalledWith();
 
     // Revocation mid-poll aborts waitForPluginState without throwing or emitting success toast.
     vi.useFakeTimers();

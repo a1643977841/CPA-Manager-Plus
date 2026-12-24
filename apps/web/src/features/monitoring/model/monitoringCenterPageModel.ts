@@ -33,7 +33,11 @@ import {
   type AccountDisplayMode,
   type AccountSortKey,
 } from '@/features/monitoring/accountOverviewState';
-import type { MonitoringCenterUiState } from '@/features/monitoring/monitoringCenterUiState';
+import {
+  MONITORING_DATA_TABS,
+  type MonitoringCenterUiState,
+  type MonitoringDataTab,
+} from '@/features/monitoring/monitoringCenterUiState';
 import type {
   AccountQuotaEntry,
   AccountQuotaState,
@@ -86,7 +90,7 @@ import {
   formatApiKeyDisplayName,
   resolveApiKeyDisplayName,
   type ApiKeyDisplayInfo,
-} from '@/features/monitoring/model/apiKeys';
+} from '@/entities/monitoring';
 
 export type StatusFilter = 'all' | 'success' | 'failed';
 
@@ -140,9 +144,26 @@ const formatFullNumber = (value: number, locale?: string) => {
   }
 };
 
+const MONITORING_MIN_QUERY_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+const MONITORING_MAX_QUERY_TIMESTAMP_MS = Date.UTC(2100, 0, 1);
+
 const parseQueryTimestamp = (params: URLSearchParams, key: string) => {
-  const value = Number(params.get(key));
-  return Number.isFinite(value) && value > 0 ? value : null;
+  const raw = params.get(key)?.trim() ?? '';
+  if (!raw) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) &&
+    value >= MONITORING_MIN_QUERY_TIMESTAMP_MS &&
+    value <= MONITORING_MAX_QUERY_TIMESTAMP_MS
+    ? value
+    : null;
+};
+
+const MONITORING_DATA_TAB_SET = new Set<string>(MONITORING_DATA_TABS);
+
+const parseMonitoringQueryTab = (rawTab: string | null): MonitoringDataTab | null => {
+  const trimmed = rawTab?.trim();
+  if (!trimmed || !MONITORING_DATA_TAB_SET.has(trimmed)) return null;
+  return trimmed as MonitoringDataTab;
 };
 
 export const buildMonitoringInitialStateFromQuery = (
@@ -152,13 +173,18 @@ export const buildMonitoringInitialStateFromQuery = (
   const params = new URLSearchParams(search);
   const fromMs = parseQueryTimestamp(params, 'from_ms');
   const toMs = parseQueryTimestamp(params, 'to_ms');
+  const requestedTab = parseMonitoringQueryTab(params.get('tab'));
   const model = params.get('model')?.trim();
   const apiKeyHash = params.get('api_key_hash')?.trim();
   const apiKeyId = params.get('apiKeyId')?.trim();
   const status = params.get('status')?.trim();
   const provider = params.get('provider')?.trim();
+  const account = params.get('account')?.trim();
+  const channel = params.get('channel')?.trim();
   const authFile = params.get('auth_file')?.trim();
   const authIndex = params.get('auth_index')?.trim();
+  const clientCategory = params.get('client_category')?.trim();
+  const failCode = params.get('fail_code')?.trim();
   const projectId = params.get('project_id')?.trim();
   const requestType = params.get('request_type')?.trim();
   const searchQuery = params.get('search')?.trim();
@@ -177,11 +203,27 @@ export const buildMonitoringInitialStateFromQuery = (
   const hasStructuredScopeFilter = Boolean(
     authFile ||
     authIndex ||
+    clientCategory ||
+    failCode ||
     projectId ||
     requestType ||
     minLatencyMs ||
     cacheStatus ||
     headerTraceId
+  );
+  const isAnalyticsDrilldown =
+    hasRange || params.get('source')?.trim().toLowerCase() === 'usage-analytics';
+  const hasDrilldownScope = Boolean(
+    isAnalyticsDrilldown ||
+    model ||
+    apiKeyHash ||
+    apiKeyId ||
+    status ||
+    provider ||
+    account ||
+    channel ||
+    searchQuery ||
+    hasStructuredScopeFilter
   );
 
   return {
@@ -189,26 +231,22 @@ export const buildMonitoringInitialStateFromQuery = (
     timeRange: hasRange ? 'custom' : state.timeRange,
     customStartInput: hasRange ? formattedRangeStart : state.customStartInput,
     customEndInput: hasRange ? customEndInput : state.customEndInput,
-    selectedModel: model || state.selectedModel,
-    selectedProvider: provider || state.selectedProvider,
-    selectedApiKeyHash: apiKeyHash || (apiKeyId ? 'all' : state.selectedApiKeyHash),
-    selectedHeaderTraceId: headerTraceId || state.selectedHeaderTraceId,
+    selectedAccount: account || (isAnalyticsDrilldown ? 'all' : state.selectedAccount),
+    selectedModel: model || (isAnalyticsDrilldown ? 'all' : state.selectedModel),
+    selectedProvider: provider || (isAnalyticsDrilldown ? 'all' : state.selectedProvider),
+    selectedChannel: channel || (isAnalyticsDrilldown ? 'all' : state.selectedChannel),
+    selectedApiKeyHash:
+      apiKeyHash || (apiKeyId || isAnalyticsDrilldown ? 'all' : state.selectedApiKeyHash),
+    selectedHeaderTraceId:
+      headerTraceId || (isAnalyticsDrilldown ? 'all' : state.selectedHeaderTraceId),
     selectedStatus:
       status === 'success' || status === 'failed' || status === 'all'
         ? status
-        : state.selectedStatus,
-    searchInput: searchQuery || state.searchInput,
-    activeDataTab:
-      hasRange ||
-      model ||
-      apiKeyHash ||
-      apiKeyId ||
-      status ||
-      provider ||
-      searchQuery ||
-      hasStructuredScopeFilter
-        ? 'realtime'
-        : state.activeDataTab,
+        : isAnalyticsDrilldown
+          ? 'all'
+          : state.selectedStatus,
+    searchInput: searchQuery || (isAnalyticsDrilldown ? '' : state.searchInput),
+    activeDataTab: requestedTab ?? (hasDrilldownScope ? 'realtime' : state.activeDataTab),
   };
 };
 

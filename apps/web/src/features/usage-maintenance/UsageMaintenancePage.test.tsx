@@ -27,7 +27,10 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
+import { DatabaseMaintenanceProvider } from '@/components/common/DatabaseMaintenanceContext';
+import { DatabaseMaintenanceContext } from '@/components/common/useDatabaseMaintenance';
 import { Select } from '@/components/ui/Select';
+import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import enLocale from '@/i18n/locales/en.json';
 import zhCNLocale from '@/i18n/locales/zh-CN.json';
 import {
@@ -35,8 +38,10 @@ import {
   usageServiceApi,
   type UsageArchiveRunSummary,
   type UsageMaintenanceStatus,
+  type UsageServiceStatus,
 } from '@/services/api/usageService';
 import { useAuthStore, useNotificationStore } from '@/stores';
+import { clearSwrCache } from '@/services/cache/swrCache';
 import { UsageMaintenancePage } from './UsageMaintenancePage';
 import { USAGE_MAINTENANCE_UI_STATE_STORAGE_KEY } from './usageMaintenanceUiState';
 
@@ -220,6 +225,117 @@ describe('UsageMaintenancePage', () => {
       renderer = undefined;
     }
   });
+  it('blocks archive actions and shows progress during historical backfill', async () => {
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({ runs: [buildRun()], total: 1, status_counts: {} });
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ historicalBackfill: { status: 'running', totalEvents: 1000, hotCopiedEvents: 100, copiedEvents: 311, skippedDuplicates: 0, percent: 31.1, hotCutoffTimestampMs: 1, updatedAtMs: 1, canRemoveSourceMount: false } });
+    const preview = vi.spyOn(usageServiceApi, 'previewArchive');
+    await act(async () => { renderer = create(<MemoryRouter initialEntries={['/usage-maintenance']}><UsageMaintenancePage /></MemoryRouter>); await flushPromises(); });
+    expect(extractText(renderer!.toJSON())).toContain('311 / 1,000 events · 31.1%');
+    expect(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-open-create-btn' }).props.disabled).toBe(true);
+    expect(preview).not.toHaveBeenCalled();
+  });
+
+  it('reconciles the workspace snapshot and resets a confirmed preview when backfill blocks archiving', async () => {
+    const backfill = {
+      status: 'running', totalEvents: 1000, hotCopiedEvents: 100, copiedEvents: 311,
+      skippedDuplicates: 0, percent: 31.1, hotCutoffTimestampMs: 1,
+      updatedAtMs: 1, canRemoveSourceMount: false,
+    } as const;
+    const refresh = vi.fn(async () => {});
+    const tree = (status: UsageServiceStatus | null) => (
+      <DatabaseMaintenanceContext.Provider value={{ status, error: '', loading: false, refresh }}>
+        <MemoryRouter initialEntries={['/usage-maintenance']}><UsageMaintenancePage /></MemoryRouter>
+      </DatabaseMaintenanceContext.Provider>
+    );
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({ runs: [], total: 0 });
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ historicalBackfill: backfill });
+    const preview = vi.spyOn(usageServiceApi, 'previewArchive').mockResolvedValue({
+      cutoff_timestamp_ms: 100, target_event_id: 50, event_count: 10, estimated_bytes: 200,
+      min_timestamp_ms: 1, max_timestamp_ms: 99,
+    });
+    const createArchive = vi.spyOn(usageServiceApi, 'createArchive');
+    await act(async () => { renderer = create(tree(null)); await flushPromises(); });
+    expect(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-open-create-btn' }).props.disabled).toBe(true);
+    const newArchiveButtons = renderer!.root.findAllByType('button').filter((button) =>
+      button.findAll((node) => node.children.includes(enLocale.usage_maintenance.new_archive)).length > 0
+    );
+    expect(newArchiveButtons).toHaveLength(2);
+    expect(newArchiveButtons.every((button) => button.props.disabled)).toBe(true);
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-refresh-btn' }).props.onClick();
+      await flushPromises();
+    });
+    expect(refresh).toHaveBeenCalledOnce();
+
+    await act(async () => { renderer!.update(tree({})); });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-open-create-btn' }).props.onClick();
+      await flushPromises();
+    });
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-create-btn' }).props.onClick(); });
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-create-confirm-btn' })).not.toHaveLength(0);
+
+    await act(async () => { renderer!.update(tree({ historicalBackfill: { ...backfill, status: 'failed' } })); });
+    expect(extractText(renderer!.toJSON())).toContain(enLocale.database_maintenance.backfill_failed_hint);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-create-confirm-btn' })).toHaveLength(0);
+    expect(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-preview-btn' }).props.disabled).toBe(true);
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(createArchive).not.toHaveBeenCalled();
+
+    await act(async () => { renderer!.update(tree({ historicalBackfill: { ...backfill, status: 'completed' } })); await flushPromises(); });
+    expect(preview).toHaveBeenCalledTimes(2);
+    expect(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-create-btn' }).props.disabled).toBe(false);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-create-confirm-btn' })).toHaveLength(0);
+  });
+
+  it('keeps archiving blocked after a 409 and reports a failed status refresh until retry succeeds', async () => {
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    const loadMaintenance = vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({ runs: [buildRun({ id: 'run-err' })], total: 1 });
+    let latestScopeError: Error | null = null;
+    vi.spyOn(usageServiceApi, 'getStatus').mockImplementation(async (_base, _key, scope) => {
+      if (scope === 'database-maintenance' && latestScopeError) throw latestScopeError;
+      return { service: 'usage' };
+    });
+    const post = vi.spyOn(axios, 'post').mockRejectedValueOnce(new AxiosError(
+      'Request failed with status code 409', 'ERR_BAD_REQUEST', undefined, undefined,
+      { status: 409, data: { code: 'historical_backfill_pending', error: 'backend message' } } as AxiosResponse
+    ));
+    await act(async () => {
+      renderer = create(
+        <DatabaseMaintenanceProvider>
+          <MemoryRouter initialEntries={['/usage-maintenance']}><UsageMaintenancePage /></MemoryRouter>
+        </DatabaseMaintenanceProvider>
+      );
+      await flushPromises();
+    });
+    const row = renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-run-row-run-err' });
+    const verify = row.findAllByType('button').find((button) =>
+      button.findAll((node) => node.children.includes(enLocale.usage_maintenance.guided_step_verify)).length > 0
+    )!;
+    latestScopeError = new Error('Scoped status request failed');
+    await act(async () => { verify.props.onClick(); await flushPromises(); });
+    expect(post).toHaveBeenCalledWith(expect.stringContaining('/archives/run-err/verify'), undefined, expect.anything());
+    const { notifications } = useNotificationStore.getState();
+    expect(notifications[notifications.length - 1]?.message).toBe(enLocale.usage_service_errors.historical_backfill_pending);
+    const newArchive = () => renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-open-create-btn' });
+    expect(newArchive().props.disabled).toBe(true);
+    await act(async () => {
+      await expect(triggerHeaderRefresh()).rejects.toThrow(enLocale.usage_service_errors.request_failed);
+    });
+    expect(extractText(renderer!.toJSON())).toContain('Scoped status request failed');
+    expect(newArchive().props.disabled).toBe(true);
+
+    latestScopeError = null;
+    loadMaintenance.mockClear();
+    await act(async () => { await triggerHeaderRefresh(); });
+    expect(loadMaintenance).toHaveBeenCalledOnce();
+    expect(extractText(renderer!.toJSON())).not.toContain('Scoped status request failed');
+    expect(newArchive().props.disabled).toBe(false);
+  });
+
 
   it('renders an unsupported empty state linking to /system when manager service is unavailable', async () => {
     availability.managerServiceAvailable = false;
@@ -857,5 +973,81 @@ describe('UsageMaintenancePage', () => {
     expect(
       extractText(renderer!.root.findByProps({ 'data-testid': 'location-search' }))
     ).toBe('');
+  });
+
+  it('ignores an in-flight response for query A after switching to fresh-cached query B', async () => {
+    clearSwrCache();
+    const runB = buildRun({ id: 'run-fresh-b0000000000000000000001', status: 'archived' });
+    const runA = buildRun({ id: 'run-stale-a0000000000000000000002', status: 'failed', has_error: true });
+    let resolveListA!: (value: {
+      runs: UsageArchiveRunSummary[];
+      total: number;
+      status_counts?: Record<string, number>;
+    }) => void;
+    const pendingListA = new Promise<{
+      runs: UsageArchiveRunSummary[];
+      total: number;
+      status_counts?: Record<string, number>;
+    }>((resolve) => {
+      resolveListA = resolve;
+    });
+
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+    const listSpy = vi.spyOn(usageServiceApi, 'listArchives').mockImplementation(async (_base, _key, params) => {
+      if (params?.status === 'failed') {
+        return pendingListA;
+      }
+      return {
+        runs: [runB],
+        total: 1,
+        status_counts: { archived: 1 },
+      };
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(JSON.stringify(renderer!.toJSON())).toContain(runB.id.slice(0, 8));
+
+    const statusSelect = () =>
+      renderer!.root
+        .findAllByType(Select)
+        .find((node) => node.props.ariaLabel === enLocale.usage_maintenance.status_title)!;
+
+    await act(async () => {
+      statusSelect().props.onChange('failed');
+      await Promise.resolve();
+    });
+    expect(listSpy).toHaveBeenLastCalledWith(
+      'https://manager.test',
+      'admin-secret',
+      expect.objectContaining({ status: 'failed' })
+    );
+
+    await act(async () => {
+      statusSelect().props.onChange('all');
+      await flushPromises();
+    });
+    expect(JSON.stringify(renderer!.toJSON())).toContain(runB.id.slice(0, 8));
+
+    await act(async () => {
+      resolveListA({
+        runs: [runA],
+        total: 1,
+        status_counts: { failed: 1 },
+      });
+      await flushPromises();
+    });
+    const rendered = JSON.stringify(renderer!.toJSON());
+    expect(rendered).toContain(runB.id.slice(0, 8));
+    expect(rendered).not.toContain(runA.id.slice(0, 8));
+
+    clearSwrCache();
   });
 });

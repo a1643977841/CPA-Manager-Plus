@@ -2,6 +2,7 @@ package monitoring
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,10 @@ type Service struct {
 	store            *store.Store
 	hourlyReader     *usagehourly.Reader
 	monitoringReader *monitoringrollup.Reader
+
+	firstStoredMu sync.Mutex
+	firstStoredMS *int64
+	firstStoredAt time.Time
 }
 
 type analyticsQueryGroup struct {
@@ -142,6 +147,10 @@ type Filters struct {
 	HeaderErrorCodes []string `json:"header_error_codes"`
 	HeaderQuotaPlans []string `json:"header_quota_plans"`
 	HeaderTraceIDs   []string `json:"header_trace_ids"`
+	ClientCategory   string   `json:"client_category"`
+	ClientCategories []string `json:"client_categories"`
+	FailCode         string   `json:"fail_code"`
+	FailCodes        []string `json:"fail_codes"`
 	IncludeFailed    *bool    `json:"include_failed"`
 	FailedOnly       bool     `json:"failed_only"`
 	MinLatencyMS     int64    `json:"min_latency_ms"`
@@ -191,6 +200,7 @@ type DrilldownPreview struct {
 type Response struct {
 	GeneratedAtMS      int64                     `json:"generated_at_ms"`
 	Granularity        string                    `json:"granularity"`
+	FirstStoredMS      *int64                    `json:"first_stored_ms,omitempty"`
 	Coverage           *AnalyticsCoverage        `json:"coverage,omitempty"`
 	Summary            *Summary                  `json:"summary,omitempty"`
 	SummaryComparison  *SummaryComparison        `json:"summary_comparison,omitempty"`
@@ -947,6 +957,7 @@ type EventRow struct {
 	ClientIP               string                        `json:"client_ip,omitempty"`
 	XForwardedFor          string                        `json:"x_forwarded_for,omitempty"`
 	UserAgent              string                        `json:"user_agent,omitempty"`
+	ClientCategory         string                        `json:"client_category,omitempty"`
 	AuthType               string                        `json:"auth_type,omitempty"`
 	AuthIndex              string                        `json:"auth_index"`
 	Source                 string                        `json:"source"`
@@ -973,6 +984,7 @@ type EventRow struct {
 	Failed                 bool                          `json:"failed"`
 	FailStatusCode         *int64                        `json:"fail_status_code,omitempty"`
 	FailSummary            string                        `json:"fail_summary,omitempty"`
+	FailCode               string                        `json:"fail_code,omitempty"`
 	ResponseMetadata       *usage.ResponseHeaderMetadata `json:"response_metadata,omitempty"`
 	HeaderQuotaRecoverAtMS *int64                        `json:"header_quota_recover_at_ms,omitempty"`
 	HeaderQuotaUsedPercent *float64                      `json:"header_quota_used_percent,omitempty"`
@@ -1532,6 +1544,11 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	}
 	if req.Include.Heatmap {
 		response.Heatmap = buildHeatmap(heatmapPoints, prices)
+		firstStoredMS, err := s.earliestStoredTimestampMS(ctx)
+		if err != nil {
+			return Response{}, err
+		}
+		response.FirstStoredMS = firstStoredMS
 	}
 	if req.Include.ModelShare {
 		response.ModelShare = buildModelShare(modelStats, prices)
@@ -1956,6 +1973,18 @@ func summaryComparisonRange(req Request) (int64, int64, bool) {
 }
 
 func (s *Service) deletedHourlyEdges(ctx context.Context, fromMS, toMS int64, hasDeletedRaw bool) (usagehourly.DeletedEdges, error) {
+	return s.deletedHourlyEdgesWith(fromMS, toMS, hasDeletedRaw, func(startMS, endMS int64) (bool, error) {
+		return s.store.UsageArchives.HasDeletedRaw(ctx, startMS, endMS)
+	})
+}
+
+func (s *Service) deletedHourlyEdgesTx(ctx context.Context, tx *sql.Tx, fromMS, toMS int64, hasDeletedRaw bool) (usagehourly.DeletedEdges, error) {
+	return s.deletedHourlyEdgesWith(fromMS, toMS, hasDeletedRaw, func(startMS, endMS int64) (bool, error) {
+		return s.store.UsageArchives.HasDeletedRawTx(ctx, tx, startMS, endMS)
+	})
+}
+
+func (s *Service) deletedHourlyEdgesWith(fromMS, toMS int64, hasDeletedRaw bool, check func(startMS, endMS int64) (bool, error)) (usagehourly.DeletedEdges, error) {
 	edges := usagehourly.DeletedEdges{}
 	if !hasDeletedRaw {
 		return edges, nil
@@ -1968,13 +1997,13 @@ func (s *Service) deletedHourlyEdges(ctx context.Context, fromMS, toMS int64, ha
 	}
 	var err error
 	if fromMS < fullStartMS {
-		edges.Left, err = s.store.UsageArchives.HasDeletedRaw(ctx, fromMS, fullStartMS)
+		edges.Left, err = check(fromMS, fullStartMS)
 		if err != nil {
 			return edges, err
 		}
 	}
 	if fullEndMS < toMS {
-		edges.Right, err = s.store.UsageArchives.HasDeletedRaw(ctx, fullEndMS, toMS)
+		edges.Right, err = check(fullEndMS, toMS)
 	}
 	return edges, err
 }
@@ -2456,11 +2485,24 @@ func buildFilter(req Request) store.AnalyticsFilter {
 		HeaderErrorCodes: req.Filters.HeaderErrorCodes,
 		HeaderQuotaPlans: req.Filters.HeaderQuotaPlans,
 		HeaderTraceIDs:   req.Filters.HeaderTraceIDs,
+		ClientCategories: mergeFilterValue(req.Filters.ClientCategory, req.Filters.ClientCategories),
+		FailCodes:        mergeFilterValue(req.Filters.FailCode, req.Filters.FailCodes),
 		IncludeFailed:    includeFailed,
 		FailedOnly:       req.Filters.FailedOnly,
 		MinLatencyMS:     req.Filters.MinLatencyMS,
 		CacheStatus:      req.Filters.CacheStatus,
 	}
+}
+
+func mergeFilterValue(single string, many []string) []string {
+	trimmed := strings.TrimSpace(single)
+	if trimmed == "" {
+		return many
+	}
+	out := make([]string, 0, len(many)+1)
+	out = append(out, trimmed)
+	out = append(out, many...)
+	return out
 }
 
 func analyticsHourlyRollupEligible(filter store.AnalyticsFilter) bool {
@@ -2570,6 +2612,8 @@ func filterOptionsMatchMainScope(filter store.AnalyticsFilter) bool {
 		len(filter.HeaderErrorCodes) == 0 &&
 		len(filter.HeaderQuotaPlans) == 0 &&
 		len(filter.HeaderTraceIDs) == 0 &&
+		len(filter.ClientCategories) == 0 &&
+		len(filter.FailCodes) == 0 &&
 		filter.IncludeFailed &&
 		!filter.FailedOnly &&
 		filter.MinLatencyMS == 0 &&
@@ -3114,6 +3158,8 @@ func filterOptionsBaseFilter(filter store.AnalyticsFilter) store.AnalyticsFilter
 	optionFilter.HeaderErrorCodes = nil
 	optionFilter.HeaderQuotaPlans = nil
 	optionFilter.HeaderTraceIDs = nil
+	optionFilter.ClientCategories = nil
+	optionFilter.FailCodes = nil
 	optionFilter.IncludeFailed = true
 	optionFilter.FailedOnly = false
 	optionFilter.MinLatencyMS = 0
@@ -4670,7 +4716,8 @@ func buildEvents(page store.EventsPage, totalCount int64) *EventsResponse {
 			Path:                   item.Path,
 			ClientIP:               item.ClientIP,
 			XForwardedFor:          item.XForwardedFor,
-			UserAgent:              item.UserAgent,
+			UserAgent:              usage.RedactUserAgentForOutput(item.UserAgent),
+			ClientCategory:         item.ClientCategory,
 			AuthType:               item.AuthType,
 			AuthIndex:              item.AuthIndex,
 			Source:                 item.Source,
@@ -4697,6 +4744,7 @@ func buildEvents(page store.EventsPage, totalCount int64) *EventsResponse {
 			Failed:                 item.Failed,
 			FailStatusCode:         nullableInt(item.FailStatusCode.Valid, item.FailStatusCode.Int64),
 			FailSummary:            item.FailSummary,
+			FailCode:               item.FailCode,
 			ResponseMetadata:       item.ResponseMetadata,
 			HeaderQuotaRecoverAtMS: nullableInt(item.HeaderQuotaRecoverAtMS.Valid, item.HeaderQuotaRecoverAtMS.Int64),
 			HeaderQuotaUsedPercent: nullableFloat(item.HeaderQuotaUsedPercent.Valid, item.HeaderQuotaUsedPercent.Float64),

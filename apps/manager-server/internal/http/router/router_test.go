@@ -1,18 +1,23 @@
 package router
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	routingdomain "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
+	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
@@ -500,6 +505,77 @@ func TestRouterV8ManagementExpandedRoutesAndAuthAndPreflight(t *testing.T) {
 						t.Fatalf("Access-Control-Allow-Headers = %q, want %s", res.Header().Get("Access-Control-Allow-Headers"), hdr)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestRouterMonitoringAnalyticsCubeAndClientsAuthAndMethods(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "router-monitoring.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	const adminKey = "cpamp_router_test_key"
+	credential, err := security.NewAdminCredential(adminKey, "test")
+	if err != nil {
+		t.Fatalf("create admin credential: %v", err)
+	}
+	if err := st.SaveAdminCredential(context.Background(), credential); err != nil {
+		t.Fatalf("save admin credential: %v", err)
+	}
+
+	h := New(&app.Context{
+		AdminAuthService:  adminauth.New(config.Config{}, st),
+		MonitoringService: monitoringsvc.New(st),
+	})
+
+	fromMS := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC).UnixMilli()
+	toMS := fromMS + time.Hour.Milliseconds()
+
+	for _, path := range []string{
+		"/v0/management/monitoring/analytics/cube",
+		"/v0/management/monitoring/analytics/clients",
+		"/v0/management/monitoring/analytics/telemetry",
+	} {
+		t.Run(path, func(t *testing.T) {
+			unauth := httptest.NewRequest(http.MethodPost, "http://example.test"+path, bytes.NewBufferString(`{}`))
+			unauthRes := httptest.NewRecorder()
+			h.ServeHTTP(unauthRes, unauth)
+			if unauthRes.Code != http.StatusUnauthorized {
+				t.Fatalf("POST %s without auth status = %d, want 401", path, unauthRes.Code)
+			}
+
+			getReq := httptest.NewRequest(http.MethodGet, "http://example.test"+path, nil)
+			getReq.Header.Set("Authorization", "Bearer "+adminKey)
+			getRes := httptest.NewRecorder()
+			h.ServeHTTP(getRes, getReq)
+			if getRes.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("GET %s status = %d, want 405", path, getRes.Code)
+			}
+
+			badReq := httptest.NewRequest(http.MethodPost, "http://example.test"+path, bytes.NewBufferString(fmt.Sprintf(`{"from_ms":%d,"to_ms":%d}`, toMS, fromMS)))
+			badReq.Header.Set("Authorization", "Bearer "+adminKey)
+			badRes := httptest.NewRecorder()
+			h.ServeHTTP(badRes, badReq)
+			if badRes.Code != http.StatusBadRequest {
+				t.Fatalf("POST %s invalid range status = %d, want 400", path, badRes.Code)
+			}
+
+			okReq := httptest.NewRequest(http.MethodPost, "http://example.test"+path, bytes.NewBufferString(fmt.Sprintf(`{"from_ms":%d,"to_ms":%d}`, fromMS, toMS)))
+			okReq.Header.Set("Authorization", "Bearer "+adminKey)
+			okRes := httptest.NewRecorder()
+			h.ServeHTTP(okRes, okReq)
+			if okRes.Code != http.StatusOK {
+				t.Fatalf("POST %s status = %d body = %s", path, okRes.Code, okRes.Body.String())
+			}
+			if strings.Contains(okRes.Body.String(), "usage service is not configured") {
+				t.Fatalf("POST %s fell through to proxy", path)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(okRes.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal %s response: %v", path, err)
 			}
 		})
 	}

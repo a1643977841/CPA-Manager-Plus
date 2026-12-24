@@ -1,15 +1,16 @@
-import { formatApiKeyHashLabel, readString } from './base';
+import {
+  formatApiKeyHashLabel,
+  readString,
+  resolveApiKeyDisplayName,
+  sanitizeApiKeyDisplayText,
+  shouldPreferApiKeyAlias,
+  type ApiKeyDisplayInfo,
+} from '@/entities/monitoring';
 import {
   calculateCacheHitRateFromTotals,
   getCacheHitTotals,
   isOpaqueUsageSourceId,
 } from '@/utils/usage';
-import {
-  resolveApiKeyDisplayName,
-  sanitizeApiKeyDisplayText,
-  shouldPreferApiKeyAlias,
-  type ApiKeyDisplayInfo,
-} from './apiKeys';
 import {
   buildMonitoringAccountFilterValue,
   parseMonitoringAccountFilterValue,
@@ -116,6 +117,9 @@ export const buildScopeFilteredRows = (
   const accountProvider = normalizeScopeValue(accountCriteria.provider);
   const provider = normalizeScopeValue(scopeFilters.provider);
   const authFile = normalizeScopeValue(scopeFilters.authFile);
+  const authIndex = normalizeScopeValue(scopeFilters.authIndex);
+  const clientCategory = normalizeScopeValue(scopeFilters.clientCategory);
+  const failCode = normalizeScopeValue(scopeFilters.failCode);
   const projectId = normalizeScopeValue(scopeFilters.projectId);
   const requestType = normalizeScopeValue(scopeFilters.requestType);
   const model = normalizeScopeValue(scopeFilters.model);
@@ -178,6 +182,33 @@ export const buildScopeFilteredRows = (
       !normalizeScopeValue(row.searchText).includes(authFile)
     ) {
       return false;
+    }
+
+    if (
+      isActiveScopeFilterValue(scopeFilters.authIndex) &&
+      normalizeScopeValue(row.authIndex) !== authIndex
+    ) {
+      return false;
+    }
+
+    if (
+      isActiveScopeFilterValue(scopeFilters.clientCategory) &&
+      normalizeScopeValue(row.clientCategory) !== clientCategory
+    ) {
+      return false;
+    }
+
+    if (isActiveScopeFilterValue(scopeFilters.failCode)) {
+      const rowFailCodeCandidates = [
+        row.failCode,
+        row.failStatusCode === null || row.failStatusCode === undefined
+          ? ''
+          : String(row.failStatusCode),
+        row.headerErrorCode,
+      ].map(normalizeScopeValue);
+      if (!rowFailCodeCandidates.includes(failCode)) {
+        return false;
+      }
     }
 
     if (

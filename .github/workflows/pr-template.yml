@@ -25,6 +25,7 @@ jobs:
     name: PR Template
     if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Check PR body

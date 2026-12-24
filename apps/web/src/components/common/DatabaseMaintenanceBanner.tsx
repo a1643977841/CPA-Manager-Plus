@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { isHistoricalBackfillActive, normalizeHistoricalBackfillPercent } from '@/services/api/historicalBackfill';
 import { useDatabaseMaintenance } from './useDatabaseMaintenance';
 import styles from './DatabaseMaintenanceBanner.module.scss';
 
@@ -15,12 +16,21 @@ export function DatabaseMaintenanceBanner() {
   const { t, i18n } = useTranslation();
   const { status } = useDatabaseMaintenance();
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const backfillTitleId = useId();
 
-  if (!status?.databaseMaintenance?.required) return null;
+  const maintenance = status?.databaseMaintenance;
+  const backfill = status?.historicalBackfill;
+  const showBackfill = backfill && backfill.status !== 'completed';
+  const percent = normalizeHistoricalBackfillPercent(backfill);
+  const progressText = backfill ? t('database_maintenance.backfill_progress', {
+    copied: formatCount(backfill.copiedEvents, i18n.language),
+    total: formatCount(backfill.totalEvents, i18n.language),
+    percent: percent.toLocaleString(i18n.language, { maximumFractionDigits: 1 }),
+  }) : '';
+  if (!maintenance?.required && !showBackfill) return null;
 
-  const maintenance = status.databaseMaintenance;
-  const deferredIndexCount = normalizeCount(maintenance.deferredIndexes);
-  const offlineJobCount = normalizeCount(maintenance.offlineJobs);
+  const deferredIndexCount = normalizeCount(maintenance?.deferredIndexes);
+  const offlineJobCount = normalizeCount(maintenance?.offlineJobs);
   const deferredIndexes = t('database_maintenance.query_index_count', {
     count: deferredIndexCount,
     formattedCount: formatCount(deferredIndexCount, i18n.language),
@@ -37,6 +47,8 @@ export function DatabaseMaintenanceBanner() {
         : t('database_maintenance.summary_jobs', { jobs: offlineJobs });
 
   return (
+    <div className={styles.wrapper}>
+    {maintenance?.required ? (
     <aside className={styles.banner} role="status" aria-live="polite">
       <span className={styles.icon} aria-hidden="true">
         !
@@ -83,5 +95,30 @@ export function DatabaseMaintenanceBanner() {
         </details>
       </div>
     </aside>
+    ) : null}
+    {showBackfill && backfill ? (
+      <aside className={`${styles.banner} ${styles.backfill} ${styles[backfill.status] ?? ''}`} aria-labelledby={backfillTitleId}>
+        <div className={styles.content}>
+          <div className={styles.headingRow}>
+            <div>
+              <h2 id={backfillTitleId} className={styles.title}>{t('database_maintenance.backfill_title')}</h2>
+              <p className={styles.summary}>{progressText}</p>
+            </div>
+            <span className={styles.backfillBadge} role={backfill.status === 'failed' ? 'alert' : 'status'}>
+              {t(`database_maintenance.backfill_status_${backfill.status}`, { defaultValue: backfill.status })}
+            </span>
+          </div>
+          <div className={styles.progress} role="progressbar" aria-labelledby={backfillTitleId} aria-valuetext={progressText} aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+            <div className={styles.progressFill} style={{ width: `${percent}%` }} />
+          </div>
+          <p className={styles.body}>{isHistoricalBackfillActive(backfill) && backfill.status !== 'paused'
+            ? t('database_maintenance.backfill_body')
+            : t('usage_service_errors.historical_backfill_pending')}</p>
+          {(backfill.status === 'paused' || backfill.status === 'failed') && backfill.lastError?.trim() ? <p className={styles.safeNote}>{backfill.lastError}</p> : null}
+          {backfill.status === 'failed' ? <p className={styles.safeNote}>{t('database_maintenance.backfill_failed_hint')}</p> : null}
+        </div>
+      </aside>
+    ) : null}
+    </div>
   );
 }

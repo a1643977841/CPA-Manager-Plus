@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveCodexResetCreditsObservationCount } from './resetCredits';
+import { AntigravityValidationError } from '@/utils/antigravityErrorLinks';
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
@@ -4695,6 +4696,153 @@ describe('fetchAntigravityQuota', () => {
         type: 'antigravity',
         authIndex: 'ag-1',
         project_id: 'project-1',
+      },
+      t
+    );
+
+    expect(result.groups).toEqual([]);
+    expect(result.quotaInventoryObserved).toBe(true);
+  });
+
+  it('preserves Antigravity validation URL across endpoint fallbacks and upgrades URL-less 403 errors', async () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=xyz';
+    mocks.getSubscription.mockResolvedValueOnce(null);
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 403,
+        header: {},
+        bodyText: '',
+        body: {
+          error: {
+            code: 403,
+            message: 'Verify your account to continue.',
+            details: [{ reason: 'VALIDATION_REQUIRED', metadata: {} }],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        statusCode: 403,
+        header: {},
+        bodyText: '',
+        body: {
+          error: {
+            code: 403,
+            message: 'Verify your account to continue.',
+            details: [
+              {
+                reason: 'VALIDATION_REQUIRED',
+                metadata: { validation_url: verifyUrl },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValue({
+        statusCode: 500,
+        header: {},
+        bodyText: 'upstream error',
+        body: null,
+      });
+
+    let caught: unknown;
+    try {
+      await fetchAntigravityQuota(
+        {
+          name: 'ag-verify.json',
+          type: 'antigravity',
+          authIndex: 'ag-auth-1',
+        },
+        t
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AntigravityValidationError);
+    expect((caught as AntigravityValidationError).status).toBe(403);
+    expect((caught as AntigravityValidationError).url).toBe(verifyUrl);
+    expect((caught as AntigravityValidationError).message).toBe('Verify your account to continue.');
+  });
+
+  it('does not erase a 403 Antigravity validation error when a fallback returns an unrecognized 200 payload', async () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=keepme';
+    mocks.getSubscription.mockResolvedValueOnce(null);
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 403,
+        header: {},
+        bodyText: '',
+        body: {
+          error: {
+            code: 403,
+            message: 'Verify your account to continue.',
+            details: [
+              {
+                reason: 'VALIDATION_REQUIRED',
+                metadata: { validation_url: verifyUrl },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValue({
+        statusCode: 200,
+        header: {},
+        bodyText: '<html>unexpected proxy ok</html>',
+        body: null,
+      });
+
+    let caught: unknown;
+    try {
+      await fetchAntigravityQuota(
+        {
+          name: 'ag-malformed-200.json',
+          type: 'antigravity',
+          authIndex: 'ag-auth-2',
+        },
+        t
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AntigravityValidationError);
+    expect((caught as AntigravityValidationError).url).toBe(verifyUrl);
+  });
+
+  it('accepts an explicit empty inventory 200 recovery even after an earlier 403 validation error', async () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=recovered';
+    mocks.getSubscription.mockResolvedValueOnce(null);
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 403,
+        header: {},
+        bodyText: '',
+        body: {
+          error: {
+            code: 403,
+            message: 'Verify your account to continue.',
+            details: [
+              {
+                reason: 'VALIDATION_REQUIRED',
+                metadata: { validation_url: verifyUrl },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValue({
+        statusCode: 200,
+        header: {},
+        bodyText: '',
+        body: { models: {} },
+      });
+
+    const result = await fetchAntigravityQuota(
+      {
+        name: 'ag-recovered-empty.json',
+        type: 'antigravity',
+        authIndex: 'ag-auth-3',
       },
       t
     );

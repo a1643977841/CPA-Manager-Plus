@@ -188,9 +188,13 @@ vi.mock('@/services/api/usageService', () => ({
   },
   getUsageServiceErrorCode: (err: { status?: number }) => (err?.status === 401 ? 'invalid_admin_key' : undefined),
 }));
-vi.mock('./monitoring/services/monitoringMetaService', () => ({
-  loadMonitoringMetaPayload: mocks.meta,
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    loadMonitoringMetaPayload: mocks.meta,
+  };
+});
 vi.mock('./dashboard/hooks/useDashboardUsageSummary', () => ({
   useDashboardUsageSummary: () => ({
     enabled: true,

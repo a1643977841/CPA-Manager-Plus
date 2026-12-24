@@ -515,6 +515,24 @@ describe('monitoringCenterPageModel filter options', () => {
     );
     expect(initialFromApiKeyId.selectedApiKeyHash).toBe('all');
     expect(initialFromApiKeyId.activeDataTab).toBe('realtime');
+
+    const initialFromTabAndAccount = buildMonitoringInitialStateFromQuery(
+      '?tab=accounts&account=acct-1&channel=ch-1',
+      {
+        ...getDefaultMonitoringCenterUiState(),
+        activeDataTab: 'realtime',
+      }
+    );
+    expect(initialFromTabAndAccount.activeDataTab).toBe('accounts');
+    expect(initialFromTabAndAccount.selectedAccount).toBe('acct-1');
+    expect(initialFromTabAndAccount.selectedChannel).toBe('ch-1');
+
+    const initialFromProviderUnknown = buildMonitoringInitialStateFromQuery(
+      '?from_ms=1700000000000&to_ms=1700003600000&provider=unknown',
+      getDefaultMonitoringCenterUiState()
+    );
+    expect(initialFromProviderUnknown.selectedProvider).toBe('unknown');
+    expect(initialFromProviderUnknown.activeDataTab).toBe('realtime');
   });
 });
 
@@ -2473,5 +2491,47 @@ describe('monitoringCenterPageModel plugin provider label resolution', () => {
     expect(getAccountQuotaProviderLabel('codex', t, 'acme-ai', { pluginCatalog })).toBe(
       'Codex Quota'
     );
+  });
+});
+
+describe('monitoringCenterPageModel analytics drilldown isolation', () => {
+  it('resets omitted scope fields when a Usage Analytics drilldown query arrives instead of inheriting saved filters', () => {
+    const savedState = {
+      ...getDefaultMonitoringCenterUiState(),
+      selectedStatus: 'failed' as const,
+      selectedModel: 'claude-3-7',
+      selectedProvider: 'anthropic',
+      selectedAccount: 'acct-saved',
+      selectedChannel: 'channel-saved',
+      selectedApiKeyHash: 'saved-hash',
+      selectedHeaderTraceId: 'trace-saved',
+      searchInput: 'saved-search',
+      activeDataTab: 'accounts' as const,
+    };
+
+    const fromRangeDrilldown = buildMonitoringInitialStateFromQuery(
+      '?from_ms=1780000000000&to_ms=1780003600000&model=gpt-4o',
+      savedState
+    );
+    expect(fromRangeDrilldown.timeRange).toBe('custom');
+    expect(fromRangeDrilldown.selectedModel).toBe('gpt-4o');
+    expect(fromRangeDrilldown.selectedStatus).toBe('all');
+    expect(fromRangeDrilldown.selectedProvider).toBe('all');
+    expect(fromRangeDrilldown.selectedAccount).toBe('all');
+    expect(fromRangeDrilldown.selectedChannel).toBe('all');
+    expect(fromRangeDrilldown.selectedApiKeyHash).toBe('all');
+    expect(fromRangeDrilldown.selectedHeaderTraceId).toBe('all');
+    expect(fromRangeDrilldown.searchInput).toBe('');
+    expect(fromRangeDrilldown.activeDataTab).toBe('realtime');
+
+    const fromSourceMarkerDrilldown = buildMonitoringInitialStateFromQuery(
+      '?source=usage-analytics&provider=openai',
+      savedState
+    );
+    expect(fromSourceMarkerDrilldown.selectedProvider).toBe('openai');
+    expect(fromSourceMarkerDrilldown.selectedModel).toBe('all');
+    expect(fromSourceMarkerDrilldown.selectedStatus).toBe('all');
+    expect(fromSourceMarkerDrilldown.selectedAccount).toBe('all');
+    expect(fromSourceMarkerDrilldown.searchInput).toBe('');
   });
 });

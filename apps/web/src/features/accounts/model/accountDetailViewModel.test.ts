@@ -3195,4 +3195,165 @@ describe('pending_absent folding and generalized multi-group overview capacity',
       totalGroupCount: 2,
     });
   });
+
+  it('exposes Antigravity validation and appeal action links without overriding validation errors with generic 403 guidance', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=abc123';
+    const appealUrl = 'https://forms.gle/exampleAppeal123';
+
+    const viewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        tosAppealUrl: appealUrl,
+        quota: {
+          status: 'error',
+          error: 'Verify your account to continue.',
+          errorStatus: 403,
+          validation: { url: verifyUrl, kind: 'validation' },
+        },
+      })
+    );
+
+    expect(viewModel.quota.actionLink).toEqual({ url: verifyUrl, kind: 'validation' });
+    expect(viewModel.overview.decision.actionLink).toEqual({ url: verifyUrl, kind: 'validation' });
+    expect(viewModel.overview.recentStatus.actionLink).toEqual({ url: appealUrl, kind: 'appeal' });
+    expect(viewModel.quota.diagnostics.find((field) => field.key === 'errorGuidance')).toBeUndefined();
+  });
+
+  it('surfaces a 403 VALIDATION_REQUIRED link from statusMessage alone and suppresses stale tosAppealUrl after newer positive evidence', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=status123';
+    const appealUrl = 'https://forms.gle/exampleAppeal123';
+
+    const statusOnlyView = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        statusMessage: `HTTP 403 VALIDATION_REQUIRED: Verify your account to continue (${verifyUrl})`,
+        updatedAtMs: 1_700_000_000_000,
+      })
+    );
+    expect(statusOnlyView.overview.recentStatus.statusMessage).toContain('VALIDATION_REQUIRED');
+    expect(statusOnlyView.overview.recentStatus.actionLink).toEqual({
+      url: verifyUrl,
+      kind: 'validation',
+    });
+    expect(statusOnlyView.overview.decision.actionLink).toEqual({
+      url: verifyUrl,
+      kind: 'validation',
+    });
+
+    const recoveredView = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        statusMessage: 'HTTP 403 TOS_VIOLATION',
+        tosAppealUrl: appealUrl,
+        updatedAtMs: 1_700_000_000_000,
+        quota: {
+          status: 'ok',
+          remainingPercent: 80,
+          usedPercent: 20,
+          fetchedAtMs: 1_700_000_060_000,
+        },
+      })
+    );
+    expect(recoveredView.overview.recentStatus.statusMessage).toBe('');
+    expect(recoveredView.overview.recentStatus.actionLink).toBeUndefined();
+    expect(recoveredView.overview.decision.actionLink).toBeUndefined();
+  });
+
+  it('classifies localized 403 validation errors, gates recovered quota/transient action links, and scopes patterns to Antigravity', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=localized123';
+
+    const localizedQuotaValidation = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        quota: {
+          status: 'error',
+          error: '请验证账号以继续。',
+          errorStatus: 403,
+          failedAtMs: 1_700_000_000_000,
+          validation: { url: verifyUrl, kind: 'validation' },
+        },
+      })
+    );
+    expect(localizedQuotaValidation.overview.decision.status).toBe('reauth');
+    expect(localizedQuotaValidation.overview.decision.actionLink).toEqual({
+      url: verifyUrl,
+      kind: 'validation',
+    });
+
+    const recoveredAfterQuotaValidation = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        quota: {
+          status: 'error',
+          error: 'Verify your account to continue.',
+          errorStatus: 403,
+          failedAtMs: 1_700_000_000_000,
+          validation: { url: verifyUrl, kind: 'validation' },
+        },
+      }),
+      {
+        history: {
+          row_key: 'antigravity-row',
+          account_key: 'antigravity-row',
+          matched: true,
+          sync_status: 'ready',
+          total_requests: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 100,
+          total_tokens: 100,
+          total_cost: 0,
+          first_seen_ms: 1_700_000_120_000,
+          last_seen_ms: 1_700_000_120_000,
+          latest_request: {
+            timestamp_ms: 1_700_000_120_000,
+            failed: false,
+          },
+        },
+      }
+    );
+    expect(recoveredAfterQuotaValidation.overview.decision.status).toBe('available');
+    expect(recoveredAfterQuotaValidation.overview.decision.actionLink).toBeUndefined();
+    expect(recoveredAfterQuotaValidation.quota.actionLink).toBeUndefined();
+    expect(recoveredAfterQuotaValidation.quota.error).toBeUndefined();
+    expect(recoveredAfterQuotaValidation.quota.validation).toBeUndefined();
+
+    const recoveredTransientStatus = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        statusMessage: `HTTP 503 upstream: {"validation_url":"${verifyUrl}"}`,
+        updatedAtMs: 1_700_000_000_000,
+      }),
+      {
+        history: {
+          row_key: 'antigravity-row',
+          account_key: 'antigravity-row',
+          matched: true,
+          sync_status: 'ready',
+          total_requests: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 100,
+          total_tokens: 100,
+          total_cost: 0,
+          first_seen_ms: 1_700_000_120_000,
+          last_seen_ms: 1_700_000_120_000,
+          latest_request: {
+            timestamp_ms: 1_700_000_120_000,
+            failed: false,
+          },
+        },
+      }
+    );
+    expect(recoveredTransientStatus.overview.recentStatus.statusMessage).toContain('HTTP 503');
+    expect(recoveredTransientStatus.overview.recentStatus.actionLink).toBeUndefined();
+
+    const nonAntigravity400 = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        statusMessage: 'HTTP 400 VALIDATION_REQUIRED: invalid input field',
+      })
+    );
+    expect(nonAntigravity400.overview.decision.status).not.toBe('reauth');
+  });
 });

@@ -410,6 +410,7 @@ const { mocks } = vi.hoisted(() => {
       configurationReset: vi.fn(),
       configurationReload: vi.fn(async () => undefined),
       configurationSave: vi.fn(async () => undefined),
+      onConfigurationSaved: undefined as ((fileName: string) => void) | undefined,
       allowNextNavigation: vi.fn(),
       allowNavigationTo: vi.fn(),
       lastUnsavedGuardOptions: null as null | {
@@ -507,6 +508,17 @@ const { mocks } = vi.hoisted(() => {
       showModels: vi.fn(async () => undefined),
       refreshModels: vi.fn(async () => undefined),
       invalidateModels: vi.fn(),
+      modelsLoading: false,
+      modelsRefreshing: false,
+      modelsLoaded: true,
+      modelsList: [] as Array<{ id: string; display_name?: string; type?: string }>,
+      modelDefinitions: [] as Array<{ id: string; display_name?: string; type?: string }>,
+      modelDefinitionsLoading: false,
+      modelsTargetOverride: null as AuthFileItem | null,
+      modelsError: null as 'unsupported' | 'failed' | null,
+      configurationLoading: false,
+      configurationHasRecord: true,
+      configurationExcludedModelsText: '',
       loadExcluded: vi.fn(async () => undefined),
       loadModelAlias: vi.fn(async () => undefined),
       oauthExcluded: {} as Record<string, string[]>,
@@ -827,32 +839,42 @@ vi.mock('@/features/accounts/model/accountQuotaDisplayWindows', async (importOri
   };
 });
 
-vi.mock('@/features/authFiles/hooks/useAuthFilesModels', () => ({
-  useAuthFilesModels: () => ({
-    modelsLoading: false,
-    modelsRefreshing: false,
-    modelsList: [],
-    modelDefinitions: [],
-    modelDefinitionsLoading: false,
-    modelDefinitionsError: null,
-    modelsFileName: '',
-    modelsFileType: '',
-    modelsSelectionKey: mocks.files[0] ? getAuthFileSelectionKey(mocks.files[0]) : '',
-    modelsError: null,
-    showModels: mocks.showModels,
-    refreshModels: mocks.refreshModels,
-    invalidateModels: mocks.invalidateModels,
-  }),
-}));
+vi.mock('@/features/authFiles/hooks/useAuthFilesModels', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/features/authFiles/hooks/useAuthFilesModels')>();
+  return {
+    ...actual,
+    useAuthFilesModels: () => {
+      const target = mocks.modelsTargetOverride ?? mocks.files[0];
+      return {
+        modelsLoading: mocks.modelsLoading,
+        modelsRefreshing: mocks.modelsRefreshing,
+        modelsLoaded: mocks.modelsLoaded,
+        modelsList: mocks.modelsList,
+        modelDefinitions: mocks.modelDefinitions,
+        modelDefinitionsLoading: mocks.modelDefinitionsLoading,
+        modelDefinitionsError: null,
+        modelsFileName: '',
+        modelsFileType: '',
+        modelsTargetKey: target ? actual.getAuthFileModelsTargetKey(target) : '',
+        modelsError: mocks.modelsError,
+        showModels: mocks.showModels,
+        refreshModels: mocks.refreshModels,
+        invalidateModels: mocks.invalidateModels,
+      };
+    },
+  };
+});
 
 vi.mock('@/features/authFiles/hooks/useAuthFileConfigurationEditor', () => ({
   useAuthFileConfigurationEditor: (options: {
     enabled: boolean;
     file: AuthFileItem | null;
     sourceMemberCount?: number;
+    onSaved?: (fileName: string) => void;
   }) => {
     mocks.configurationEnabledCalls.push(options.enabled);
     mocks.configurationSourceMemberCounts.push(options.sourceMemberCount ?? 0);
+    mocks.onConfigurationSaved = options.onSaved;
     const draft = {
       prefix: '',
       proxyUrl: '',
@@ -860,8 +882,8 @@ vi.mock('@/features/authFiles/hooks/useAuthFileConfigurationEditor', () => ({
       weight: '',
       note: '',
       headersText: '',
-      excludedModelsText: '',
-  modelAliases: [],
+      excludedModelsText: mocks.configurationExcludedModelsText,
+      modelAliases: [],
       disableCooling: 'inherit' as const,
       requestRetry: '',
       websockets: false,
@@ -880,17 +902,19 @@ vi.mock('@/features/authFiles/hooks/useAuthFileConfigurationEditor', () => ({
           ? {
               authFile: options.file,
               fileName: options.file.name,
-              loading: false,
+              loading: mocks.configurationLoading,
               saving: mocks.configurationSaving,
               error: '',
-              record: { type: options.file.type ?? options.file.provider ?? 'codex' },
+              record: mocks.configurationHasRecord
+                ? { type: options.file.type ?? options.file.provider ?? 'codex' }
+                : null,
               recordIndex: null,
               providerKey: String(options.file.type ?? options.file.provider ?? 'codex'),
-              originalDraft: draft,
-              draft,
+              originalDraft: mocks.configurationHasRecord ? draft : null,
+              draft: mocks.configurationHasRecord ? draft : null,
             }
           : null,
-      draft: options.enabled && options.file ? draft : null,
+      draft: options.enabled && options.file && mocks.configurationHasRecord ? draft : null,
       errors: {},
       dirty: mocks.configurationDirty,
       canSave: mocks.configurationDirty && !mocks.configurationSaving,
@@ -1641,6 +1665,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.configurationReset.mockClear();
     mocks.configurationReload.mockClear();
     mocks.configurationSave.mockClear();
+    mocks.onConfigurationSaved = undefined;
     mocks.allowNextNavigation.mockClear();
     mocks.allowNavigationTo.mockClear();
     mocks.lastUnsavedGuardOptions = null;
@@ -1725,6 +1750,17 @@ describe('AccountsPage replacement flows', () => {
     mocks.showModels.mockClear();
     mocks.refreshModels.mockClear();
     mocks.invalidateModels.mockClear();
+    mocks.modelsLoading = false;
+    mocks.modelsRefreshing = false;
+    mocks.modelsLoaded = true;
+    mocks.modelsList = [];
+    mocks.modelDefinitions = [];
+    mocks.modelDefinitionsLoading = false;
+    mocks.modelsTargetOverride = null;
+    mocks.modelsError = null;
+    mocks.configurationLoading = false;
+    mocks.configurationHasRecord = true;
+    mocks.configurationExcludedModelsText = '';
     vi.mocked(copyToClipboard).mockClear();
     vi.mocked(copyToClipboard).mockResolvedValue(true);
     mocks.getAnalytics.mockReset();
@@ -11242,9 +11278,9 @@ describe('AccountsPage replacement flows', () => {
 
     const modelsTab = renderer.root
       .findAll((node) => node.type === 'button' && node.props.role === 'tab')
-      .find((node) => readText(node.props.children) === 'accounts.detail_tab_models');
+      .find((node) => node.props.id === 'accounts-detail-tab-models');
     expect(modelsTab?.props['aria-selected']).toBe(true);
-
+    expect(readText(modelsTab)).toContain('0');
     await act(async () => {
       findAccountCardButtonByAriaLabel(
         renderer,
@@ -12939,8 +12975,8 @@ describe('AccountsPage replacement flows', () => {
       findDetailButtonByName(renderer, file.name).props.onClick();
     });
     await flushPromises();
-    expect(renderer.root.findAllByProps({ 'data-overview-section': 'attention' })).toHaveLength(1);
-
+    expect(getAccountCardText(renderer, selectionKey)).toContain('accounts.health_reauth');
+    expect(renderer.root.findAllByProps({ 'data-overview-section': 'decision' })).toHaveLength(1);
     await act(async () => {
       await findAccountCardButtonByAriaLabel(
         renderer,
@@ -17281,6 +17317,120 @@ describe('AccountsPage replacement flows', () => {
     expect(readText(latencyMetric)).toContain('2345 ms');
     expect(treeText(renderer)).toContain('full-range failure');
     expect(treeText(renderer)).toContain('08/26 17:44:05');
+  });
+
+  it('hides diagnostics recent failure banner after recovery or when duplicated by the top failed event, and extracts nested error.tos_appeal_url', async () => {
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: 'http://manager.local:18317',
+      requestMonitoringAvailable: true,
+      serverCodexInspectionAvailable: false,
+    };
+    const failureAtMs = Date.UTC(2026, 7, 26, 17, 44, 5);
+    const file = mocks.files[0];
+    Object.assign(file, {
+      provider: 'antigravity',
+      type: 'antigravity',
+      name: 'ag-appeal@gmail.com',
+      status: 'error',
+      statusMessage: 'TOS_VIOLATION: Account restricted, submit appeal at https://forms.gle/appealDemo1',
+    });
+    const rawJsonFailure =
+      '{"error":{"code":403,"message":"TOS_VIOLATION: Account restricted","tos_appeal_url":"https://forms.gle/appealDemo1"}}';
+
+    mocks.getAnalytics.mockResolvedValue({
+      generated_at_ms: 2500,
+      granularity: 'day',
+      summary: {
+        total_calls: 1,
+        success_calls: 0,
+        failure_calls: 1,
+        success_rate: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        total_cost: 0,
+        p95_latency_ms: 495,
+      },
+      recent_failures: [
+        {
+          timestamp_ms: failureAtMs,
+          model: 'gemini-4-neon-xhigh',
+          fail_status_code: 403,
+          fail_summary: rawJsonFailure,
+        },
+      ],
+      events: {
+        items: [
+          makeAnalyticsEvent({
+            timestamp_ms: failureAtMs,
+            failed: true,
+            fail_status_code: 403,
+            fail_summary: rawJsonFailure,
+          }),
+        ],
+        next_before_ms: 0,
+        has_more: false,
+        total_count: 1,
+      },
+    });
+
+    const renderer = await renderAccountsPage();
+    await act(async () => {
+      findDetailButtonByName(renderer, 'ag-appeal@gmail.com').props.onClick();
+    });
+    await flushPromises();
+    expect(renderer.root.findAllByProps({ 'data-overview-recent-status-message': 'true' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-overview-section': 'attention' })).toHaveLength(0);
+
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.detail_tab_diagnostics').props.onClick();
+    });
+    await flushPromises();
+    expect(treeText(renderer)).not.toContain('accounts.detail_activity_latest_failure');
+    expect(treeText(renderer)).toContain('TOS_VIOLATION: Account restricted');
+    expect(treeText(renderer)).not.toContain('"tos_appeal_url"');
+    const appealLinks = renderer.root.findAllByType('a').filter(
+      (node) => node.props.href === 'https://forms.gle/appealDemo1'
+    );
+    expect(appealLinks.length).toBeGreaterThanOrEqual(1);
+
+    mocks.getAnalytics.mockResolvedValue({
+      generated_at_ms: 3500,
+      granularity: 'day',
+      summary: {
+        total_calls: 2,
+        success_calls: 1,
+        failure_calls: 1,
+        success_rate: 0.5,
+        input_tokens: 50,
+        output_tokens: 50,
+        total_tokens: 100,
+        total_cost: 0.01,
+        p95_latency_ms: 300,
+      },
+      recent_failures: [
+        {
+          timestamp_ms: failureAtMs,
+          model: 'gemini-4-neon-xhigh',
+          fail_status_code: 403,
+          fail_summary: rawJsonFailure,
+        },
+      ],
+      events: {
+        items: [
+          makeAnalyticsEvent({ timestamp_ms: failureAtMs + 60_000, failed: false }),
+        ],
+        next_before_ms: 0,
+        has_more: false,
+        total_count: 2,
+      },
+    });
+    await act(async () => {
+      findHostButtonByText(renderer, 'common.refresh').props.onClick();
+    });
+    await flushPromises();
+    expect(treeText(renderer)).not.toContain('accounts.detail_activity_latest_failure');
   });
 
   it('renders the diagnostics tab with the prototype layout marker and active tab state', async () => {
@@ -26826,7 +26976,10 @@ describe('AccountsPage replacement flows', () => {
         expect(sevenDayCard.props['data-quota-forecast-state']).toBe('recalibrating');
         expect(
           sevenDayCard.findAllByProps({ 'data-quota-forecast-state-label': 'recalibrating' })
-        ).toHaveLength(1);
+        ).toHaveLength(0);
+        expect(readText(sevenDayCard)).not.toContain(
+          'accounts.quota_forecast_state_recalibrating'
+        );
         expect(readText(sevenDayCard)).toContain('98%');
         expect(readText(sevenDayCard)).toContain('$4.50');
         expect(readText(sevenDayCard)).not.toContain('$225');
@@ -26947,9 +27100,11 @@ describe('AccountsPage replacement flows', () => {
           sevenDayAfterWriteFail.findAllByProps({
             'data-quota-forecast-state-label': 'insufficient_evidence',
           })
-        ).toHaveLength(1);
+        ).toHaveLength(0);
+        expect(readText(sevenDayAfterWriteFail)).not.toContain(
+          'accounts.quota_forecast_state_insufficient_evidence'
+        );
         expect(readText(sevenDayAfterWriteFail)).not.toContain('$12.9K');
-
         // Case 2: subsequent passive 60s refresh fails query while prior cached snapshot remains
         vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValueOnce({
           observed_at_ms: nowMs + 60_000,
@@ -27465,6 +27620,215 @@ describe('AccountsPage replacement flows', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe('Compact quota row presentation and Models tab count stability', () => {
+    it('omits inline window.description text from Antigravity percentage quota rows in both table and card layouts', async () => {
+      const antigravityFile = {
+        name: 'ant-user@gmail.com.json',
+        type: 'antigravity',
+        provider: 'antigravity',
+        authIndex: 'ant-1',
+        account: 'ant-user@gmail.com',
+        status: 'active',
+        disabled: false,
+      } as AuthFileItem;
+      const selectionKey = getAuthFileSelectionKey(antigravityFile);
+      mocks.files = [antigravityFile];
+      mocks.authFilesList.mockResolvedValue({ files: [antigravityFile] });
+      const nowMs = Date.now();
+      mocks.quotaDisplayWindowsOverride = [
+        {
+          key: 'claude:5h',
+          label: 'Claude 5h',
+          kind: 'five_hour',
+          remainingPercent: 5,
+          usedPercent: 95,
+          resetLabel: 'in 1m',
+          resetAtMs: nowMs + 60_000,
+          resetAccuracy: 'exact',
+          limitWindowSeconds: 5 * 3600,
+          fromMs: nowMs - 5 * 3600 * 1000 + 60_000,
+          toMs: nowMs + 60_000,
+          description: 'You have used some of your 5-hour limit, it will fully refresh in 1 minute.',
+          source: 'antigravity',
+          observedAtMs: nowMs,
+        },
+        {
+          key: 'gemini:default',
+          label: 'Gemini',
+          kind: 'unknown',
+          remainingPercent: 100,
+          usedPercent: 0,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          limitWindowSeconds: null,
+          fromMs: null,
+          toMs: null,
+          description: 'gemini-helium-high, gemini-helium-xhigh, gemini-helium-medium',
+          source: 'antigravity',
+          observedAtMs: nowMs,
+        },
+      ];
+
+      for (const layout of ['table', 'card'] as const) {
+        mocks.location = {
+          pathname: '/accounts',
+          search: layout === 'card' ? '?layout=card' : '',
+        };
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+
+        const container = findAccountCardByKey(renderer, selectionKey);
+        const claudeWindow = container.findByProps({ 'data-account-quota-window': 'claude:5h' });
+        const geminiWindow = container.findByProps({
+          'data-account-quota-window': 'gemini:default',
+        });
+        expect(readText(claudeWindow)).not.toContain('You have used some of your 5-hour limit');
+        expect(readText(geminiWindow)).not.toContain('gemini-helium-high');
+        expect(String(claudeWindow.props.title ?? '')).toContain(
+          'You have used some of your 5-hour limit'
+        );
+        expect(String(geminiWindow.props.title ?? '')).toContain('gemini-helium-high');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      }
+    });
+
+    it('preloads Models tab count on overview, avoids disabled-rule flicker during refresh, and resets on account switch', async () => {
+      const secondFile = makeCodexFile('codex-2.json', 'auth-2', 'codex-2@example.com');
+      const firstKey = getAuthFileSelectionKey(mocks.files[0]);
+      const secondKey = getAuthFileSelectionKey(secondFile);
+      mocks.files = [mocks.files[0], secondFile];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.modelsList = [{ id: 'gpt-5-codex' }];
+      mocks.modelDefinitions = [{ id: 'gpt-5-codex' }, { id: 'gpt-5-mini' }];
+      mocks.configurationExcludedModelsText = 'gpt-5-mini';
+      mocks.location = {
+        pathname: '/accounts',
+        search: `?account=${encodeURIComponent(firstKey)}&tab=overview`,
+      };
+
+      // Hold badge while config is still cold-loading (prevents 1 -> 2 jump when excluded model loads)
+      mocks.configurationLoading = true;
+      mocks.configurationHasRecord = false;
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(mocks.showModels).toHaveBeenCalledWith(mocks.files[0], { silent: true });
+      expect(mocks.loadExcluded).toHaveBeenCalledTimes(1);
+      const modelsTabInitial = renderer.root.findByProps({ id: 'accounts-detail-tab-models' });
+      expect(readText(modelsTabInitial)).toBe('accounts.detail_tab_models');
+
+      // Once config settles, badge shows full count 2 right on overview tab
+      mocks.configurationLoading = false;
+      mocks.configurationHasRecord = true;
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      const modelsTabSettled = renderer.root.findByProps({ id: 'accounts-detail-tab-models' });
+      expect(readText(modelsTabSettled)).toContain('2');
+
+      // During refresh of the same credential, confirmed count 2 is preserved without flashing
+      mocks.modelsRefreshing = true;
+      mocks.modelsList = [{ id: 'gpt-5-codex' }];
+      mocks.configurationExcludedModelsText = '';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      const modelsTabRefreshing = renderer.root.findByProps({ id: 'accounts-detail-tab-models' });
+      expect(readText(modelsTabRefreshing)).toContain('2');
+
+      // Runtime models can finish before the exclusion rules; keep the previous count until both settle.
+      mocks.modelsRefreshing = false;
+      mocks.oauthExcludedError = 'loading';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      expect(readText(renderer.root.findByProps({ id: 'accounts-detail-tab-models' }))).toContain('2');
+
+      mocks.oauthExcludedError = 'error';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      expect(readText(renderer.root.findByProps({ id: 'accounts-detail-tab-models' }))).toContain('1');
+
+      // Switching to a different credential whose models are still loading clears the stale badge
+      mocks.modelsRefreshing = false;
+      mocks.modelsLoading = true;
+      mocks.modelsLoaded = false;
+      mocks.modelsTargetOverride = secondFile;
+      mocks.location = {
+        pathname: '/accounts',
+        search: `?account=${encodeURIComponent(secondKey)}&tab=overview`,
+      };
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      const modelsTabSwitched = renderer.root.findByProps({ id: 'accounts-detail-tab-models' });
+      expect(readText(modelsTabSwitched)).toBe('accounts.detail_tab_models');
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    });
+
+    it('keeps Save and the unconfirmed zero count unavailable during a failed model load retry', async () => {
+      const selectionKey = getAuthFileSelectionKey(mocks.files[0]);
+      mocks.location = {
+        pathname: '/accounts',
+        search: `?account=${encodeURIComponent(selectionKey)}&tab=models`,
+      };
+      mocks.modelsLoaded = false;
+      mocks.modelsError = 'failed';
+      mocks.configurationDirty = true;
+      const renderer = await renderAccountsPage();
+      const modelTab = () => renderer.root.findByProps({ id: 'accounts-detail-tab-models' });
+      expect(readText(modelTab())).toBe('accounts.detail_tab_models');
+
+      mocks.modelsError = null;
+      mocks.modelsLoading = true;
+      await act(async () => renderer.update(<AccountsPage />));
+      expect(readText(modelTab())).toBe('accounts.detail_tab_models');
+      expect(findHostButtonByText(renderer, 'common.save').props.disabled).toBe(true);
+
+      mocks.modelsLoading = false;
+      mocks.modelsLoaded = true;
+      await act(async () => renderer.update(<AccountsPage />));
+      expect(readText(modelTab())).toContain('0');
+      expect(findHostButtonByText(renderer, 'common.save').props.disabled).toBe(false);
+      await act(async () => renderer.unmount());
+    });
+
+    it('does not refresh a superseded runtime target when a save finishes after reconciliation', async () => {
+      const original = { ...mocks.files[0], id: 'original-runtime' };
+      const replacement = { ...original, id: 'replacement-runtime' };
+      const selectionKey = getAuthFileSelectionKey(original);
+      mocks.files = [original];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.location = {
+        pathname: '/accounts',
+        search: `?account=${encodeURIComponent(selectionKey)}&tab=config`,
+      };
+      const renderer = await renderAccountsPage();
+      const finishOriginalSave = mocks.onConfigurationSaved!;
+      expect(getAuthFileSelectionKey(replacement)).toBe(selectionKey);
+
+      await act(async () => {
+        mocks.files = [replacement];
+        renderer.update(<AccountsPage />);
+        finishOriginalSave(original.name);
+      });
+      expect(mocks.showModels).toHaveBeenLastCalledWith(replacement, { silent: true });
+      expect(mocks.refreshModels).not.toHaveBeenCalled();
+
+      await act(async () => mocks.onConfigurationSaved!(replacement.name));
+      expect(mocks.refreshModels).toHaveBeenCalledWith(replacement, { silent: true });
+      await act(async () => renderer.unmount());
     });
   });
 });

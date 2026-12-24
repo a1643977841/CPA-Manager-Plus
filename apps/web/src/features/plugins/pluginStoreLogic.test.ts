@@ -1,17 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import type { PluginCPAMPAdaptation, PluginStoreEntry } from '@/types';
+import type { PluginCPAMPAdaptation, PluginListEntry, PluginStoreEntry } from '@/types';
 import { CPAMP_PLUGIN_STORE_SOURCE_URL } from './pluginResources';
 import {
   CPAMP_NATIVE_CAPABILITY_CHIPS,
   STORE_SHELF_ORDER,
+  buildInstalledPluginsMap,
   countStoreShelves,
   filterStorePlugins,
   getStorePluginShelf,
   groupStorePluginsByShelf,
+  isStoreEntryEffectiveInstalled,
+  isStoreEntryEffectiveUpdate,
   matchesStoreAdaptationFilter,
   matchesStoreQuery,
   matchesStoreSourceFilter,
   matchesStoreStatusFilter,
+  resolveStoreEntryInstallConflict,
   sortStorePluginsByShelf,
   type StoreShelf,
 } from './pluginStoreLogic';
@@ -294,3 +298,205 @@ describe('pluginStoreLogic adaptation capability chips', () => {
 // Type-level guard: the shelf union stays in sync with the order tuple.
 const shelfCheck: StoreShelf[] = [...STORE_SHELF_ORDER];
 void shelfCheck;
+
+const createInstalledPlugin = (patch: Partial<PluginListEntry> = {}): PluginListEntry => ({
+  id: 'workbuddy',
+  path: '/data/runtime/gateway/plugins/linux/amd64/workbuddy.so',
+  configured: true,
+  registered: true,
+  enabled: true,
+  effectiveEnabled: true,
+  supportsOAuth: true,
+  logo: '',
+  configFields: [],
+  menus: [],
+  metadata: {
+    name: 'workbuddy',
+    version: '0.1.0',
+    author: 'raven-van',
+    githubRepository: '',
+    logo: '',
+    configFields: [],
+  },
+  ...patch,
+});
+
+describe('pluginStoreLogic install conflict resolution', () => {
+  it('flags cross-author collision for assumed/manual local installs sharing the same id', () => {
+    const storeEntry = createEntry({
+      id: 'workbuddy',
+      name: 'CodeBuddy Intl CPA',
+      author: 'zidanefaqih',
+      repository: 'https://github.com/zidanefaqih/codebuddy-intl-cpa',
+      version: '0.10.0',
+      installed: true,
+      installedVersion: '0.1.0',
+      installSourceStatus: 'assumed',
+      updateAvailable: true,
+    });
+    const installedMap = buildInstalledPluginsMap([createInstalledPlugin()]);
+
+    const conflict = resolveStoreEntryInstallConflict(storeEntry, installedMap);
+    expect(conflict).toEqual({
+      kind: 'different-plugin',
+      installedAuthor: 'raven-van',
+      installedName: 'workbuddy',
+      installedRepository: '',
+    });
+    expect(isStoreEntryEffectiveInstalled(storeEntry, conflict)).toBe(false);
+    expect(isStoreEntryEffectiveUpdate(storeEntry, conflict)).toBe(false);
+    expect(
+      filterStorePlugins([storeEntry], {
+        statusFilter: 'installed',
+        installedPluginsById: installedMap,
+      })
+    ).toHaveLength(0);
+    expect(
+      filterStorePlugins([storeEntry], {
+        statusFilter: 'updates',
+        installedPluginsById: installedMap,
+      })
+    ).toHaveLength(0);
+    expect(
+      filterStorePlugins([storeEntry], {
+        statusFilter: 'notInstalled',
+        installedPluginsById: installedMap,
+      })
+    ).toEqual([storeEntry]);
+  });
+
+  it('flags cross-repository collision when authors differ or local author is blank, but allows same-author repo transfers', () => {
+    const storeEntry = createEntry({
+      id: 'demo',
+      author: 'bob',
+      repository: 'https://github.com/bob/demo-store',
+      installed: true,
+      installSourceStatus: 'assumed',
+    });
+    const differentRepoNoAuthorMap = buildInstalledPluginsMap([
+      createInstalledPlugin({
+        id: 'demo',
+        metadata: {
+          name: 'Demo',
+          version: '1.0.0',
+          author: '',
+          githubRepository: 'https://github.com/alice/demo-other',
+          logo: '',
+          configFields: [],
+        },
+      }),
+    ]);
+    expect(resolveStoreEntryInstallConflict(storeEntry, differentRepoNoAuthorMap)).toEqual({
+      kind: 'different-plugin',
+      installedAuthor: '',
+      installedName: 'Demo',
+      installedRepository: 'alice/demo-other',
+    });
+
+    const transferredRepoEntry = createEntry({
+      id: 'jshandler',
+      author: 'easyatm',
+      repository: 'https://github.com/router-for-me/cpa-plugin-jshandler',
+      installed: true,
+      installSourceStatus: 'assumed',
+    });
+    const transferredLocalMap = buildInstalledPluginsMap([
+      createInstalledPlugin({
+        id: 'jshandler',
+        metadata: {
+          name: 'JS Handler',
+          version: '1.0.0',
+          author: 'easyatm',
+          githubRepository: 'https://github.com/easyatm/cpa-plugin-jshandler',
+          logo: '',
+          configFields: [],
+        },
+      }),
+    ]);
+    expect(resolveStoreEntryInstallConflict(transferredRepoEntry, transferredLocalMap)).toBeNull();
+  });
+
+  it('matches when repository matches even if display author differs, and matches compact author/owner', () => {
+    const repoMatchedEntry = createEntry({
+      id: 'priority-auto-router',
+      author: 'Amin',
+      repository: 'https://github.com/Apparux/cpa-plugin-priority-auto-router',
+      installed: true,
+      installSourceStatus: 'assumed',
+    });
+    const repoMatchedMap = buildInstalledPluginsMap([
+      createInstalledPlugin({
+        id: 'priority-auto-router',
+        metadata: {
+          name: 'Priority Auto Router',
+          version: '1.0.0',
+          author: 'Apparux Team',
+          githubRepository: 'apparux/cpa-plugin-priority-auto-router.git',
+          logo: '',
+          configFields: [],
+        },
+      }),
+    ]);
+    expect(resolveStoreEntryInstallConflict(repoMatchedEntry, repoMatchedMap)).toBeNull();
+
+    const compactAuthorEntry = createEntry({
+      id: 'gemini-cli',
+      author: 'Luis Pater',
+      repository: 'https://github.com/router-for-me/cpa-plugin-gemini-cli',
+      installed: true,
+      installSourceStatus: 'assumed',
+    });
+    const compactAuthorMap = buildInstalledPluginsMap([
+      createInstalledPlugin({
+        id: 'gemini-cli',
+        metadata: {
+          name: 'Gemini CLI',
+          version: '1.0.0',
+          author: 'luispater',
+          githubRepository: '',
+          logo: '',
+          configFields: [],
+        },
+      }),
+    ]);
+    expect(resolveStoreEntryInstallConflict(compactAuthorEntry, compactAuthorMap)).toBeNull();
+  });
+
+  it('flags different-source conflicts from CPA provenance and trusts matched provenance', () => {
+    const differentSourceEntry = createEntry({
+      id: 'shared',
+      sourceId: 'community',
+      installed: true,
+      installedSourceId: 'official',
+      installSourceStatus: 'different',
+    });
+    expect(resolveStoreEntryInstallConflict(differentSourceEntry)).toEqual({
+      kind: 'different-source',
+      installedSourceId: 'official',
+    });
+
+    const matchedEntry = createEntry({
+      id: 'workbuddy',
+      author: 'zidanefaqih',
+      repository: 'https://github.com/zidanefaqih/codebuddy-intl-cpa',
+      installed: true,
+      installedSourceId: 'official',
+      installSourceStatus: 'matched',
+    });
+    const mismatchedLocalMap = buildInstalledPluginsMap([createInstalledPlugin()]);
+    expect(resolveStoreEntryInstallConflict(matchedEntry, mismatchedLocalMap)).toBeNull();
+  });
+
+  it('does not flag conflict when local plugin metadata is unavailable', () => {
+    const storeEntry = createEntry({
+      id: 'workbuddy',
+      author: 'zidanefaqih',
+      installed: true,
+      installSourceStatus: 'assumed',
+    });
+    const noMetaMap = buildInstalledPluginsMap([
+      createInstalledPlugin({ registered: false, metadata: null }),
+    ]);
+    expect(resolveStoreEntryInstallConflict(storeEntry, noMetaMap)).toBeNull();
+  });
+});

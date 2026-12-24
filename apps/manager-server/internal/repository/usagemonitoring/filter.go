@@ -15,6 +15,8 @@ func SupportsStatsFilter(filter AnalyticsFilter) bool {
 		len(filter.HeaderErrorCodes) == 0 &&
 		len(filter.HeaderQuotaPlans) == 0 &&
 		len(filter.HeaderTraceIDs) == 0 &&
+		len(filter.ClientCategories) == 0 &&
+		len(filter.FailCodes) == 0 &&
 		filter.MinLatencyMS == 0 &&
 		strings.TrimSpace(filter.CacheStatus) == ""
 }
@@ -49,6 +51,8 @@ func PrefersEventProjection(filter AnalyticsFilter) bool {
 		len(filter.HeaderErrorCodes) > 0 ||
 		len(filter.HeaderQuotaPlans) > 0 ||
 		len(filter.HeaderTraceIDs) > 0 ||
+		len(filter.ClientCategories) > 0 ||
+		len(filter.FailCodes) > 0 ||
 		!filter.IncludeFailed ||
 		filter.FailedOnly ||
 		filter.MinLatencyMS > 0 ||
@@ -72,6 +76,8 @@ func SupportsSelectorFilter(filter AnalyticsFilter) bool {
 		len(filter.HeaderErrorCodes) == 0 &&
 		len(filter.HeaderQuotaPlans) == 0 &&
 		len(filter.HeaderTraceIDs) == 0 &&
+		len(filter.ClientCategories) == 0 &&
+		len(filter.FailCodes) == 0 &&
 		filter.IncludeFailed &&
 		!filter.FailedOnly &&
 		filter.MinLatencyMS == 0 &&

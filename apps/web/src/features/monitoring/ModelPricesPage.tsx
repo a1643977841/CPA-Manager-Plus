@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { PageControlBar } from '@/components/common/PageControlBar';
@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import {
   IconPencil,
   IconPlus,
@@ -19,6 +20,7 @@ import {
 import { useClientPagination } from '@/hooks/list';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import { useIsRouteActive } from '@/router/routeActivity';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
@@ -27,7 +29,15 @@ import {
   type ModelPriceUsageSummaryResponse,
 } from '@/services/api/usageService';
 import { useAuthStore, useNotificationStore } from '@/stores';
-import { useUsageData } from '@/features/monitoring/hooks/useUsageData';
+import { useUsageData } from '@/entities/monitoring';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
 import {
   resolveAcknowledgedPendingModelsAfterSync,
   useModelPriceAttention,
@@ -68,7 +78,8 @@ import {
 import styles from './ModelPricesPage.module.scss';
 
 const FILTERS: ModelPriceFilter[] = ['all', 'missing', 'candidates', 'saved'];
-
+const MODEL_PRICE_SUMMARY_SWR_QUERY_KEY = ['model-price-usage-summary'] as const;
+const USAGE_SUMMARY_COLD_GATE_TIMEOUT_MS = 1_200;
 const resolveModelPriceMutationError = (
   error: unknown,
   t: (key: string, options?: Record<string, unknown>) => string,
@@ -113,6 +124,7 @@ const resolveModelPriceMutationError = (
 export function ModelPricesPage() {
   const { t } = useTranslation();
   const { showNotification } = useNotificationStore();
+  const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const featureAvailability = usePanelFeatureAvailability();
   const {
@@ -125,13 +137,41 @@ export function ModelPricesPage() {
     syncModelPrices,
     usageServiceAvailable,
   } = useUsageData({ loadUsageEvents: false });
-  const [usageSummary, setUsageSummary] = useState<ModelPriceUsageSummaryResponse | null>(null);
+  const modelPriceServiceBase = featureAvailability.modelPricesAvailable
+    ? featureAvailability.managerServiceBase
+    : '';
+  const summaryScopeKey = useMemo(
+    () => JSON.stringify([apiBase, managementKey, modelPriceServiceBase]),
+    [apiBase, managementKey, modelPriceServiceBase]
+  );
+  const summarySwrScopeKey = useMemo(
+    () => buildSwrScopeKey([summaryScopeKey]),
+    [summaryScopeKey]
+  );
+  const initialSummarySnapshot = modelPriceServiceBase
+    ? readSwrSnapshot<ModelPriceUsageSummaryResponse>(
+        summarySwrScopeKey,
+        MODEL_PRICE_SUMMARY_SWR_QUERY_KEY
+      )
+    : null;
+  const [usageSummary, setUsageSummary] = useState<ModelPriceUsageSummaryResponse | null>(
+    () => initialSummarySnapshot?.data ?? null
+  );
+  const [usageSummaryLoaded, setUsageSummaryLoaded] = useState(() =>
+    Boolean(initialSummarySnapshot)
+  );
+  const [usageSummaryLoading, setUsageSummaryLoading] = useState(
+    () => Boolean(modelPriceServiceBase) && !initialSummarySnapshot
+  );
   const [summaryRefreshNonce, setSummaryRefreshNonce] = useState(0);
+  const isRouteActive = useIsRouteActive();
   const pageTransitionLayer = usePageTransitionLayer();
-  const isCurrentLayer = pageTransitionLayer
-    ? (pageTransitionLayer.isCurrentLayer ?? pageTransitionLayer.status === 'current')
-    : true;
-  const usageSummaryLoadedRef = useRef(false);
+  const isCurrentLayer =
+    (pageTransitionLayer
+      ? (pageTransitionLayer.isCurrentLayer ?? pageTransitionLayer.status === 'current')
+      : true) && isRouteActive;
+  const usageSummaryLoadedRef = useRef(Boolean(initialSummarySnapshot));
+  const summaryColdGateDoneRef = useRef(Boolean(initialSummarySnapshot));
   const [searchParams] = useSearchParams();
   const queryFilter = searchParams.get('filter');
   const validQueryFilter =
@@ -161,11 +201,7 @@ export function ModelPricesPage() {
   const [selectedCandidates, setSelectedCandidates] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState<PriceDraft>(() => createEmptyPriceDraft());
   const [manualEditorOpen, setManualEditorOpen] = useState(false);
-  const modelPriceServiceBase = featureAvailability.modelPricesAvailable
-    ? featureAvailability.managerServiceBase
-    : '';
   const priceBaselineReady = modelPricesLoaded && !modelPricesLoading;
-  const summaryScopeKey = `${managementKey}\u0000${modelPriceServiceBase}`;
   const summaryScopeRef = useRef(summaryScopeKey);
 
   const attention = useModelPriceAttention();
@@ -267,39 +303,120 @@ export function ModelPricesPage() {
     }
   }, [validQueryFilter]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    const scopeChanged = summaryScopeRef.current !== summaryScopeKey;
-    summaryScopeRef.current = summaryScopeKey;
-    if (scopeChanged) {
-      // Another connection must not show this scope's usage summary.
-      setUsageSummary(null);
-      usageSummaryLoadedRef.current = false;
+  useLayoutEffect(() => {
+    if (summaryScopeRef.current === summaryScopeKey) {
+      return;
     }
+    summaryScopeRef.current = summaryScopeKey;
     if (!modelPriceServiceBase) {
       setUsageSummary(null);
       usageSummaryLoadedRef.current = false;
+      summaryColdGateDoneRef.current = true;
+      setUsageSummaryLoaded(false);
+      setUsageSummaryLoading(false);
+      return;
+    }
+    const cachedSummary = readSwrSnapshot<ModelPriceUsageSummaryResponse>(
+      summarySwrScopeKey,
+      MODEL_PRICE_SUMMARY_SWR_QUERY_KEY
+    );
+    if (cachedSummary) {
+      setUsageSummary(cachedSummary.data);
+      usageSummaryLoadedRef.current = true;
+      summaryColdGateDoneRef.current = true;
+      setUsageSummaryLoaded(true);
+      setUsageSummaryLoading(false);
+    } else {
+      // Another connection must not show this scope's usage summary.
+      setUsageSummary(null);
+      usageSummaryLoadedRef.current = false;
+      summaryColdGateDoneRef.current = false;
+      setUsageSummaryLoaded(false);
+      setUsageSummaryLoading(true);
+    }
+  }, [modelPriceServiceBase, summaryScopeKey, summarySwrScopeKey]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    if (!modelPriceServiceBase) {
       return () => controller.abort();
     }
 
-    void usageServiceApi
-      .getModelPriceUsageSummary(modelPriceServiceBase, managementKey, controller.signal)
+    const cachedSummary = readSwrSnapshot<ModelPriceUsageSummaryResponse>(
+      summarySwrScopeKey,
+      MODEL_PRICE_SUMMARY_SWR_QUERY_KEY
+    );
+    if (cachedSummary && !cachedSummary.isStale) {
+      setUsageSummary(cachedSummary.data);
+      usageSummaryLoadedRef.current = true;
+      summaryColdGateDoneRef.current = true;
+      setUsageSummaryLoaded(true);
+      setUsageSummaryLoading(false);
+      return () => controller.abort();
+    }
+
+    const shouldGateColdLoad =
+      !cachedSummary && !usageSummaryLoadedRef.current && !summaryColdGateDoneRef.current;
+    if (shouldGateColdLoad) {
+      setUsageSummaryLoading(true);
+    }
+    const fallbackTimer = shouldGateColdLoad
+      ? globalThis.setTimeout(() => {
+          if (!controller.signal.aborted) {
+            summaryColdGateDoneRef.current = true;
+            setUsageSummaryLoading(false);
+          }
+        }, USAGE_SUMMARY_COLD_GATE_TIMEOUT_MS)
+      : undefined;
+
+    const swrWriteToken = captureSwrWriteToken(
+      summarySwrScopeKey,
+      MODEL_PRICE_SUMMARY_SWR_QUERY_KEY
+    );
+    void trackSwrActivity(
+      usageServiceApi.getModelPriceUsageSummary(
+        modelPriceServiceBase,
+        managementKey,
+        controller.signal
+      )
+    )
       .then((response) => {
+        if (fallbackTimer !== undefined) {
+          globalThis.clearTimeout(fallbackTimer);
+        }
         if (!controller.signal.aborted) {
+          writeSwrSnapshot(
+            summarySwrScopeKey,
+            MODEL_PRICE_SUMMARY_SWR_QUERY_KEY,
+            response,
+            swrWriteToken
+          );
           setUsageSummary(response);
-          usageSummaryLoadedRef.current = true;
+          summaryColdGateDoneRef.current = true;
+          setUsageSummaryLoaded(true);
+          setUsageSummaryLoading(false);
         }
       })
       .catch(() => {
+        if (fallbackTimer !== undefined) {
+          globalThis.clearTimeout(fallbackTimer);
+        }
         if (!controller.signal.aborted) {
           // Older Manager Server versions do not expose this lightweight endpoint.
           // Keep saved prices visible without falling back to the large /usage payload.
           if (!usageSummaryLoadedRef.current) setUsageSummary(null);
+          summaryColdGateDoneRef.current = true;
+          setUsageSummaryLoading(false);
         }
       });
 
-    return () => controller.abort();
-  }, [managementKey, modelPriceServiceBase, summaryRefreshNonce, summaryScopeKey]);
+    return () => {
+      if (fallbackTimer !== undefined) {
+        globalThis.clearTimeout(fallbackTimer);
+      }
+      controller.abort();
+    };
+  }, [managementKey, modelPriceServiceBase, summaryRefreshNonce, summaryScopeKey, summarySwrScopeKey]);
 
   // A price save built from another connection's draft must never be posted, and
   // an in-flight sync of the previous connection must not report into this one.
@@ -318,12 +435,27 @@ export function ModelPricesPage() {
 
   const handleRefresh = useCallback(async () => {
     if (saveInFlightRef.current || syncInFlightRef.current) return;
+    invalidateSwr('model-price-usage-summary', summarySwrScopeKey);
     setSummaryRefreshNonce((current) => current + 1);
     void Promise.resolve(attentionCheck({ force: true })).catch(() => {});
     await reloadModelPrices?.();
-  }, [attentionCheck, reloadModelPrices]);
+  }, [attentionCheck, reloadModelPrices, summarySwrScopeKey]);
 
   useHeaderRefresh(handleRefresh, isCurrentLayer);
+
+  const wasRouteActiveRef = useRef(isRouteActive);
+  useEffect(() => {
+    const wasActive = wasRouteActiveRef.current;
+    wasRouteActiveRef.current = isRouteActive;
+    if (!wasActive && isRouteActive) {
+      if (saveInFlightRef.current || syncInFlightRef.current) return;
+      if (modelPriceServiceBase) {
+        invalidateSwr('model-price-usage-summary', summarySwrScopeKey);
+        setSummaryRefreshNonce((current) => current + 1);
+      }
+      void reloadModelPrices?.({ silent: true });
+    }
+  }, [isRouteActive, modelPriceServiceBase, reloadModelPrices, summarySwrScopeKey]);
 
   const handleSync = async () => {
     if (!priceBaselineReady || saveInFlightRef.current || syncInFlightRef.current) return;
@@ -990,8 +1122,17 @@ export function ModelPricesPage() {
           </div>
         ) : null}
 
-        {!modelPricesLoaded && modelPricesLoading ? (
-          <div className={styles.loadingState}>{t('common.loading')}</div>
+        {(!modelPricesLoaded && modelPricesLoading) ||
+        (modelPricesLoaded &&
+          Boolean(modelPriceServiceBase) &&
+          !usageSummaryLoaded &&
+          usageSummaryLoading) ? (
+          <WorkspaceTableSkeleton
+            rows={12}
+            columns={6}
+            testId="model-prices-loading-skeleton"
+            label={t('common.loading')}
+          />
         ) : (
           <>
             {!modelPricesLoaded && Boolean(modelPriceServiceBase) ? (

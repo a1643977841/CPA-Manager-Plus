@@ -265,6 +265,12 @@ func TestLegacyBridgePathAllowlistCoversExistingReadAndAuthFlows(t *testing.T) {
 		{resource: "usage-service/quota-cooldowns", method: http.MethodGet, allowed: true},
 		{resource: "usage-service/quota-cooldowns/recover", method: http.MethodPost, allowed: true},
 		{resource: "v0/management/monitoring/analytics", method: http.MethodPost, allowed: true},
+		{resource: "v0/management/monitoring/analytics/cube", method: http.MethodPost, allowed: true},
+		{resource: "v0/management/monitoring/analytics/cube", method: http.MethodGet, allowed: false},
+		{resource: "v0/management/monitoring/analytics/clients", method: http.MethodPost, allowed: true},
+		{resource: "v0/management/monitoring/analytics/clients", method: http.MethodGet, allowed: false},
+		{resource: "v0/management/monitoring/analytics/telemetry", method: http.MethodPost, allowed: true},
+		{resource: "v0/management/monitoring/analytics/telemetry", method: http.MethodGet, allowed: false},
 		{resource: "v0/management/monitoring/header-snapshots", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/monitoring/account-history", method: http.MethodPost, allowed: true},
 		{resource: "v0/management/monitoring/account-window-usage", method: http.MethodPost, allowed: true},
@@ -584,10 +590,10 @@ func TestFreshBridgedUsageServiceConfigOversizedPatchRejected(t *testing.T) {
 	app := newInstallationTestApplication(t)
 	markFreshProductComplete(t, app)
 
-	oversizedQueue := strings.Repeat("q", 4100)
+	oversizedQueue := strings.Repeat("q", int(managerconfig.MaxPatchBodyBytes)+64)
 	oversizedBody := `{"collector":{"queue":"` + oversizedQueue + `"}}`
-	if len(oversizedBody) <= 4096 {
-		t.Fatalf("test body length = %d, want > 4096", len(oversizedBody))
+	if int64(len(oversizedBody)) <= managerconfig.MaxPatchBodyBytes {
+		t.Fatalf("test body length = %d, want > %d", len(oversizedBody), managerconfig.MaxPatchBodyBytes)
 	}
 
 	for _, resource := range []string{"cpamp/usage-service/config", "cpamp/config"} {
@@ -886,6 +892,7 @@ func TestFreshDerivedRollupAndArchiveWorkersEnableArchiveDeletionAndRetention(t 
 	app.usageDerivedRollupWorker.Wake()
 	app.usageHourlyAggregateWorker.Wake()
 	app.usageProjection.Wake()
+	app.usageAnalyticsCubeWorker.Wake()
 
 	cutoffMS := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
 	created, err := app.legacyApp.UsageService.CreateArchive(t.Context(), cutoffMS)
@@ -909,6 +916,7 @@ func TestFreshDerivedRollupAndArchiveWorkersEnableArchiveDeletionAndRetention(t 
 		app.usageDerivedRollupWorker.Wake()
 		app.usageHourlyAggregateWorker.Wake()
 		app.usageProjection.Wake()
+		app.usageAnalyticsCubeWorker.Wake()
 		time.Sleep(25 * time.Millisecond)
 	}
 	if verifyErr != nil {
@@ -922,6 +930,7 @@ func TestFreshDerivedRollupAndArchiveWorkersEnableArchiveDeletionAndRetention(t 
 			break
 		}
 		app.usageProjection.Wake()
+		app.usageAnalyticsCubeWorker.Wake()
 		time.Sleep(25 * time.Millisecond)
 	}
 	if deleteErr != nil {
@@ -1841,6 +1850,9 @@ func TestCompletedUpgradeBridgeV8CredentialsAndOAuth(t *testing.T) {
 	manager := collector.NewManager(cfg, st)
 	t.Cleanup(func() { manager.Stop() })
 	serverApp := httpapi.New(cfg, st, manager)
+	if _, err := wireEmbeddedIdentity(serverApp, st, rt); err != nil {
+		t.Fatalf("wireEmbeddedIdentity: %v", err)
+	}
 	var canonical *upgradeCanonicalServer
 	if err := attachCompletedUpgradeRouting(t.Context(), cfg, st, serverApp, func(context.Context) bool { return true }, upgradeCanonicalDependencies{
 		Protector:    protector,

@@ -8,6 +8,8 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 )
 
 type Handler struct {
@@ -25,6 +27,11 @@ type dataMigrationStatus struct {
 	StartedAtMS   int64  `json:"startedAtMs,omitempty"`
 	UpdatedAtMS   int64  `json:"updatedAtMs"`
 	FinishedAtMS  int64  `json:"finishedAtMs,omitempty"`
+}
+
+type databaseMaintenanceScopeStatus struct {
+	DatabaseMaintenance any                                 `json:"databaseMaintenance"`
+	HistoricalBackfill  *model.HistoricalBackfillStatusView `json:"historicalBackfill,omitempty"`
 }
 
 func (h *Handler) Info(w http.ResponseWriter, r *http.Request) {
@@ -54,9 +61,23 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusInternalServerError, errors.New("database maintenance status unavailable"))
 		return
 	}
+	var historicalBackfill *model.HistoricalBackfillStatusView
+	if h.App.Store != nil && h.App.Store.SQLDB() != nil {
+		backfillRec, found, backfillErr := upgradebackfill.New(h.App.Store.SQLDB()).Get(r.Context())
+		if backfillErr != nil {
+			log.Printf("read historical backfill status: %v", backfillErr)
+			response.Error(w, http.StatusInternalServerError, errors.New("historical backfill status unavailable"))
+			return
+		}
+		if found {
+			view := backfillRec.ToStatusView()
+			historicalBackfill = &view
+		}
+	}
 	if r.URL.Query().Get("scope") == "database-maintenance" {
-		response.JSON(w, http.StatusOK, map[string]any{
-			"databaseMaintenance": databaseMaintenance,
+		response.JSON(w, http.StatusOK, databaseMaintenanceScopeStatus{
+			DatabaseMaintenance: databaseMaintenance,
+			HistoricalBackfill:  historicalBackfill,
 		})
 		return
 	}
@@ -94,6 +115,9 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.App.DatabaseMaintenance != nil {
 		payload["database"] = h.App.DatabaseMaintenance.Snapshot()
+	}
+	if historicalBackfill != nil {
+		payload["historicalBackfill"] = historicalBackfill
 	}
 	response.JSON(w, http.StatusOK, payload)
 }

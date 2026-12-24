@@ -2,6 +2,9 @@ import { type ReactNode } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApiKeyAlias } from '@/services/api/usageService';
+import { buildAnalyticsFilters } from '@/features/monitoring/model/analyticsAdapters';
+import { buildMonitoringInitialStateFromQuery } from '@/features/monitoring/model/monitoringCenterPageModel';
+import { getDefaultMonitoringCenterUiState } from '@/features/monitoring/monitoringCenterUiState';
 import { MonitoringCenterPage } from './MonitoringCenterPage';
 
 (
@@ -13,11 +16,30 @@ const mocks = vi.hoisted(() => ({
   apiKeyAliases: [] as ApiKeyAlias[],
   apiKeyAliasesLoaded: true,
   apiKeyAliasesError: false,
+  lastScopeFilters: undefined as
+    | {
+        account?: string;
+        channel?: string;
+        authIndex?: string;
+        clientCategory?: string;
+        failCode?: string;
+        apiKeyHash?: string;
+        apiKeyHashes?: string[];
+      }
+    | undefined,
   lastScopeApiKeyHash: '' as string | undefined,
   lastScopeApiKeyHashes: undefined as string[] | undefined,
   lastSuspendAnalytics: false,
   lastCombinedError: '',
   lastActiveDataTab: '',
+  lastSelectedAccount: '',
+  lastSelectedChannel: '',
+  lastActiveDrilldownFilters: [] as Array<{
+    key: string;
+    label: string;
+    value: string;
+    onClear?: () => void;
+  }>,
   navigate: vi.fn(),
   lastClearFilters: undefined as (() => void) | undefined,
   lastApiKeyChange: undefined as ((value: string) => void) | undefined,
@@ -82,28 +104,41 @@ vi.mock('@/stores/useUsageHeaderSnapshotStore', () => ({
     selector({ items: [], generatedAtMs: 0 }),
 }));
 
-vi.mock('@/features/monitoring/hooks/useUsageData', () => ({
-  useUsageData: () => ({
-    loading: false,
-    error: '',
-    modelPrices: {},
-    apiKeyAliases: mocks.apiKeyAliases,
-    apiKeyAliasesLoaded: mocks.apiKeyAliasesLoaded,
-    apiKeyAliasesError: mocks.apiKeyAliasesError,
-    loadApiKeyAliases: vi.fn(async () => undefined),
-    exportUsage: vi.fn(),
-    importUsage: vi.fn(),
-    cancelUsageImport: vi.fn(),
-  }),
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    useUsageData: () => ({
+      loading: false,
+      error: '',
+      modelPrices: {},
+      apiKeyAliases: mocks.apiKeyAliases,
+      apiKeyAliasesLoaded: mocks.apiKeyAliasesLoaded,
+      apiKeyAliasesError: mocks.apiKeyAliasesError,
+      loadApiKeyAliases: vi.fn(async () => undefined),
+      exportUsage: vi.fn(),
+      importUsage: vi.fn(),
+      cancelUsageImport: vi.fn(),
+    }),
+  };
+});
 
 vi.mock('@/features/monitoring/hooks/useMonitoringData', () => ({
   buildRealtimeMonitorRows: () => [],
   getRangeBounds: () => ({ startMs: 0, endMs: Date.now() }),
   useMonitoringData: (params: {
-    scopeFilters?: { apiKeyHash?: string; apiKeyHashes?: string[] };
+    scopeFilters?: {
+      account?: string;
+      channel?: string;
+      authIndex?: string;
+      clientCategory?: string;
+      failCode?: string;
+      apiKeyHash?: string;
+      apiKeyHashes?: string[];
+    };
     suspendAnalytics?: boolean;
   }) => {
+    mocks.lastScopeFilters = params?.scopeFilters;
     mocks.lastScopeApiKeyHash = params?.scopeFilters?.apiKeyHash;
     mocks.lastScopeApiKeyHashes = params?.scopeFilters?.apiKeyHashes;
     mocks.lastSuspendAnalytics = Boolean(params?.suspendAnalytics);
@@ -235,6 +270,14 @@ vi.mock('@/features/monitoring/components/MonitoringDatabaseMaintenanceHint', ()
 }));
 vi.mock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
   MonitoringFiltersPanel: (props: {
+    selectedAccount?: string;
+    selectedChannel?: string;
+    activeDrilldownFilters?: Array<{
+      key: string;
+      label: string;
+      value: string;
+      onClear?: () => void;
+    }>;
     combinedError?: string;
     onClearFilters?: () => void;
     onApiKeyChange?: (value: string) => void;
@@ -242,6 +285,9 @@ vi.mock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
     onCustomRangeApply?: (value: { startMs: number; endMs: number }) => void;
     onModelChange?: (value: string) => void;
   }) => {
+    mocks.lastSelectedAccount = props.selectedAccount || '';
+    mocks.lastSelectedChannel = props.selectedChannel || '';
+    mocks.lastActiveDrilldownFilters = props.activeDrilldownFilters ?? [];
     mocks.lastCombinedError = props.combinedError || '';
     mocks.lastClearFilters = props.onClearFilters;
     mocks.lastApiKeyChange = props.onApiKeyChange;
@@ -276,11 +322,15 @@ describe('MonitoringCenterPage ?apiKeyId deep link', () => {
     mocks.search = '?apiKeyId=key_prod';
     mocks.apiKeyAliasesLoaded = true;
     mocks.apiKeyAliasesError = false;
+    mocks.lastScopeFilters = undefined;
     mocks.lastScopeApiKeyHash = undefined;
     mocks.lastScopeApiKeyHashes = undefined;
     mocks.lastSuspendAnalytics = false;
     mocks.lastCombinedError = '';
     mocks.lastActiveDataTab = '';
+    mocks.lastSelectedAccount = '';
+    mocks.lastSelectedChannel = '';
+    mocks.lastActiveDrilldownFilters = [];
     mocks.apiKeyAliases = [
       {
         apiKeyHash: 'hash-old-rotated',
@@ -320,6 +370,17 @@ describe('MonitoringCenterPage ?apiKeyId deep link', () => {
     expect(mocks.lastScopeApiKeyHashes).toEqual(['hash-old-rotated', 'hash-active-current']);
     expect(mocks.lastSuspendAnalytics).toBe(false);
     expect(mocks.lastActiveDataTab).toBe('realtime');
+  });
+
+  it('preserves an explicit ?tab= after async ?apiKeyId alias resolution', async () => {
+    mocks.search = '?apiKeyId=key_prod&tab=accounts';
+    await act(async () => {
+      renderer = create(<MonitoringCenterPage />);
+      await Promise.resolve();
+    });
+
+    expect(mocks.lastScopeApiKeyHash).toBe('hash-active-current');
+    expect(mocks.lastActiveDataTab).toBe('accounts');
   });
 
   it('falls back to the latest superseded apiKeyHash when all hashes for ?apiKeyId are revoked', async () => {
@@ -682,6 +743,142 @@ describe('MonitoringCenterPage ?apiKeyId deep link', () => {
         timeRange: 'custom',
         activeDataTab: 'accounts',
         selectedHeaderTraceId: 'all',
+      });
+    });
+    it('applies ?tab, ?account, ?channel, ?auth_index, ?client_category, and ?fail_code deep links and allows clearing auth_index', async () => {
+      const saved = {
+        activeDataTab: 'realtime',
+        timeRange: '24h',
+        customStartInput: '',
+        customEndInput: '',
+        searchInput: '',
+        autoRefreshMs: 0,
+        selectedAccount: 'all',
+        selectedProvider: 'all',
+        selectedModel: 'all',
+        selectedChannel: 'all',
+        selectedApiKeyHash: 'all',
+        selectedHeaderTraceId: 'all',
+        selectedStatus: 'all',
+        apiKeyPageSize: 12,
+        realtimePageSize: 20,
+      };
+      store.set('monitoring.centerUiState', JSON.stringify(saved));
+      mocks.search =
+        '?tab=accounts&account=acct%3Ateam&channel=openai-main&auth_index=auth-idx-42&client_category=claude_code&fail_code=429';
+
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+        await Promise.resolve();
+      });
+
+      expect(mocks.lastActiveDataTab).toBe('accounts');
+      expect(mocks.lastSelectedAccount).toBe('acct:team');
+      expect(mocks.lastSelectedChannel).toBe('openai-main');
+      expect(mocks.lastScopeFilters).toMatchObject({
+        account: 'acct:team',
+        channel: 'openai-main',
+        authIndex: 'auth-idx-42',
+        clientCategory: 'claude_code',
+        failCode: '429',
+      });
+      expect(mocks.lastActiveDrilldownFilters.map((chip) => `${chip.key}:${chip.value}`)).toEqual([
+        'auth_index:auth-idx-42',
+        'client_category:claude_code',
+        'fail_code:429',
+      ]);
+
+      // Individual auth_index chip clear works without leaving one-shot stuck state
+      mocks.navigate.mockReset();
+      mocks.navigate.mockImplementation((to: { search?: string } | string) => {
+        if (typeof to === 'object' && to !== null) {
+          mocks.search = to.search ?? '';
+        }
+      });
+      const authIndexChip = mocks.lastActiveDrilldownFilters.find(
+        (chip) => chip.key === 'auth_index'
+      );
+      await act(async () => {
+        authIndexChip?.onClear?.();
+        await Promise.resolve();
+      });
+      expect(mocks.lastScopeFilters?.authIndex).toBeUndefined();
+      expect(mocks.lastActiveDrilldownFilters.some((chip) => chip.key === 'auth_index')).toBe(false);
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({ pathname: '/monitoring' }),
+        { replace: true }
+      );
+      expect(mocks.search).not.toContain('auth_index');
+
+      // clearFilters clears all remaining deep-link scope filters as well
+      await act(async () => {
+        mocks.lastClearFilters?.();
+        await Promise.resolve();
+      });
+      expect(mocks.lastScopeFilters?.account).toBe('all');
+      expect(mocks.lastScopeFilters?.channel).toBe('all');
+      expect(mocks.lastScopeFilters?.clientCategory).toBeUndefined();
+      expect(mocks.lastScopeFilters?.failCode).toBeUndefined();
+      expect(mocks.lastActiveDrilldownFilters).toEqual([]);
+      const clearedParams = new URLSearchParams(mocks.search);
+      expect(clearedParams.has('account')).toBe(false);
+      expect(clearedParams.has('channel')).toBe(false);
+      expect(clearedParams.has('client_category')).toBe(false);
+      expect(clearedParams.has('fail_code')).toBe(false);
+      expect(clearedParams.has('auth_index')).toBe(false);
+      expect(clearedParams.get('tab')).toBe('accounts');
+    });
+
+    it('honors ?tab=apiKeys and HealthAlertsCard ?tab=realtime / ?tab=accounts links', async () => {
+      store.set(
+        'monitoring.centerUiState',
+        JSON.stringify({ activeDataTab: 'accounts' })
+      );
+      mocks.search = '?tab=realtime';
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+        await Promise.resolve();
+      });
+      expect(mocks.lastActiveDataTab).toBe('realtime');
+
+      act(() => renderer?.unmount());
+      renderer = null;
+
+      store.set(
+        'monitoring.centerUiState',
+        JSON.stringify({ activeDataTab: 'realtime' })
+      );
+      mocks.search = '?tab=apiKeys';
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+        await Promise.resolve();
+      });
+      expect(mocks.lastActiveDataTab).toBe('apiKeys');
+    });
+    it('routes ?provider=codex and ?provider=unknown deep links through monitoring query parser into analytics filters', () => {
+      const base = getDefaultMonitoringCenterUiState();
+      const codexState = buildMonitoringInitialStateFromQuery(
+        '?from_ms=1700000000000&to_ms=1700003600000&provider=codex',
+        base
+      );
+      expect(codexState.selectedProvider).toBe('codex');
+      expect(codexState.activeDataTab).toBe('realtime');
+      expect(
+        buildAnalyticsFilters({ provider: codexState.selectedProvider }, new Map(), [])
+      ).toEqual({
+        providers: ['codex'],
+      });
+
+      const unknownState = buildMonitoringInitialStateFromQuery(
+        '?from_ms=1700000000000&to_ms=1700003600000&provider=unknown',
+        base
+      );
+      expect(unknownState.selectedProvider).toBe('unknown');
+      expect(unknownState.activeDataTab).toBe('realtime');
+      expect(
+        buildAnalyticsFilters({ provider: unknownState.selectedProvider }, new Map(), [])
+      ).toEqual({
+        providers: ['unknown'],
       });
     });
   });

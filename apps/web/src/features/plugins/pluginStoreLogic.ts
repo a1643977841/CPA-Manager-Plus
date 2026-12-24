@@ -1,6 +1,8 @@
-import type { PluginStoreEntry } from '@/types';
+import type { PluginListEntry, PluginStoreEntry } from '@/types';
+import { decodePlainHtmlEntities } from '@/utils/plainHtmlEntities';
 import {
   classifyPluginStoreOrigin,
+  getPluginRepositorySlug,
   isCpampPluginStoreSource,
   isDefaultPluginStoreSource,
   type PluginStoreOriginTrust,
@@ -31,12 +33,122 @@ export interface StorePluginFilterOptions {
   statusFilter?: 'all' | 'installed' | 'notInstalled' | 'updates';
   sourceFilter?: StoreSourceFilter;
   adaptationFilter?: StoreAdaptationFilter;
+  installedPluginsById?: ReadonlyMap<string, PluginListEntry>;
 }
 
 export interface StoreShelfGroup {
   shelf: StoreShelf;
   plugins: PluginStoreEntry[];
 }
+
+export type StoreEntryInstallConflict =
+  | {
+      kind: 'different-source';
+      installedSourceId: string;
+    }
+  | {
+      kind: 'different-plugin';
+      installedAuthor: string;
+      installedName: string;
+      installedRepository: string;
+    };
+
+const normalizeRepositoryPair = (repository: string): string => {
+  const slug = getPluginRepositorySlug(decodePlainHtmlEntities(repository)).trim().toLowerCase();
+  if (!slug) return '';
+  const parts = slug.split('/').filter(Boolean);
+  return parts.length === 2 ? `${parts[0]}/${parts[1]}` : '';
+};
+
+export const buildInstalledPluginsMap = (
+  plugins: readonly PluginListEntry[]
+): ReadonlyMap<string, PluginListEntry> => {
+  const map = new Map<string, PluginListEntry>();
+  for (const plugin of plugins) {
+    if (plugin.id) map.set(plugin.id, plugin);
+  }
+  return map;
+};
+
+/**
+ * Detects when a store entry marked `installed: true` by CPA actually collides
+ * with a different locally installed plugin that shares the same `id`:
+ *  1. CPA reports `installSourceStatus === 'different'` (installed from another store source).
+ *  2. For non-`matched` entries (`assumed`, `unknown`, or legacy CPA without provenance),
+ *     compare against the locally registered plugin metadata (repository first, then author).
+ */
+export const resolveStoreEntryInstallConflict = (
+  entry: PluginStoreEntry,
+  installedPluginsById?: ReadonlyMap<string, PluginListEntry>
+): StoreEntryInstallConflict | null => {
+  if (!entry.installed) return null;
+
+  const sourceStatus = (entry.installSourceStatus ?? '').trim().toLowerCase();
+  if (sourceStatus === 'different') {
+    return {
+      kind: 'different-source',
+      installedSourceId: decodePlainHtmlEntities(entry.installedSourceId ?? '').trim(),
+    };
+  }
+  if (sourceStatus === 'matched') {
+    return null;
+  }
+
+  const localPlugin = installedPluginsById?.get(entry.id);
+  const localMeta = localPlugin?.metadata;
+  if (!localMeta) return null;
+
+  const localRepo = normalizeRepositoryPair(localMeta.githubRepository);
+  const entryRepo = normalizeRepositoryPair(entry.repository);
+  const hasRepoComparison = Boolean(localRepo && entryRepo);
+  if (hasRepoComparison && localRepo === entryRepo) {
+    return null;
+  }
+
+  const localAuthor = decodePlainHtmlEntities(localMeta.author).trim().toLowerCase();
+  const localAuthorCompact = localAuthor.replace(/[\s_-]+/g, '');
+
+  const candidateAuthors = new Set<string>();
+  const addCandidate = (raw: string) => {
+    const normalized = decodePlainHtmlEntities(raw).trim().toLowerCase();
+    if (!normalized) return;
+    candidateAuthors.add(normalized);
+    const compact = normalized.replace(/[\s_-]+/g, '');
+    if (compact) candidateAuthors.add(compact);
+  };
+  addCandidate(entry.author);
+  addCandidate(entryRepo.split('/')[0] ?? '');
+
+  const hasAuthorComparison = Boolean(localAuthor && candidateAuthors.size > 0);
+  const authorMatches =
+    hasAuthorComparison &&
+    (candidateAuthors.has(localAuthor) ||
+      (localAuthorCompact !== '' && candidateAuthors.has(localAuthorCompact)));
+  if (authorMatches) {
+    return null;
+  }
+
+  if (!hasRepoComparison && !hasAuthorComparison) {
+    return null;
+  }
+
+  return {
+    kind: 'different-plugin',
+    installedAuthor: decodePlainHtmlEntities(localMeta.author).trim(),
+    installedName: decodePlainHtmlEntities(localMeta.name).trim(),
+    installedRepository: localRepo,
+  };
+};
+
+export const isStoreEntryEffectiveInstalled = (
+  entry: PluginStoreEntry,
+  conflict: StoreEntryInstallConflict | null
+): boolean => entry.installed && conflict === null;
+
+export const isStoreEntryEffectiveUpdate = (
+  entry: PluginStoreEntry,
+  conflict: StoreEntryInstallConflict | null
+): boolean => entry.installed && conflict === null && entry.updateAvailable;
 
 const SHELF_BY_TRUST: Record<PluginStoreOriginTrust, StoreShelf> = {
   cpamp: 'cpamp-official',
@@ -109,15 +221,17 @@ export const matchesStoreAdaptationFilter = (entry: PluginStoreEntry, filter: St
 
 export const matchesStoreStatusFilter = (
   entry: PluginStoreEntry,
-  statusFilter: StorePluginFilterOptions['statusFilter']
+  statusFilter: StorePluginFilterOptions['statusFilter'],
+  conflict: StoreEntryInstallConflict | null = null
 ): boolean => {
+  const effectiveInstalled = isStoreEntryEffectiveInstalled(entry, conflict);
   switch (statusFilter) {
     case 'installed':
-      return entry.installed;
+      return effectiveInstalled;
     case 'notInstalled':
-      return !entry.installed;
+      return !effectiveInstalled;
     case 'updates':
-      return entry.installed && entry.updateAvailable;
+      return isStoreEntryEffectiveUpdate(entry, conflict);
     default:
       return true;
   }
@@ -153,14 +267,17 @@ export const filterStorePlugins = (
     statusFilter = 'all',
     sourceFilter = 'all',
     adaptationFilter = 'all',
+    installedPluginsById,
   } = options;
-  return entries.filter(
-    (entry) =>
-      matchesStoreStatusFilter(entry, statusFilter) &&
+  return entries.filter((entry) => {
+    const conflict = resolveStoreEntryInstallConflict(entry, installedPluginsById);
+    return (
+      matchesStoreStatusFilter(entry, statusFilter, conflict) &&
       matchesStoreSourceFilter(entry, sourceFilter) &&
       matchesStoreAdaptationFilter(entry, adaptationFilter) &&
       matchesStoreQuery(entry, query)
-  );
+    );
+  });
 };
 
 /**

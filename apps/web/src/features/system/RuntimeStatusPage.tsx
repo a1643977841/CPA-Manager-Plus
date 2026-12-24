@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
+import { WorkspaceCardsSkeleton } from '@/components/ui/Skeleton';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { SectionActionFooter } from '@/components/common/SectionActionFooter';
+import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { useIsRouteActive } from '@/router/routeActivity';
 import {
   IconChartLine,
   IconCheck,
@@ -32,6 +35,15 @@ import {
   usageServiceApi,
   type UsageServiceStatus,
 } from '@/services/api/usageService';
+import {
+  DEFAULT_SWR_STALE_TIME_MS,
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
+import { invalidateRuntimeCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore, useConfigStore, useModelsStore, useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
 import { resolveCollectorErrorHintKey } from '@/utils/collectorErrorHint';
@@ -183,6 +195,8 @@ export function RuntimeStatusPage({
   onUnauthorized?: () => void;
 } = {}) {
   const { t, i18n } = useTranslation();
+  const { refresh: refreshMaintenance } = useDatabaseMaintenance();
+  const isRouteActive = useIsRouteActive();
   const auth = useAuthStore();
   const config = useConfigStore((state) => state.config);
   const models = useModelsStore((state) => state.models);
@@ -205,14 +219,59 @@ export function RuntimeStatusPage({
     return value ? value.replace(/_/g, ' ') : t('runtime_status.operation_unknown');
   };
 
-  const [status, setStatus] = useState<RuntimeStatusResponse | null>(null);
+  const runtimeScopeKey = buildSwrScopeKey([
+    auth.apiBase,
+    managerCredential,
+    featureAvailability.managerServiceBase,
+  ]);
+  const [initialRuntimeSnapshot] = useState(() =>
+    readSwrSnapshot<{
+      status: RuntimeStatusResponse;
+      artifact: Pick<ArtifactStatus, 'active' | 'required'> | null;
+    }>(runtimeScopeKey, ['runtime-status'])
+  );
+  const [initialUsageStatusSnapshot] = useState(() =>
+    readSwrSnapshot<UsageServiceStatus>(runtimeScopeKey, ['runtime-usage-status'])
+  );
+
+  const [status, setStatus] = useState<RuntimeStatusResponse | null>(
+    () => initialRuntimeSnapshot?.data.status ?? null
+  );
   const [operation, setOperation] = useState<RuntimeOperation | null>(null);
-  const [artifact, setArtifact] = useState<Pick<ArtifactStatus, 'active' | 'required'> | null>(null);
-  const [usageStatus, setUsageStatus] = useState<UsageServiceStatus | null>(null);
+  const [artifact, setArtifact] = useState<Pick<ArtifactStatus, 'active' | 'required'> | null>(
+    () => initialRuntimeSnapshot?.data.artifact ?? null
+  );
+  const [usageStatus, setUsageStatus] = useState<UsageServiceStatus | null>(
+    () => initialUsageStatusSnapshot?.data ?? null
+  );
   const [usageStatusLoading, setUsageStatusLoading] = useState(false);
   const [usageStatusError, setUsageStatusError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !initialRuntimeSnapshot);
   const [busy, setBusy] = useState(false);
+  const prevRuntimeScopeKeyRef = useRef(runtimeScopeKey);
+  useLayoutEffect(() => {
+    if (prevRuntimeScopeKeyRef.current === runtimeScopeKey) {
+      return;
+    }
+    prevRuntimeScopeKeyRef.current = runtimeScopeKey;
+    requestRef.current += 1;
+    usageRequestRef.current += 1;
+    const nextRuntimeSnapshot = readSwrSnapshot<{
+      status: RuntimeStatusResponse;
+      artifact: Pick<ArtifactStatus, 'active' | 'required'> | null;
+    }>(runtimeScopeKey, ['runtime-status']);
+    const nextUsageSnapshot = readSwrSnapshot<UsageServiceStatus>(runtimeScopeKey, [
+      'runtime-usage-status',
+    ]);
+    setStatus(nextRuntimeSnapshot?.data.status ?? null);
+    setArtifact(nextRuntimeSnapshot?.data.artifact ?? null);
+    setOperation(null);
+    setUsageStatus(nextUsageSnapshot?.data ?? null);
+    setUsageStatusLoading(false);
+    setUsageStatusError('');
+    setLoading(!nextRuntimeSnapshot);
+    setCollapsedAnomalyKey(null);
+  }, [runtimeScopeKey]);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [modelsSyncing, setModelsSyncing] = useState(false);
   const [modelQuery, setModelQuery] = useState('');
@@ -224,6 +283,7 @@ export function RuntimeStatusPage({
     hidden?: boolean;
     detail?: LocalizedText;
   } | null>(null);
+  const [collapsedAnomalyKey, setCollapsedAnomalyKey] = useState<string | null>(null);
 
   const requestRef = useRef(0);
   const usageRequestRef = useRef(0);
@@ -232,6 +292,8 @@ export function RuntimeStatusPage({
   const copyTimerRef = useRef<number | null>(null);
   const modelCopyTimerRef = useRef<number | null>(null);
   const artifactCopyTimerRef = useRef<number | null>(null);
+  const lastPollAtRef = useRef<number | null>(null);
+  const lastRefreshFnRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(
     () => () => {
@@ -289,38 +351,49 @@ export function RuntimeStatusPage({
   );
 
   const refreshUsageStatus = useCallback(async () => {
-    if (
-      !featureAvailability.managerServiceAvailable ||
-      !featureAvailability.managerServiceBase ||
-      !managerCredential
-    ) {
-      return;
-    }
-    const reqId = ++usageRequestRef.current;
-    setUsageStatusLoading(true);
-    setUsageStatusError('');
-    try {
-      const next = await usageServiceApi.getStatus(
-        featureAvailability.managerServiceBase,
-        managerCredential
+      if (
+        !featureAvailability.managerServiceAvailable ||
+        !featureAvailability.managerServiceBase ||
+        !managerCredential
+      ) {
+        return;
+      }
+      const cached = readSwrSnapshot<UsageServiceStatus>(
+        runtimeScopeKey,
+        ['runtime-usage-status'],
+        DEFAULT_SWR_STALE_TIME_MS
       );
-      if (reqId === usageRequestRef.current) {
-        setUsageStatus(next);
+      const reqId = ++usageRequestRef.current;
+      const swrWriteToken = captureSwrWriteToken(runtimeScopeKey, ['runtime-usage-status']);
+      if (!cached) {
+        setUsageStatusLoading(true);
       }
-    } catch (err) {
-      if (reqId === usageRequestRef.current) {
-        setUsageStatusError(err instanceof Error ? err.message : String(err));
+      setUsageStatusError('');
+      try {
+        const next = await trackSwrActivity(
+          usageServiceApi.getStatus(featureAvailability.managerServiceBase, managerCredential)
+        );
+        if (reqId === usageRequestRef.current) {
+          setUsageStatus(next);
+          writeSwrSnapshot(runtimeScopeKey, ['runtime-usage-status'], next, swrWriteToken);
+        }
+      } catch (err) {
+        if (reqId === usageRequestRef.current) {
+          setUsageStatusError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (reqId === usageRequestRef.current) {
+          setUsageStatusLoading(false);
+        }
       }
-    } finally {
-      if (reqId === usageRequestRef.current) {
-        setUsageStatusLoading(false);
-      }
-    }
-  }, [
-    featureAvailability.managerServiceAvailable,
-    featureAvailability.managerServiceBase,
-    managerCredential,
-  ]);
+    },
+    [
+      featureAvailability.managerServiceAvailable,
+      featureAvailability.managerServiceBase,
+      managerCredential,
+      runtimeScopeKey,
+    ]
+  );
 
   const refreshModels = useCallback(
     async (forceRefresh = false) => {
@@ -463,67 +536,96 @@ export function RuntimeStatusPage({
     t,
   ]);
   const refresh = useCallback(async () => {
-    if (!managerCredential) {
-      setLoading(false);
-      return;
-    }
-    const requestId = ++requestRef.current;
-    const adminCredential: FullWebCredential = {
-      kind: 'admin',
-      value: managerCredential,
-    };
-    const artifactPromise = client
-      .get<unknown>('runtime/artifact', adminCredential)
-      .then((raw) => parseEngineArtifact(raw))
-      .catch(() => null);
-    void refreshUsageStatus();
-    try {
-      const [next, nextArtifact] = await Promise.all([
-        client.get<RuntimeStatusResponse>('runtime/status', adminCredential),
-        artifactPromise,
-      ]);
-      if (requestId === requestRef.current) {
-        setStatus(next);
-        setArtifact(nextArtifact);
+      if (!managerCredential) {
+        setLoading(false);
+        return;
       }
-    } catch (error) {
-      const nextArtifact = await artifactPromise;
-      if (error instanceof PublicApiError && error.kind === 'authentication') {
-        onUnauthorized?.();
-      } else if (requestId === requestRef.current) {
-        setArtifact(nextArtifact);
-        setStatus((current) =>
-          current
-            ? { ...current, status: 'unknown', errorCode: 'manager_unreachable' }
-            : {
-                mode: 'embedded',
-                status: 'unknown',
-                manager: { state: 'unknown' },
-                errorCode: 'manager_unreachable',
-              }
+      lastPollAtRef.current = Date.now();
+      void refreshUsageStatus();
+      const requestId = ++requestRef.current;
+      const swrWriteToken = captureSwrWriteToken(runtimeScopeKey, ['runtime-status']);
+      const adminCredential: FullWebCredential = {
+        kind: 'admin',
+        value: managerCredential,
+      };
+      const artifactPromise = client
+        .get<unknown>('runtime/artifact', adminCredential)
+        .then((raw) => parseEngineArtifact(raw))
+        .catch(() => null);
+      try {
+        const [next, nextArtifact] = await trackSwrActivity(
+          Promise.all([
+            client.get<RuntimeStatusResponse>('runtime/status', adminCredential),
+            artifactPromise,
+          ])
         );
+        if (requestId === requestRef.current) {
+          setStatus(next);
+          setArtifact(nextArtifact);
+          writeSwrSnapshot(
+            runtimeScopeKey,
+            ['runtime-status'],
+            {
+              status: next,
+              artifact: nextArtifact,
+            },
+            swrWriteToken
+          );
+        }
+      } catch (error) {
+        const nextArtifact = await artifactPromise;
+        if (error instanceof PublicApiError && error.kind === 'authentication') {
+          onUnauthorized?.();
+        } else if (requestId === requestRef.current) {
+          setArtifact(nextArtifact);
+          setStatus((current) =>
+            current
+              ? { ...current, status: 'unknown', errorCode: 'manager_unreachable' }
+              : {
+                  mode: 'embedded',
+                  status: 'unknown',
+                  manager: { state: 'unknown' },
+                  errorCode: 'manager_unreachable',
+                }
+          );
+        }
+      } finally {
+        if (requestId === requestRef.current) setLoading(false);
       }
-    } finally {
-      if (requestId === requestRef.current) setLoading(false);
-    }
-  }, [client, managerCredential, onUnauthorized, refreshUsageStatus]);
+    },
+    [client, managerCredential, onUnauthorized, refreshUsageStatus, runtimeScopeKey]
+  );
 
   useEffect(() => {
-    void refresh();
+    if (!isRouteActive) {
+      return undefined;
+    }
+    const now = Date.now();
+    const refreshChanged = lastRefreshFnRef.current !== refresh;
+    const isStale = lastPollAtRef.current === null || now - lastPollAtRef.current >= POLL_MS;
+    if (refreshChanged || isStale) {
+      lastRefreshFnRef.current = refresh;
+      lastPollAtRef.current = now;
+      void refresh();
+    }
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refresh();
+      if (document.visibilityState === 'visible') {
+        lastPollAtRef.current = Date.now();
+        void refresh();
+      }
     }, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [isRouteActive, refresh]);
 
   useEffect(() => {
+    if (!isRouteActive) return;
     void refreshModels(false);
-  }, [refreshModels]);
+  }, [isRouteActive, refreshModels]);
 
   const handleHeaderRefresh = useCallback(async () => {
-    await Promise.all([refresh(), refreshModels(true)]);
-  }, [refresh, refreshModels]);
-
+    const [, , scopedStatus] = await Promise.all([refresh(), refreshModels(true), refreshMaintenance()]);
+    if (scopedStatus === null) throw new Error(t('usage_service_errors.request_failed'));
+  }, [refresh, refreshModels, refreshMaintenance, t]);
   useHeaderRefresh(handleHeaderRefresh, !busy);
 
   const queryOperation = useCallback(
@@ -556,9 +658,11 @@ export function RuntimeStatusPage({
           { kind: 'admin', value: managerCredential } satisfies FullWebCredential
         );
         setOperation(next);
+        invalidateRuntimeCaches();
         if (next.state === 'unknown') await queryOperation(requestId);
         await refresh();
       } catch (error) {
+        invalidateRuntimeCaches();
         if (error instanceof PublicApiError && error.kind === 'authentication') {
           onUnauthorized?.();
         } else if (error instanceof PublicApiError && error.status === 409) {
@@ -675,6 +779,8 @@ export function RuntimeStatusPage({
     }
     return null;
   }, [gateway, status, t]);
+  const anomalyKey = anomaly ? `${anomaly.tone}:${anomaly.happened}` : null;
+  const anomalyCollapsed = anomalyKey !== null && collapsedAnomalyKey === anomalyKey;
 
   const collector = usageStatus?.collector;
   const migration = usageStatus?.dataMigration;
@@ -950,22 +1056,47 @@ export function RuntimeStatusPage({
                 <span>{t('nav.logs', { defaultValue: 'Logs' })}</span>
                 <IconChevronRight size={14} aria-hidden="true" />
               </Link>
+              <button
+                type="button"
+                className="runtime-anomaly-toggle"
+                aria-expanded={!anomalyCollapsed}
+                aria-controls="runtime-anomaly-details"
+                onClick={() =>
+                  setCollapsedAnomalyKey((current) =>
+                    current === anomalyKey ? null : anomalyKey
+                  )
+                }
+                data-testid="runtime-anomaly-toggle"
+              >
+                <span>
+                  {anomalyCollapsed
+                    ? t('common.expand', { defaultValue: 'Expand' })
+                    : t('common.collapse', { defaultValue: 'Collapse' })}
+                </span>
+                <IconChevronRight
+                  size={14}
+                  className={`runtime-chevron ${anomalyCollapsed ? '' : 'is-open'}`}
+                  aria-hidden="true"
+                />
+              </button>
             </div>
           </div>
-          <dl className="runtime-anomaly-grid">
-            <div className="runtime-anomaly-item">
-              <dt>{t('runtime_status.what_happened', { defaultValue: 'What happened' })}</dt>
-              <dd>{anomaly.happened}</dd>
-            </div>
-            <div className="runtime-anomaly-item">
-              <dt>{t('runtime_status.impact', { defaultValue: 'Impact' })}</dt>
-              <dd>{anomaly.impact}</dd>
-            </div>
-            <div className="runtime-anomaly-item">
-              <dt>{t('runtime_status.next_step', { defaultValue: 'Next step' })}</dt>
-              <dd>{anomaly.next}</dd>
-            </div>
-          </dl>
+          {!anomalyCollapsed && (
+            <dl id="runtime-anomaly-details" className="runtime-anomaly-grid">
+              <div className="runtime-anomaly-item">
+                <dt>{t('runtime_status.what_happened', { defaultValue: 'What happened' })}</dt>
+                <dd>{anomaly.happened}</dd>
+              </div>
+              <div className="runtime-anomaly-item">
+                <dt>{t('runtime_status.impact', { defaultValue: 'Impact' })}</dt>
+                <dd>{anomaly.impact}</dd>
+              </div>
+              <div className="runtime-anomaly-item">
+                <dt>{t('runtime_status.next_step', { defaultValue: 'Next step' })}</dt>
+                <dd>{anomaly.next}</dd>
+              </div>
+            </dl>
+          )}
         </div>
       )}
 
@@ -1577,7 +1708,12 @@ export function RuntimeStatusPage({
               {resolvedModelsError ? <div className="error-box">{resolvedModelsError}</div> : null}
 
               {!modelsCache && modelsLoading ? (
-                <div className="hint">{t('common.loading')}</div>
+                <WorkspaceCardsSkeleton
+                  count={3}
+                  columns={3}
+                  testId="runtime-models-loading-skeleton"
+                  label={t('common.loading')}
+                />
               ) : groupedModels.length === 0 ? (
                 <div className="hint">{t('system_info.models_empty')}</div>
               ) : filteredModelsCount === 0 ? (

@@ -82,25 +82,10 @@ func newLegacyVolume(t *testing.T) legacyVolume {
 		_ = db.Close()
 		t.Fatalf("disable fixture foreign keys: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`} {
-		names, err := fixtureTableNames(conn, pattern)
-		if err != nil {
-			_ = conn.Close()
-			_ = db.Close()
-			t.Fatalf("list v2-only fixture tables: %v", err)
-		}
-		for _, name := range names {
-			if _, err := conn.ExecContext(context.Background(), `drop table `+name); err != nil {
-				_ = conn.Close()
-				_ = db.Close()
-				t.Fatalf("drop v2-only fixture table %s: %v", name, err)
-			}
-		}
-	}
-	if _, err := conn.ExecContext(context.Background(), `drop table if exists usage_coverage_incomplete_days`); err != nil {
+	if err := stripV2SchemaForLegacyFixture(context.Background(), conn); err != nil {
 		_ = conn.Close()
 		_ = db.Close()
-		t.Fatalf("drop v2-only coverage table: %v", err)
+		t.Fatalf("strip v2-only fixture schema: %v", err)
 	}
 	if _, err := conn.ExecContext(context.Background(), `pragma user_version = 0`); err != nil {
 		_ = conn.Close()
@@ -124,6 +109,39 @@ func newLegacyVolume(t *testing.T) legacyVolume {
 		t.Fatalf("create 1.x fixture ownership marker: %v", err)
 	}
 	return volume
+}
+
+func stripV2SchemaForLegacyFixture(ctx context.Context, conn *sql.Conn) error {
+	for _, pattern := range []string{
+		`gateway\_%`,
+		`fresh\_%`,
+		`upgrade\_%`,
+		`usage\_coverage\_incomplete\_days`,
+		`usage\_analytics\_cube\_state`,
+		`usage\_analytics\_hourly\_cube\_v1`,
+	} {
+		names, err := fixtureTableNames(conn, pattern)
+		if err != nil {
+			return fmt.Errorf("list v2-only fixture tables (%s): %w", pattern, err)
+		}
+		for _, name := range names {
+			if _, err := conn.ExecContext(ctx, `drop table `+name); err != nil {
+				return fmt.Errorf("drop v2-only fixture table %s: %w", name, err)
+			}
+		}
+	}
+	for _, stmt := range []string{
+		`alter table usage_events drop column client_category`,
+		`alter table usage_events drop column fail_code`,
+		`alter table usage_monitoring_event_projection_v1 drop column client_category`,
+		`alter table usage_monitoring_event_projection_v1 drop column fail_code`,
+		`alter table usage_monitoring_event_projection_v1 drop column response_model`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
+	return nil
 }
 
 type fixtureQueryer interface {

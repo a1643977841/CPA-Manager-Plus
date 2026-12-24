@@ -184,6 +184,19 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, dashboardHandler.Handle)(w, r)
 			return
 		}
+		cleanMonitoringPath := strings.TrimRight(r.URL.Path, "/")
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/cube" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsCube)(w, r)
+			return
+		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/clients" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsClients)(w, r)
+			return
+		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/telemetry" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsTelemetry)(w, r)
+			return
+		}
 		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/monitoring") {
 			middleware.WithCORS(appCtx.Config, monitoringHandler.Handle)(w, r)
 			return

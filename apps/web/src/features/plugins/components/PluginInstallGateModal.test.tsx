@@ -194,6 +194,25 @@ describe('PluginInstallGateModal', () => {
     );
   });
 
+  it('prefers the resolved logoUrl prop over entry.logo', async () => {
+    await act(async () => {
+      renderer = create(
+        <PluginInstallGateModal
+          open
+          entry={baseEntry}
+          isUpdate={false}
+          installing={false}
+          logoUrl="data:image/svg+xml;base64,PHN2Zy8+"
+          onClose={vi.fn()}
+          onConfirm={vi.fn()}
+        />
+      );
+      await flushPromises();
+    });
+
+    expect(JSON.stringify(renderer!.toJSON())).toContain('data:image/svg+xml;base64,PHN2Zy8+');
+  });
+
   it('handles rejected onConfirm cleanly without unhandled rejections', async () => {
     const onConfirm = vi.fn(async () => {
       throw new Error('install rejected');

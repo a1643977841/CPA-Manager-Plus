@@ -738,6 +738,11 @@ func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 	env["HTTP_ADDR"] = cfg.Paths.ManagerAddr
 	env["CPAMP_RUNTIME_URL"] = "http://" + cfg.Paths.RuntimeAddr
 	env["CPAMP_RUNTIME_TOKEN_FILE"] = cfg.Paths.TokenFile
+	gatewayAddr := strings.TrimSpace(cfg.Paths.RuntimeCPAAddr)
+	if gatewayAddr == "" {
+		gatewayAddr = DefaultRuntimeCPAAddr
+	}
+	env["CPAMP_GATEWAY_URL"] = "http://" + NormalizeTCPProbeAddr(gatewayAddr)
 	env["CPAMP_INGRESS_CONTROL_URL"] = "http://" + cfg.Paths.IngressControlAddr
 	env["CPAMP_INGRESS_PUBLIC_URL"] = "http://" + NormalizeTCPProbeAddr(cfg.Paths.IngressPublicAddr)
 	env["CPAMP_BASE_VERSION"] = Version
@@ -751,6 +756,7 @@ func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 	delete(env, "CPAMP_TRIAL_HOLD")
 	delete(env, "CPAMP_STORAGE_ID")
 	delete(env, "CPAMP_ACTIVE_SLOT")
+	stripBackfillEnvMap(env)
 	return formatEnvMap(env)
 }
 

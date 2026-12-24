@@ -54,6 +54,11 @@ const (
 	ReconcileDomainPricing  = "pricing"
 	ReconcileDomainCoverage = "coverage"
 	ReconcileDomainHistory  = "history"
+	// ReasonDeferredBackfill marks derived rollup domains (pricing, history)
+	// that are intentionally deferred to background historical backfill after a
+	// deferred cutover. It is only valid when ReconcileEvidence.HistoryMode is
+	// "deferred" and DeferredHistoryBeforeMS > 0.
+	ReasonDeferredBackfill = "deferred_backfill"
 )
 
 // Compared column names. They are stable codes and are always the name of the
@@ -207,14 +212,16 @@ type ReconcileMarkedDay struct {
 // which days cannot be completed again, and what the operator acknowledged.
 // This is exactly what the operation row stores.
 type ReconcileEvidence struct {
-	SourceFingerprint  string                  `json:"sourceFingerprint"`
-	Domains            []ReconcileDomainReport `json:"domains"`
-	ParityGapDays      []string                `json:"parityGapDays"`
-	MismatchDays       []string                `json:"mismatchDays"`
-	AcknowledgedDays   []string                `json:"acknowledgedDays"`
-	UnacknowledgedDays []string                `json:"unacknowledgedDays"`
-	IncompleteDays     []ReconcileMarkedDay    `json:"incompleteDays"`
-	NewlyMarkedDays    int                     `json:"newlyMarkedDays"`
+	SourceFingerprint       string                  `json:"sourceFingerprint"`
+	HistoryMode             string                  `json:"historyMode,omitempty"`
+	DeferredHistoryBeforeMS int64                   `json:"deferredHistoryBeforeMs,omitempty"`
+	Domains                 []ReconcileDomainReport `json:"domains"`
+	ParityGapDays           []string                `json:"parityGapDays"`
+	MismatchDays            []string                `json:"mismatchDays"`
+	AcknowledgedDays        []string                `json:"acknowledgedDays"`
+	UnacknowledgedDays      []string                `json:"unacknowledgedDays"`
+	IncompleteDays          []ReconcileMarkedDay    `json:"incompleteDays"`
+	NewlyMarkedDays         int                     `json:"newlyMarkedDays"`
 }
 
 // ReconcileReport is the evidence plus what the operation row now says. The row
@@ -322,7 +329,21 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 			"the 1.x source is not the volume the recorded copy-in copied; nothing was compared and nothing was marked", nil)
 	}
 
-	targetObs, err := observeSide(ctx, targetSnapshot.DB(), targetSchema)
+	backfillRow, hasBackfill, bfErr := ReadBackfillFrom(ctx, targetSnapshot.DB())
+	if bfErr != nil {
+		return ReconcileReport{}, fmt.Errorf("read the v2 historical backfill state: %w", bfErr)
+	}
+	var deferredCutoff *int64
+	if hasBackfill {
+		if backfillRow.HotCutoffTimestampMS <= 0 || backfillRow.HotCutoffTimestampMS%utcDayMilliseconds != 0 {
+			return ReconcileReport{}, newUpgradeError(UpgradeErrorTargetModified,
+				fmt.Sprintf("the v2 historical backfill row carries an invalid hot cutoff timestamp %d", backfillRow.HotCutoffTimestampMS), nil)
+		}
+		cutoff := backfillRow.HotCutoffTimestampMS
+		deferredCutoff = &cutoff
+	}
+
+	targetObs, err := observeSideWithCutoff(ctx, targetSnapshot.DB(), targetSchema, deferredCutoff)
 	if err != nil {
 		return ReconcileReport{}, fmt.Errorf("read the v2 store: %w", err)
 	}
@@ -332,11 +353,20 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 	}
 	targetSnapshot = nil
 
+	stampDeferredEvidence := func(ev *ReconcileEvidence) {
+		if deferredCutoff != nil {
+			ev.HistoryMode = string(model.UpgradeHistoryModeDeferred)
+			ev.DeferredHistoryBeforeMS = *deferredCutoff
+		}
+	}
+
 	// Both observations use unique private directories outside both roots,
 	// opened sequentially so scratch never holds more than one database copy.
-	domains, parityDays, compareErr := compareStoresWithLock(ctx, sourceRoot, targetObs, scratch, options.Lock)
+	domains, parityDays, compareErr := compareStoresWithLockAndCutoff(ctx, sourceRoot, targetObs, scratch, options.Lock, deferredCutoff)
 	if compareErr != nil {
-		report := ReconcileReport{ReconcileEvidence: newReconcileEvidence(before.Digest, domains, parityDays)}
+		ev := newReconcileEvidence(before.Digest, domains, parityDays)
+		stampDeferredEvidence(&ev)
+		report := ReconcileReport{ReconcileEvidence: ev}
 		if code, ok := UpgradeErrorCodeOf(compareErr); ok &&
 			(code == UpgradeErrorReconcileTargetIncomplete || code == UpgradeErrorReconcileNothingCompared) &&
 			hasPriorReconciliationState(recorded) {
@@ -367,6 +397,7 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 	}
 
 	evidence := newReconcileEvidence(before.Digest, domains, parityDays)
+	stampDeferredEvidence(&evidence)
 	// A run that established no operation domain compared nothing a result
 	// could describe: either the 1.x source holds none of the compared tables, or
 	// every table it holds was derived and cleared in the store, so not one day
@@ -537,7 +568,10 @@ func compareStores(ctx context.Context, sourceRoot string, target sideObservatio
 }
 
 func compareStoresWithLock(ctx context.Context, sourceRoot string, target sideObservation, scratchRoot string, sourceLock *processlock.Lock) ([]ReconcileDomainReport, []string, error) {
-	// The source is read through a fenced snapshot: WAL-free stopped sources
+	return compareStoresWithLockAndCutoff(ctx, sourceRoot, target, scratchRoot, sourceLock, nil)
+}
+
+func compareStoresWithLockAndCutoff(ctx context.Context, sourceRoot string, target sideObservation, scratchRoot string, sourceLock *processlock.Lock, deferredCutoff *int64) ([]ReconcileDomainReport, []string, error) {
 	// open directly via mode=ro&immutable=1 without creating -shm/-wal sidecars
 	// or duplicating bytes in scratch; sources with a non-empty WAL fall back to
 	// a private scratch copy verified before and after copy.
@@ -573,16 +607,19 @@ func compareStoresWithLock(ctx context.Context, sourceRoot string, target sideOb
 	if err != nil {
 		return nil, nil, fmt.Errorf("read the copied 1.x database: %w", err)
 	}
-	gaps, err := detectParityGaps(ctx, sourceDB, sourceTables)
-	if err != nil {
-		return nil, nil, fmt.Errorf("detect the parity gaps of the 1.x source: %w", err)
+	gaps := ParityGaps{AffectedDates: []string{}}
+	if deferredCutoff == nil {
+		gaps, err = detectParityGaps(ctx, sourceDB, sourceTables)
+		if err != nil {
+			return nil, nil, fmt.Errorf("detect the parity gaps of the 1.x source: %w", err)
+		}
 	}
-	source, err := observeSide(ctx, sourceDB, sourceTables)
+	source, err := observeSideWithCutoff(ctx, sourceDB, sourceTables, deferredCutoff)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read the 1.x source: %w", err)
 	}
 
-	domains, err := compareObservations(source, target)
+	domains, err := compareObservationsWithMode(source, target, deferredCutoff != nil)
 	if err != nil {
 		return domains, gaps.AffectedDates, err
 	}
@@ -612,6 +649,10 @@ type sideObservation struct {
 // observeSide reads every comparable domain inside one read-only transaction,
 // so a domain cannot disagree with itself across queries.
 func observeSide(ctx context.Context, db *sql.DB, schema sourceSchema) (sideObservation, error) {
+	return observeSideWithCutoff(ctx, db, schema, nil)
+}
+
+func observeSideWithCutoff(ctx context.Context, db *sql.DB, schema sourceSchema, deferredCutoff *int64) (sideObservation, error) {
 	observation := sideObservation{tables: schema}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -619,9 +660,23 @@ func observeSide(ctx context.Context, db *sql.DB, schema sourceSchema) (sideObse
 	}
 	defer func() { _ = tx.Rollback() }()
 	if schema.tables["usage_events"] {
-		if observation.retained, err = readRetainedCells(ctx, tx); err != nil {
-			return observation, err
+		if deferredCutoff != nil {
+			if observation.retained, err = readRetainedCellsFromCutoff(ctx, tx, *deferredCutoff); err != nil {
+				return observation, err
+			}
+		} else {
+			if observation.retained, err = readRetainedCells(ctx, tx); err != nil {
+				return observation, err
+			}
 		}
+	}
+	if deferredCutoff != nil {
+		if schema.tables["usage_archive_deleted_coverage_daily"] {
+			if observation.coverage, err = readCoverageCells(ctx, tx); err != nil {
+				return observation, err
+			}
+		}
+		return observation, tx.Commit()
 	}
 	prices := map[string]model.ModelPrice{}
 	if schema.tables["usage_pricing_hourly_rollups_v1"] || schema.tables["usage_monitoring_account_daily_rollups_v1"] {
@@ -798,6 +853,36 @@ func readRetainedCells(ctx context.Context, tx *sql.Tx) (map[retainedCellKey]ret
 	return cells, rows.Err()
 }
 
+// readRetainedCellsFromCutoff restricts the retained event observation to the
+// deferred cutover's hot window (timestamp_ms >= cutoffMS). Because cutoffMS is
+// strictly UTC-midnight aligned, no UTC hour or UTC day is ever split.
+func readRetainedCellsFromCutoff(ctx context.Context, tx *sql.Tx, cutoffMS int64) (map[retainedCellKey]retainedCell, error) {
+	rows, err := tx.QueryContext(ctx, `select
+		timestamp_ms / 3600000 * 3600000 as utc_hour_ms,
+		model,
+		coalesce(api_key_hash, ''),
+		count(*),
+		coalesce(sum(total_tokens), 0),
+		coalesce(sum(failed), 0)
+		from usage_events
+		where timestamp_ms >= ?
+		group by timestamp_ms / 3600000, model, coalesce(api_key_hash, '')`, cutoffMS)
+	if err != nil {
+		return nil, fmt.Errorf("read the retained hot-window events: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	cells := map[retainedCellKey]retainedCell{}
+	for rows.Next() {
+		var key retainedCellKey
+		var cell retainedCell
+		if err := rows.Scan(&key.hourMS, &key.model, &key.apiKey, &cell.events, &cell.tokens, &cell.failed); err != nil {
+			return nil, err
+		}
+		cells[key] = cell
+	}
+	return cells, rows.Err()
+}
+
 // readPricingCells reads every stored pricing rollup row with its token classes
 // and its cost. Cost is not stored: it is recomputed from each side's own price
 // table, which is exactly what makes a price change visible here.
@@ -939,11 +1024,35 @@ func readHistoryCells(ctx context.Context, tx *sql.Tx, revision string) (map[his
 // decision to the operator's acknowledgement only where the store still holds
 // the retained events a rebuild would read.
 func compareObservations(source, target sideObservation) ([]ReconcileDomainReport, error) {
+	return compareObservationsWithMode(source, target, false)
+}
+
+func compareObservationsWithMode(source, target sideObservation, deferred bool) ([]ReconcileDomainReport, error) {
+	var pricingReport, historyReport ReconcileDomainReport
+	if deferred {
+		pricingReport = ReconcileDomainReport{
+			Domain:     ReconcileDomainPricing,
+			Table:      "usage_pricing_hourly_rollups_v1",
+			Applicable: false,
+			Reason:     ReasonDeferredBackfill,
+			Mismatches: []ReconcileMismatch{},
+		}
+		historyReport = ReconcileDomainReport{
+			Domain:     ReconcileDomainHistory,
+			Table:      "usage_monitoring_account_daily_rollups_v1",
+			Applicable: false,
+			Reason:     ReasonDeferredBackfill,
+			Mismatches: []ReconcileMismatch{},
+		}
+	} else {
+		pricingReport = comparePricingDomain(source, target)
+		historyReport = compareHistoryDomain(source, target)
+	}
 	domains := []ReconcileDomainReport{
 		compareRetainedDomain(source, target),
-		comparePricingDomain(source, target),
+		pricingReport,
 		compareCoverageDomain(source, target),
-		compareHistoryDomain(source, target),
+		historyReport,
 	}
 	// The rebuild reads the store's own retained events, so the store's retained
 	// days are the only proof a lost rollup day can still be recomputed.
@@ -1448,6 +1557,9 @@ func mismatchDays(domains []ReconcileDomainReport) []string {
 // empty until decideAcknowledged fills them, and a run that returns before that
 // point reports empty lists rather than a decision it never took.
 func newReconcileEvidence(sourceFingerprint string, domains []ReconcileDomainReport, parityDays []string) ReconcileEvidence {
+	if parityDays == nil {
+		parityDays = []string{}
+	}
 	return ReconcileEvidence{
 		SourceFingerprint:  sourceFingerprint,
 		Domains:            domains,

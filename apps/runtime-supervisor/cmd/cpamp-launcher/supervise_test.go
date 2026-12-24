@@ -170,6 +170,36 @@ func runTestHelperProcess(role string) {
 		}
 	}
 
+	if unixSock := os.Getenv("CPAMP_TEST_UNIX_HEALTH_SOCKET"); unixSock != "" {
+		_ = os.Remove(unixSock)
+		ln, err := net.Listen("unix", unixSock)
+		if err == nil {
+			defer func() {
+				_ = ln.Close()
+				_ = os.Remove(unixSock)
+			}()
+			mux := http.NewServeMux()
+			mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			})
+			mux.HandleFunc("/v1/retire", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"retired":true}`))
+				_ = http.NewResponseController(w).Flush()
+				go func() {
+					time.Sleep(10 * time.Millisecond)
+					recordEvent("retire")
+					os.Exit(0)
+				}()
+			})
+			srv := &http.Server{Handler: mux}
+			go func() { _ = srv.Serve(ln) }()
+		}
+	}
+
 	if countFile := os.Getenv("CPAMP_TEST_CRASH_SEQUENCE_FILE"); countFile != "" {
 		raw, _ := os.ReadFile(countFile)
 		attempt, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
@@ -193,6 +223,11 @@ func runTestHelperProcess(role string) {
 		recordEvent("crash")
 		os.Exit(1)
 	}
+	if exitZeroMS, _ := strconv.Atoi(os.Getenv("CPAMP_TEST_EXIT_ZERO_AFTER_MS")); exitZeroMS > 0 {
+		time.Sleep(time.Duration(exitZeroMS) * time.Millisecond)
+		recordEvent("retire")
+		os.Exit(0)
+	}
 
 	// sigCh already registered before recording "start".
 	for range sigCh {
@@ -204,6 +239,9 @@ func runTestHelperProcess(role string) {
 			time.Sleep(time.Duration(termDelayMS) * time.Millisecond)
 		}
 		recordEvent("exit")
+		if code, err := strconv.Atoi(os.Getenv("CPAMP_TEST_SIGTERM_EXIT_CODE")); err == nil && code != 0 {
+			os.Exit(code)
+		}
 		os.Exit(0)
 	}
 }
@@ -368,6 +406,7 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 	if mgrEnv["HTTP_ADDR"] != "127.0.0.1:18319" ||
 		mgrEnv["CPAMP_RUNTIME_URL"] != "http://127.0.0.1:9081" ||
 		mgrEnv["CPAMP_RUNTIME_TOKEN_FILE"] != "/data/runtime-secret/token" ||
+		mgrEnv["CPAMP_GATEWAY_URL"] != "http://127.0.0.1:8317" ||
 		mgrEnv["CPAMP_INGRESS_CONTROL_URL"] != "http://127.0.0.1:9082" ||
 		mgrEnv["CPAMP_INGRESS_PUBLIC_URL"] != "http://127.0.0.1:18317" ||
 		mgrEnv["EXAMPLE_PASSTHROUGH"] != "1" ||
