@@ -930,6 +930,71 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).not.toContain('<span>k:');
   });
 
+  it('renders a clickable verification link in the failure tooltip for Antigravity 403 VALIDATION_REQUIRED errors', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=abc123';
+    const markup = renderPanel(
+      baseRow({
+        provider: 'antigravity',
+        failed: true,
+        failStatusCode: 403,
+        failSummary: JSON.stringify({
+          error: {
+            code: 403,
+            message: 'Verify your account to continue.',
+            details: [
+              {
+                reason: 'VALIDATION_REQUIRED',
+                metadata: { validation_url: verifyUrl },
+              },
+            ],
+          },
+        }),
+      })
+    );
+
+    expect(markup).toContain('data-error-action-link="validation"');
+    expect(markup).toContain('target="_blank"');
+    expect(markup).toContain('rel="noopener noreferrer"');
+    expect(markup).toContain(
+      'href="https://accounts.google.com/signin/continue?sarp=1&amp;scc=1&amp;plt=abc123"'
+    );
+
+    const untrustedMarkup = renderPanel(
+      baseRow({
+        provider: 'antigravity',
+        failed: true,
+        failStatusCode: 403,
+        failSummary: JSON.stringify({
+          error: {
+            details: [
+              {
+                reason: 'VALIDATION_REQUIRED',
+                metadata: { validation_url: 'https://accounts.google.com.evil.example/verify' },
+              },
+            ],
+          },
+        }),
+      })
+    );
+    expect(untrustedMarkup).not.toContain('data-error-action-link=');
+  });
+
+  it('defines Antigravity error action link labels across all four locales', () => {
+    const keys = [
+      'verify_account',
+      'open_verification_link',
+      'open_appeal_link',
+    ] as const;
+
+    for (const locale of [enLocale, zhCNLocale, zhTWLocale, ruLocale]) {
+      const antigravityQuota = locale.antigravity_quota as Record<string, unknown>;
+      for (const key of keys) {
+        const value = antigravityQuota[key];
+        expect(typeof value === 'string' && value.trim().length > 0).toBe(true);
+      }
+    }
+  });
+
   it('omits trailing masked suffix from API Key line when a distinct key name is present', () => {
     const markup = renderPanel(
       baseRow({

@@ -3582,4 +3582,52 @@ describe('accountRows', () => {
       expect(options[0]).toEqual({ value: 'unknown', label: '未知套餐' });
     }
   });
+
+  it('parses trusted tos_appeal_url and suppresses it when rawCredentialStatusSuperseded is active', () => {
+    const appealUrl = 'https://forms.gle/exampleAppeal123';
+    const rawStatusAtMs = Date.parse('2026-12-24T00:00:00Z');
+    const file: AuthFileItem = {
+      name: 'ag-tos.json',
+      type: 'antigravity',
+      authIndex: 'ag-tos-1',
+      statusMessage: 'HTTP 403 TOS_VIOLATION',
+      status_code: 403,
+      tos_appeal_url: appealUrl,
+      updatedAtMs: rawStatusAtMs,
+    };
+
+    const activeRows = buildAccountRows([file], emptyStores());
+    expect(activeRows[0]?.tosAppealUrl).toBe(appealUrl);
+
+    const supersededRows = buildAccountRows(
+      [file],
+      emptyStores(),
+      undefined,
+      undefined,
+      undefined,
+      new Map([
+        [
+          getAuthFileSelectionKey(file),
+          evidenceBoundary({
+            authenticationAtMs: rawStatusAtMs + 60_000,
+            rawStatusAtMs,
+            rawStatusMessages: ['HTTP 403 TOS_VIOLATION'],
+            rawStatusCodes: [403],
+          }),
+        ],
+      ])
+    );
+    expect(supersededRows[0]?.rawCredentialStatusSuperseded).toBe(true);
+    expect(supersededRows[0]?.tosAppealUrl).toBeUndefined();
+  });
+
+  it('ignores tos_appeal_url on non-Antigravity credentials', () => {
+    const file: AuthFileItem = {
+      name: 'codex-tos.json',
+      type: 'codex',
+      tos_appeal_url: 'https://forms.gle/exampleAppeal123',
+    };
+    const rows = buildAccountRows([file], emptyStores());
+    expect(rows[0]?.tosAppealUrl).toBeUndefined();
+  });
 });

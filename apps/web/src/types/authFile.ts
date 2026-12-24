@@ -58,6 +58,10 @@ export interface AuthFileItem {
   quotaProvider?: string;
   quota_plugin_id?: string;
   quotaPluginId?: string;
+  tos_appeal_url?: string;
+  tosAppealUrl?: string;
+  tos_appeal_url_text?: string;
+  tosAppealUrlText?: string;
   [key: string]: unknown;
 }
 

@@ -10,6 +10,7 @@ import type {
   XaiBillingSummary,
   XaiQuotaState,
 } from '@/types';
+import type { AntigravityQuotaValidation } from '@/utils/antigravityErrorLinks';
 import {
   isValidQuotaResetAtMs,
   parseQuotaResetLabelMs,
@@ -53,6 +54,7 @@ export interface AccountQuotaSummary {
   source: AccountQuotaSource;
   error?: string;
   errorStatus?: number;
+  validation?: AntigravityQuotaValidation;
   observedAtMs?: number;
   observedQuotaAtMs?: number;
   fetchedAtMs?: number;
@@ -893,7 +895,8 @@ const quotaFromError = (
   error: string | undefined,
   planType: string | null,
   errorStatus?: number,
-  failedAtMs?: number
+  failedAtMs?: number,
+  validation?: AntigravityQuotaValidation
 ): AccountQuotaSummary => ({
   status: 'error',
   remainingPercent: null,
@@ -905,6 +908,7 @@ const quotaFromError = (
   source: 'cache',
   error,
   errorStatus,
+  ...(validation ? { validation } : {}),
   failedAtMs,
 });
 
@@ -1046,7 +1050,13 @@ export const resolveAccountQuota = (
     const planType = antigravityPlanType;
     if (quota.status === 'loading') return loadingQuota(planType);
     if (quota.status === 'error') {
-      return quotaFromError(quota.error, planType, quota.errorStatus, quota.failedAtMs);
+      return quotaFromError(
+        quota.error,
+        planType,
+        quota.errorStatus,
+        quota.failedAtMs,
+        quota.validation
+      );
     }
     const availability = summarizeGroupedQuotaAvailability(
       quota.groups.flatMap((group) =>

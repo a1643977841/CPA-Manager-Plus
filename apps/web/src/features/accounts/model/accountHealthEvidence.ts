@@ -96,6 +96,11 @@ const CREDENTIAL_FAILURE_PATTERNS = [
   /\bno[_ -]?auth[_ -]?context\b/,
 ] as const;
 
+const ANTIGRAVITY_CREDENTIAL_FAILURE_PATTERNS = [
+  /\bvalidation[_ -]?required\b/,
+  /\bverify your account\b/,
+  /\btos[_ -]?violation\b/,
+] as const;
 const QUOTA_FAILURE_PATTERNS = [
   /\binsufficient[_ -]?quota\b/,
   /\bquota[_ -]?(?:exceeded|depleted|exhausted|limited|reached)\b/,
@@ -169,7 +174,10 @@ export const classifyAccountCredentialStatusEvidence = (
 ): AccountCredentialStatusEvidenceKind => {
   const statusMessage = normalizeText(row.statusMessage);
   const statusCode = getRawCredentialStatusCode(row);
-  if (!statusMessage && statusCode === null) return 'none';
+  const isAntigravity = row.provider === 'antigravity';
+  if (!statusMessage && statusCode === null) {
+    return isAntigravity && row.tosAppealUrl ? 'credential_failure' : 'none';
+  }
   if (
     statusCode !== null &&
     statusCode >= 200 &&
@@ -180,6 +188,14 @@ export const classifyAccountCredentialStatusEvidence = (
   }
   if (statusCode === null && HEALTHY_CREDENTIAL_STATUS_MESSAGES.has(statusMessage)) {
     return 'healthy';
+  }
+
+  if (
+    isAntigravity &&
+    (Boolean(row.tosAppealUrl) ||
+      ANTIGRAVITY_CREDENTIAL_FAILURE_PATTERNS.some((pattern) => pattern.test(statusMessage)))
+  ) {
+    return 'credential_failure';
   }
 
   const requestKind = classifyAccountRequestEvidence({
@@ -197,9 +213,18 @@ const getAccountQuotaRefreshEvidenceAtMs = (row: AccountRow): number =>
 export const classifyAccountQuotaRefreshEvidence = (
   row: AccountRow
 ): AccountRequestEvidenceKind | 'none' => {
+  if (row.quota.status === 'error' && Boolean(row.quota.validation)) {
+    return 'credential_failure';
+  }
   const error = normalizeText(row.quota.error);
   const statusCode = readStatusCode(row.quota.errorStatus) ?? readStatusCodeFromText(error);
   if (row.quota.status !== 'error' && !error && statusCode === null) return 'none';
+  if (
+    row.provider === 'antigravity' &&
+    ANTIGRAVITY_CREDENTIAL_FAILURE_PATTERNS.some((pattern) => pattern.test(error))
+  ) {
+    return 'credential_failure';
+  }
   return classifyAccountRequestEvidence({
     timestamp_ms: getAccountQuotaRefreshEvidenceAtMs(row),
     failed: true,
@@ -705,7 +730,7 @@ export const isAccountRequestQuotaEvidenceCurrent = (
   return evidence.request.timestamp_ms > newerConfirmedQuotaAtMs;
 };
 
-const isAccountQuotaRefreshEvidenceSuperseded = (
+export const isAccountQuotaRefreshEvidenceSuperseded = (
   row: AccountRow,
   requestEvidence: AccountRequestHealthEvidence | null
 ): boolean => {
@@ -878,14 +903,12 @@ export const isAccountInspectionStatusEvidenceCurrent = (
   return isAccountInspectionActionable(row, requestEvidence);
 };
 
-export const isAccountCredentialStatusProblemCurrent = (
+export const isAccountCredentialStatusSupersededByPositiveEvidence = (
   row: AccountRow,
   requestEvidence: AccountRequestHealthEvidence | null = null
 ): boolean => {
-  const credentialStatusKind = classifyAccountCredentialStatusEvidence(row);
-  if (credentialStatusKind !== 'credential_failure') return false;
   const credentialStatusAtMs = row.updatedAtMs ?? 0;
-  if (credentialStatusAtMs <= 0) return true;
+  if (credentialStatusAtMs <= 0) return false;
   const newerPositiveEvidenceAtMs = Math.max(
     getPositiveRequestCredentialEvidenceAtMs(requestEvidence),
     getConfirmedQuotaEvidenceObservedAtMs(row),
@@ -893,7 +916,16 @@ export const isAccountCredentialStatusProblemCurrent = (
     getPositiveObservedDiagnosticAtMs(row),
     getPositiveInspectionObservedAtMs(row)
   );
-  return newerPositiveEvidenceAtMs <= credentialStatusAtMs;
+  return newerPositiveEvidenceAtMs > credentialStatusAtMs;
+};
+
+export const isAccountCredentialStatusProblemCurrent = (
+  row: AccountRow,
+  requestEvidence: AccountRequestHealthEvidence | null = null
+): boolean => {
+  const credentialStatusKind = classifyAccountCredentialStatusEvidence(row);
+  if (credentialStatusKind !== 'credential_failure') return false;
+  return !isAccountCredentialStatusSupersededByPositiveEvidence(row, requestEvidence);
 };
 
 export const isAccountCredentialQuotaLimitCurrent = (

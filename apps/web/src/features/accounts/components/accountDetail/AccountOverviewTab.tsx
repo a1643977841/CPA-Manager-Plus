@@ -12,6 +12,7 @@ import {
   DrawerSectionCard,
 } from '@/components/common/WorkspaceDrawer';
 import { DrawerRecentStatusCard } from '@/components/common/WorkspaceDrawer/DrawerRecentStatusCard';
+import { ErrorActionLink } from '@/components/common/ErrorActionLink';
 import type {
   AccountDetailField,
   AccountDetailOverviewTargetTab,
@@ -94,6 +95,7 @@ export function AccountOverviewTab({ detailView, getHealthStatusClass }: Account
   const recentStatusData = statusBarDataFromRecentRequests(recentStatus.recentRequests);
   const hasRecentRequests = recentStatusData.totalSuccess + recentStatusData.totalFailure > 0;
   const hasStatusMessage = Boolean(recentStatus.statusMessage);
+  const hasStatusBanner = hasStatusMessage || Boolean(recentStatus.actionLink);
   const activityScopeLabel =
     activity.scope === 'monitoring_7d'
       ? t('accounts.detail_overview_activity_scope_7d', { days: activity.scopeDays ?? 7 })
@@ -150,6 +152,11 @@ export function AccountOverviewTab({ detailView, getHealthStatusClass }: Account
         <p className={styles.overviewDecisionReason}>
           {t(decision.reasonKey, decision.reasonParams)}
         </p>
+        {decision.actionLink ? (
+          <div className={styles.overviewDecisionAction}>
+            <ErrorActionLink link={decision.actionLink} variant="banner" />
+          </div>
+        ) : null}
         <div className={styles.overviewEvidenceRow}>
           <div>
             <span>{t('accounts.detail_overview_decision_basis')}</span>
@@ -187,9 +194,14 @@ export function AccountOverviewTab({ detailView, getHealthStatusClass }: Account
         timelineHint={t('accounts.detail_overview_recent_status_timeline_hint')}
         emptyMessage={t('accounts.detail_overview_recent_status_empty')}
         failureBannerTitle={
-          hasStatusMessage ? t('accounts.detail_overview_recent_status_message') : undefined
+          hasStatusBanner ? t('accounts.detail_overview_recent_status_message') : undefined
         }
         failureBannerMessage={hasStatusMessage ? recentStatus.statusMessage : undefined}
+        failureBannerAction={
+          recentStatus.actionLink ? (
+            <ErrorActionLink link={recentStatus.actionLink} variant="banner" />
+          ) : undefined
+        }
         dataAttributes={{
           'data-overview-section': 'recent-status',
           'data-overview-recent-status-empty': !hasRecentRequests,

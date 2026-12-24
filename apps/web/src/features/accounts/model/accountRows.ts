@@ -57,6 +57,7 @@ import {
   resolveAuthFilePlanType,
 } from '@/utils/plans';
 import { buildAccountSubscriptionPresentation } from './accountSubscriptionPresentation';
+import { parseTrustedAntigravityActionUrl } from '@/utils/antigravityErrorLinks';
 
 export {
   compareQuotaResetLabels,
@@ -188,6 +189,7 @@ export interface AccountRow {
   disabled: boolean;
   runtimeOnly: boolean;
   statusMessage: string;
+  tosAppealUrl?: string;
   authIndex: string;
   supportsQuota?: boolean;
   quotaProvider?: string;
@@ -526,6 +528,15 @@ export const buildAccountRows = (
       runtimeOnly:
         file.runtimeOnly === true || file.runtimeOnly === 'true' || file.runtime_only === true,
       statusMessage: rawCredentialStatusSuperseded ? '' : rawStatusMessage,
+      ...(rawCredentialStatusSuperseded || provider !== 'antigravity'
+        ? {}
+        : (() => {
+            const tosAppealUrl = parseTrustedAntigravityActionUrl(
+              file.tos_appeal_url ?? file.tosAppealUrl,
+              'appeal'
+            );
+            return tosAppealUrl ? { tosAppealUrl } : {};
+          })()),
       authIndex,
       ...(typeof (file.supportsQuota ?? file.supports_quota) === 'boolean'
         ? { supportsQuota: (file.supportsQuota ?? file.supports_quota) as boolean }

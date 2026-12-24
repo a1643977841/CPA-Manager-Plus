@@ -2888,7 +2888,10 @@
     "duration_minute": "{{minutes}} 分鐘",
     "duration_less_than_minute": "小於 1 分鐘",
     "refresh_button": "重新整理配額",
-    "fetch_all": "取得全部"
+    "fetch_all": "取得全部",
+    "verify_account": "請驗證帳號以繼續。",
+    "open_verification_link": "開啟驗證連結",
+    "open_appeal_link": "開啟申訴連結"
   },
   "antigravity_subscription": {
     "subscription_label": "訂閱",

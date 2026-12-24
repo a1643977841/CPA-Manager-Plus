@@ -31,6 +31,10 @@ import { createScopedApiRequestConfig, type ApiClientRequestScope } from '@/serv
 import { isRecord } from '@/utils/helpers';
 import { sha256Hex } from '@/utils/apiKeyHash';
 import {
+  AntigravityValidationError,
+  getAntigravityValidationError,
+} from '@/utils/antigravityErrorLinks';
+import {
   antigravitySubscriptionApi,
   type AntigravitySubscriptionSummary,
 } from '@/services/api/antigravitySubscription';
@@ -316,6 +320,7 @@ export const fetchAntigravityQuota = async (
 
   let lastError = '';
   let lastStatus: number | undefined;
+  let validationError: AntigravityValidationError | undefined;
   let priorityStatus: number | undefined;
   let hadSuccess = false;
   let quotaInventoryObserved = false;
@@ -334,6 +339,11 @@ export const fetchAntigravityQuota = async (
       );
 
       if (result.statusCode < 200 || result.statusCode >= 300) {
+        if (result.statusCode === 403 && !validationError?.url) {
+          validationError =
+            getAntigravityValidationError(result, t('antigravity_quota.verify_account')) ??
+            validationError;
+        }
         lastError = getApiCallErrorMessage(result);
         lastStatus = result.statusCode;
         if (result.statusCode === 429) {
@@ -384,7 +394,7 @@ export const fetchAntigravityQuota = async (
     }
   }
 
-  if (hadSuccess) {
+  if (hadSuccess && (!validationError || quotaInventoryObserved)) {
     const subscriptionResult = await subscriptionPromise;
     return {
       groups: [],
@@ -395,6 +405,9 @@ export const fetchAntigravityQuota = async (
     };
   }
 
+  if (validationError) {
+    throw validationError;
+  }
   throw createStatusError(lastError || t('common.unknown_error'), priorityStatus ?? lastStatus);
 };
 

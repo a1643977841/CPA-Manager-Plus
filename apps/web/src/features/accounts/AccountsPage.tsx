@@ -11,6 +11,7 @@ import { FloatingActionDock } from '@/components/common/FloatingActionDock';
 import { LocalizedPaginationFooter } from '@/components/common/LocalizedPaginationFooter';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { WorkspaceListPanel } from '@/components/common/WorkspaceListPanel';
+import { ErrorActionLink } from '@/components/common/ErrorActionLink';
 import {
   DRAWER_WIDTH,
   DrawerActionFooter,
@@ -348,6 +349,7 @@ import {
 } from '@/features/accounts/model/accountOperationalScope';
 import {
   getAccountRequestCredentialEvidence,
+  isAccountQuotaRefreshEvidenceSuperseded,
   isAccountInspectionStatusEvidenceCurrent,
   isAccountRequestCredentialEvidenceCurrent,
   resolveAccountAuthenticationProblemEvidence,
@@ -504,6 +506,7 @@ import type {
   CredentialInspectionTarget,
 } from '@/features/monitoring/model/credentialInspectionSnapshot';
 import { getServerCredentialMutationSyncKey } from '@/features/monitoring/model/credentialInspectionSnapshot';
+import { resolveAntigravityActionLink } from '@/utils/antigravityErrorLinks';
 import styles from './AccountsPage.module.scss';
 
 const renderAccountDetailTrigger = ({
@@ -14189,13 +14192,14 @@ export function AccountsPage() {
     };
     const quotaCooldown = quotaCooldownsByRowKey.get(row.selectionKey)?.[0] ?? null;
     const codexStatus = codexStatusBySelectionKey.get(row.selectionKey) ?? null;
+    const rowRequestEvidence = requestEvidenceBySelectionKey.get(row.selectionKey);
     const item = buildAccountListItem(row, {
       t,
       recommendation,
       quotaCooldown,
       codexStatus,
       quotaWindows,
-      requestEvidence: requestEvidenceBySelectionKey.get(row.selectionKey),
+      requestEvidence: rowRequestEvidence,
     });
     const displayCodexQuota =
       row.provider === CODEX_CONFIG.type ? getDisplayCodexQuota(row.raw) : undefined;
@@ -14246,10 +14250,30 @@ export function AccountsPage() {
     const siwcExpiresTitle = siwcExpiresFormatted
       ? t('siwc.expires', { date: siwcExpiresFormatted })
       : undefined;
+    const quotaSuperseded = isAccountQuotaRefreshEvidenceSuperseded(
+      row,
+      resolveAccountRequestHealthEvidence(rowRequestEvidence)
+    );
+    const quotaActionLink =
+      row.quota.status === 'error' && !quotaSuperseded
+        ? resolveAntigravityActionLink({
+            validation: row.quota.validation,
+            errorText: row.quota.error,
+            provider: row.provider,
+          })
+        : null;
+    const quotaErrorSummary =
+      row.quota.status === 'error' &&
+      !quotaSuperseded &&
+      (row.quota.validation || quotaActionLink)
+        ? row.quota.error ||
+          t('antigravity_quota.verify_account', { defaultValue: '请验证账号以继续。' })
+        : '';
     const quotaEmptyLabel =
-      quotaWindows.length > 0
+      quotaErrorSummary ||
+      (quotaWindows.length > 0
         ? t('accounts.quota_details_only')
-        : t('accounts.quota_source_none');
+        : t('accounts.quota_source_none'));
     const quotaWindowTitle =
       mainListWindows
         .map((window) => {
@@ -14303,6 +14327,8 @@ export function AccountsPage() {
       siwcExpiresTitle,
       quotaEmptyLabel,
       quotaWindowTitle,
+      quotaActionLink,
+      quotaErrorSummary,
       healthTitle,
       accountHistoryError,
       overviewRecentStatus,
@@ -14879,141 +14905,240 @@ export function AccountsPage() {
                   <div
                     className={styles.accountGridCardRecentStatus}
                     data-account-grid-recent-status={row.selectionKey}
-                    title={`${t('accounts.detail_overview_recent_status_title')} (${t('accounts.open_detail', { name: row.fileName })}: ${t('accounts.detail_overview_recent_status_title')})`}
-                    role={isSelectionMode ? undefined : 'button'}
-                    tabIndex={isSelectionMode ? undefined : 0}
-                    onClick={
-                      isSelectionMode
+                    title={
+                      ctx.overviewRecentStatus.actionLink
                         ? undefined
-                        : (e) => {
+                        : `${t('accounts.detail_overview_recent_status_title')} (${t('accounts.open_detail', { name: row.fileName })}: ${t('accounts.detail_overview_recent_status_title')})`
+                    }
+                    role={
+                      !isSelectionMode && !ctx.overviewRecentStatus.actionLink
+                        ? 'button'
+                        : undefined
+                    }
+                    tabIndex={
+                      !isSelectionMode && !ctx.overviewRecentStatus.actionLink ? 0 : undefined
+                    }
+                    onClick={
+                      !isSelectionMode && !ctx.overviewRecentStatus.actionLink
+                        ? (e) => {
                             e.stopPropagation();
                             void openAccountDetail(row, 'overview');
                           }
+                        : undefined
                     }
                     onKeyDown={
-                      isSelectionMode
-                        ? undefined
-                        : (e) => {
+                      !isSelectionMode && !ctx.overviewRecentStatus.actionLink
+                        ? (e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
                               e.stopPropagation();
                               void openAccountDetail(row, 'overview');
                             }
                           }
+                        : undefined
                     }
                   >
-                    <div className={styles.accountGridCardRecentStatusHeader}>
-                      <div className={styles.accountGridCardRecentStatusTitleGroup}>
-                        <span className={styles.accountGridCardRecentStatusTitle}>
-                          {t('accounts.detail_overview_recent_status_title')}
-                        </span>
+                    <div
+                      className={styles.accountGridCardRegionTrigger}
+                      title={
+                        ctx.overviewRecentStatus.actionLink
+                          ? `${t('accounts.detail_overview_recent_status_title')} (${t('accounts.open_detail', { name: row.fileName })}: ${t('accounts.detail_overview_recent_status_title')})`
+                          : undefined
+                      }
+                      role={
+                        !isSelectionMode && ctx.overviewRecentStatus.actionLink
+                          ? 'button'
+                          : undefined
+                      }
+                      tabIndex={
+                        !isSelectionMode && ctx.overviewRecentStatus.actionLink ? 0 : undefined
+                      }
+                      onClick={
+                        !isSelectionMode && ctx.overviewRecentStatus.actionLink
+                          ? (e) => {
+                              e.stopPropagation();
+                              void openAccountDetail(row, 'overview');
+                            }
+                          : undefined
+                      }
+                      onKeyDown={
+                        !isSelectionMode && ctx.overviewRecentStatus.actionLink
+                          ? (e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                void openAccountDetail(row, 'overview');
+                              }
+                            }
+                          : undefined
+                      }
+                    >
+                      <div className={styles.accountGridCardRecentStatusHeader}>
+                        <div className={styles.accountGridCardRecentStatusTitleGroup}>
+                          <span className={styles.accountGridCardRecentStatusTitle}>
+                            {t('accounts.detail_overview_recent_status_title')}
+                          </span>
+                        </div>
+                        <div className={styles.accountGridCardRecentStatusMetrics}>
+                          <span
+                            className={styles.accountGridCardRecentStatusPillSuccess}
+                            title={`${t('accounts.detail_overview_recent_status_success')}: ${ctx.overviewRecentStatus.success}`}
+                          >
+                            <span className={styles.metricDot} />
+                            <strong>{ctx.overviewRecentStatus.success}</strong>
+                          </span>
+                          <span
+                            className={`${styles.accountGridCardRecentStatusPillFailure} ${
+                              ctx.overviewRecentStatus.failure > 0 ? styles.hasFailure : ''
+                            }`}
+                            title={`${t('accounts.detail_overview_recent_status_failure')}: ${ctx.overviewRecentStatus.failure}`}
+                          >
+                            <span className={styles.metricDot} />
+                            <strong>{ctx.overviewRecentStatus.failure}</strong>
+                          </span>
+                        </div>
                       </div>
-                      <div className={styles.accountGridCardRecentStatusMetrics}>
-                        <span
-                          className={styles.accountGridCardRecentStatusPillSuccess}
-                          title={`${t('accounts.detail_overview_recent_status_success')}: ${ctx.overviewRecentStatus.success}`}
-                        >
-                          <span className={styles.metricDot} />
-                          <strong>{ctx.overviewRecentStatus.success}</strong>
-                        </span>
-                        <span
-                          className={`${styles.accountGridCardRecentStatusPillFailure} ${
-                            ctx.overviewRecentStatus.failure > 0 ? styles.hasFailure : ''
-                          }`}
-                          title={`${t('accounts.detail_overview_recent_status_failure')}: ${ctx.overviewRecentStatus.failure}`}
-                        >
-                          <span className={styles.metricDot} />
-                          <strong>{ctx.overviewRecentStatus.failure}</strong>
-                        </span>
+
+                      <div className={styles.accountGridCardRecentStatusBar}>
+                        <ProviderStatusBar statusData={ctx.recentStatusData} styles={styles} />
                       </div>
                     </div>
 
-                    <div className={styles.accountGridCardRecentStatusBar}>
-                      <ProviderStatusBar statusData={ctx.recentStatusData} styles={styles} />
-                    </div>
-
-                    {ctx.overviewRecentStatus.statusMessage ? (
+                    {ctx.overviewRecentStatus.statusMessage || ctx.overviewRecentStatus.actionLink ? (
                       <div
                         className={styles.accountGridCardRecentStatusMessage}
                         data-overview-recent-status-message="true"
-                        title={ctx.overviewRecentStatus.statusMessage}
+                        title={ctx.overviewRecentStatus.statusMessage || undefined}
                       >
                         <span className={styles.accountGridCardRecentStatusMessageLabel}>
                           {t('accounts.detail_overview_recent_status_message')}
                         </span>
-                        <p className={styles.accountGridCardRecentStatusMessageText}>
-                          {ctx.overviewRecentStatus.statusMessage}
-                        </p>
+                        {ctx.overviewRecentStatus.statusMessage ? (
+                          <p className={styles.accountGridCardRecentStatusMessageText}>
+                            {ctx.overviewRecentStatus.statusMessage}
+                          </p>
+                        ) : null}
+                        {ctx.overviewRecentStatus.actionLink ? (
+                          <div className={styles.accountGridCardStatusAction}>
+                            <ErrorActionLink
+                              link={ctx.overviewRecentStatus.actionLink}
+                              variant="inline"
+                            />
+                          </div>
+                        ) : null}
                       </div>
                     ) : null}
                   </div>
 
                   <div
                     className={styles.accountGridCardQuota}
-                    title={ctx.quotaWindowTitle}
-                    role={isSelectionMode ? undefined : 'button'}
-                    tabIndex={isSelectionMode ? undefined : 0}
+                    data-account-quota-validation={
+                      ctx.quotaActionLink || ctx.quotaErrorSummary ? 'true' : undefined
+                    }
+                    title={ctx.quotaActionLink ? undefined : ctx.quotaWindowTitle}
+                    role={!isSelectionMode && !ctx.quotaActionLink ? 'button' : undefined}
+                    tabIndex={!isSelectionMode && !ctx.quotaActionLink ? 0 : undefined}
                     onClick={
-                      isSelectionMode
-                        ? undefined
-                        : (e) => {
+                      !isSelectionMode && !ctx.quotaActionLink
+                        ? (e) => {
                             e.stopPropagation();
                             void openAccountDetail(row, 'quota');
                           }
+                        : undefined
                     }
                     onKeyDown={
-                      isSelectionMode
-                        ? undefined
-                        : (e) => {
+                      !isSelectionMode && !ctx.quotaActionLink
+                        ? (e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
                               e.stopPropagation();
                               void openAccountDetail(row, 'quota');
                             }
                           }
+                        : undefined
                     }
                   >
-                    {ctx.mainListWindows.length > 0 ? (
-                      <div className={styles.accountGridCardQuotaList}>
-                        {row.provider === ANTIGRAVITY_CONFIG.type
-                          ? quotaWindowGroups.map((group) => (
-                              <div
-                                key={group.key}
-                                className={styles.accountGridCardQuotaGroup}
-                                data-account-quota-group={group.key}
-                              >
-                                {group.windows.map((window, idx) =>
-                                  renderSingleQuotaWindowCard(
-                                    row,
-                                    window,
-                                    idx,
-                                    null,
-                                    false,
-                                    ctx.quotaLifecycleBarOverride,
-                                    undefined,
-                                    ctx.findQuotaDefinition(row, window)
-                                  )
-                                )}
-                              </div>
-                            ))
-                          : ctx.mainListWindows.map((window, idx) =>
-                              renderSingleQuotaWindowCard(
-                                row,
-                                window,
-                                idx,
-                                null,
-                                false,
-                                ctx.quotaLifecycleBarOverride,
-                                undefined,
-                                ctx.findQuotaDefinition(row, window)
-                              )
-                            )}
+                    <div
+                      className={styles.accountGridCardRegionTrigger}
+                      title={ctx.quotaActionLink ? ctx.quotaWindowTitle : undefined}
+                      role={!isSelectionMode && ctx.quotaActionLink ? 'button' : undefined}
+                      tabIndex={!isSelectionMode && ctx.quotaActionLink ? 0 : undefined}
+                      onClick={
+                        !isSelectionMode && ctx.quotaActionLink
+                          ? (e) => {
+                              e.stopPropagation();
+                              void openAccountDetail(row, 'quota');
+                            }
+                          : undefined
+                      }
+                      onKeyDown={
+                        !isSelectionMode && ctx.quotaActionLink
+                          ? (e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                void openAccountDetail(row, 'quota');
+                              }
+                            }
+                          : undefined
+                      }
+                    >
+                      {ctx.mainListWindows.length > 0 ? (
+                        <div className={styles.accountGridCardQuotaList}>
+                          {row.provider === ANTIGRAVITY_CONFIG.type
+                            ? quotaWindowGroups.map((group) => (
+                                <div
+                                  key={group.key}
+                                  className={styles.accountGridCardQuotaGroup}
+                                  data-account-quota-group={group.key}
+                                >
+                                  {group.windows.map((window, idx) =>
+                                    renderSingleQuotaWindowCard(
+                                      row,
+                                      window,
+                                      idx,
+                                      null,
+                                      false,
+                                      ctx.quotaLifecycleBarOverride,
+                                      undefined,
+                                      ctx.findQuotaDefinition(row, window)
+                                    )
+                                  )}
+                                </div>
+                              ))
+                            : ctx.mainListWindows.map((window, idx) =>
+                                renderSingleQuotaWindowCard(
+                                  row,
+                                  window,
+                                  idx,
+                                  null,
+                                  false,
+                                  ctx.quotaLifecycleBarOverride,
+                                  undefined,
+                                  ctx.findQuotaDefinition(row, window)
+                                )
+                              )}
+                          {ctx.quotaErrorSummary ? (
+                            <span className={styles.quotaValidationErrorText}>
+                              {ctx.quotaErrorSummary}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : ctx.quotaActionLink || ctx.quotaErrorSummary ? (
+                        <span className={styles.quotaValidationErrorText}>
+                          {ctx.quotaErrorSummary || ctx.quotaEmptyLabel}
+                        </span>
+                      ) : (
+                        <span className={styles.quotaEmptyState} data-account-quota-empty="true">
+                          {ctx.quotaEmptyLabel}
+                        </span>
+                      )}
+                    </div>
+                    {ctx.quotaActionLink ? (
+                      <div className={styles.quotaValidationError}>
+                        <ErrorActionLink link={ctx.quotaActionLink} variant="inline" />
                       </div>
-                    ) : (
-                      <span className={styles.quotaEmptyState} data-account-quota-empty="true">
-                        {ctx.quotaEmptyLabel}
-                      </span>
-                    )}
+                    ) : null}
                   </div>
 
                   <div
@@ -15226,6 +15351,7 @@ export function AccountsPage() {
                       loading={accountHistoryLoading && !ctx.accountHistory}
                       unavailable={Boolean(ctx.accountHistoryError) && !ctx.accountHistory}
                       locale={i18n.language}
+                      provider={row.provider}
                       onCopy={copyTextWithNotification}
                     />
                   </div>
@@ -15237,37 +15363,89 @@ export function AccountsPage() {
                       ctx.hasResetCredits && ctx.resetCreditsCount !== null
                         ? `. ${t('accounts.detail_quota_reset_records', { defaultValue: '重置记录' })}: ${ctx.resetCreditsCount}`
                         : '';
+                    const quotaAriaLabel = `${t('accounts.list_header_quota')}: ${ctx.quotaWindowTitle}${resetCreditsAriaSuffix}. ${t(
+                      'accounts.open_detail',
+                      { name: row.fileName }
+                    )}: ${t('accounts.detail_tab_quota')}`;
+                    if (ctx.quotaActionLink || ctx.quotaErrorSummary) {
+                      return (
+                        <div
+                          className={`${styles.accountCardBusiness} ${styles.quotaValidationListWrap}`}
+                          data-account-quota-validation="true"
+                        >
+                          {renderAccountDetailTrigger({
+                            isSelectionMode,
+                            className: styles.quotaValidationTrigger,
+                            title: ctx.quotaWindowTitle,
+                            ariaLabel: quotaAriaLabel,
+                            kind: 'quota',
+                            onOpen: () => void openAccountDetail(row, 'quota'),
+                            children:
+                              ctx.mainListWindows.length > 0 ? (
+                                <span className={styles.quotaValidationTriggerStack}>
+                                  <span
+                                    className={styles.quotaWindowGrid}
+                                    title={ctx.quotaWindowTitle}
+                                  >
+                                    {ctx.mainListWindows.map((window, windowIndex) =>
+                                      renderSingleQuotaWindowCard(
+                                        row,
+                                        window,
+                                        windowIndex,
+                                        ctx.resetCreditsCount,
+                                        ctx.hasResetCredits,
+                                        ctx.quotaLifecycleBarOverride,
+                                        undefined,
+                                        ctx.findQuotaDefinition(row, window)
+                                      )
+                                    )}
+                                  </span>
+                                  {ctx.quotaErrorSummary ? (
+                                    <span className={styles.quotaValidationErrorText}>
+                                      {ctx.quotaErrorSummary}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              ) : (
+                                <span className={styles.quotaValidationErrorText}>
+                                  {ctx.quotaErrorSummary || ctx.quotaEmptyLabel}
+                                </span>
+                              ),
+                          })}
+                          {ctx.quotaActionLink ? (
+                            <ErrorActionLink link={ctx.quotaActionLink} variant="inline" />
+                          ) : null}
+                        </div>
+                      );
+                    }
                     return renderAccountDetailTrigger({
                       isSelectionMode,
                       className: styles.accountCardBusiness,
                       title: ctx.quotaWindowTitle,
-                      ariaLabel: `${t('accounts.list_header_quota')}: ${ctx.quotaWindowTitle}${resetCreditsAriaSuffix}. ${t(
-                        'accounts.open_detail',
-                        { name: row.fileName }
-                      )}: ${t('accounts.detail_tab_quota')}`,
+                      ariaLabel: quotaAriaLabel,
                       kind: 'quota',
                       onOpen: () => void openAccountDetail(row, 'quota'),
                       children: (
                         <span className={styles.quotaWindowGrid} title={ctx.quotaWindowTitle}>
-                        {ctx.mainListWindows.length > 0 ? (
-                          ctx.mainListWindows.map((window, windowIndex) =>
-                            renderSingleQuotaWindowCard(
-                              row,
-                              window,
-                              windowIndex,
-                              ctx.resetCreditsCount,
-                              ctx.hasResetCredits,
-                              ctx.quotaLifecycleBarOverride,
-                              undefined,
-                              ctx.findQuotaDefinition(row, window)
+                          {ctx.mainListWindows.length > 0 ? (
+                            ctx.mainListWindows.map((window, windowIndex) =>
+                              renderSingleQuotaWindowCard(
+                                row,
+                                window,
+                                windowIndex,
+                                ctx.resetCreditsCount,
+                                ctx.hasResetCredits,
+                                ctx.quotaLifecycleBarOverride,
+                                undefined,
+                                ctx.findQuotaDefinition(row, window)
+                              )
                             )
-                          )
-                        ) : (
-                          <span className={styles.quotaEmptyState} data-account-quota-empty="true">
-                            {ctx.quotaEmptyLabel}
-                          </span>
-                        )}
-                      </span>
+                          ) : (
+                            <span className={styles.quotaEmptyState} data-account-quota-empty="true">
+                              {ctx.quotaEmptyLabel}
+                            </span>
+                          )}
+                        </span>
                       ),
                     });
                   })()}

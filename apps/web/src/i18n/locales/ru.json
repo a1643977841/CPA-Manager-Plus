@@ -2894,7 +2894,10 @@
     "duration_minute": "{{minutes}} мин.",
     "duration_less_than_minute": "меньше 1 мин.",
     "refresh_button": "Обновить квоту",
-    "fetch_all": "Получить все"
+    "fetch_all": "Получить все",
+    "verify_account": "Подтвердите аккаунт, чтобы продолжить.",
+    "open_verification_link": "Открыть ссылку подтверждения",
+    "open_appeal_link": "Открыть ссылку апелляции"
   },
   "antigravity_subscription": {
     "subscription_label": "Подписка",

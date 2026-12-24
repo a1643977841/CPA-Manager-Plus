@@ -533,4 +533,35 @@ describe('AccountQuotaTab initial state', () => {
     ).toHaveLength(0);
     act(() => renderer.unmount());
   });
+
+  it('renders a danger notice with a clickable verification link when quota has a validation error', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=abc123';
+    const detailView = makeDetailView(0);
+    detailView.quota.error = 'Verify your account to continue.';
+    detailView.quota.errorStatus = 403;
+    detailView.quota.validation = { url: verifyUrl, kind: 'validation' };
+    detailView.quota.actionLink = { url: verifyUrl, kind: 'validation' };
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+        />
+      );
+    });
+
+    expect(renderer.root.findAllByProps({ 'data-testid': 'account-quota-error-notice' })).toHaveLength(1);
+    expect(JSON.stringify(renderer.toJSON())).toContain('Verify your account to continue.');
+    const link = renderer.root.findByProps({ 'data-error-action-link': 'validation' });
+    expect(link.props.href).toBe(verifyUrl);
+    expect(link.props.target).toBe('_blank');
+    act(() => renderer.unmount());
+  });
 });

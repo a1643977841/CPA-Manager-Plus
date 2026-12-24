@@ -1,0 +1,45 @@
+.actionLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--primary-text);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--primary-text);
+    text-decoration-thickness: 2px;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+    border-radius: var(--app-radius-xs);
+  }
+}
+
+.inline {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.banner {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.tooltip {
+  justify-self: start;
+  width: fit-content;
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.icon {
+  flex-shrink: 0;
+}
