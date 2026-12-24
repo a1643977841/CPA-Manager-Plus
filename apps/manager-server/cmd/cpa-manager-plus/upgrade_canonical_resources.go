@@ -32,6 +32,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/artifactproxy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
@@ -75,6 +76,8 @@ type upgradeCanonicalDependencies struct {
 	DesiredStateOut *runtimeservice.DesiredStateStore
 	Startup         *startupHTTPHandler
 	CanonicalOut    **upgradeCanonicalServer
+	authority       *completedUpgradeRouting
+	trialReadiness  func(*upgradeCanonicalServer, runtimeservice.DesiredStateStore) middleware.TrialReadinessFunc
 }
 
 func resolveUpgradeProtector(cfg config.Config, explicit *security.Protector) (*security.Protector, error) {

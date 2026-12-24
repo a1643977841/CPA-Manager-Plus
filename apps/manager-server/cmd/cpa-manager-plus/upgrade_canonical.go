@@ -126,6 +126,45 @@ func validateCompletedUpgradeRoutingRow(op model.UpgradeOperation, targetMode st
 	}
 }
 
+// completedUpgradeRouting distinguishes legacy (no operation), verified completed
+// authority, and an operation that must keep the writable graph closed.
+type completedUpgradeRouting struct {
+	op          model.UpgradeOperation
+	evidence    model.UpgradeVerification
+	failureCode string
+	err         error
+}
+
+func loadCompletedUpgradeRouting(ctx context.Context, repo *upgradeoperation.Repository) completedUpgradeRouting {
+	op, found, err := repo.Get(ctx)
+	if err != nil {
+		return completedUpgradeRouting{failureCode: "upgrade_authority_unavailable", err: err}
+	}
+	if !found {
+		return completedUpgradeRouting{}
+	}
+	if op.Stage != model.UpgradeStageComplete {
+		return completedUpgradeRouting{failureCode: "upgrade_not_complete", err: errors.New("completed upgrade routing requires a completed upgrade operation")}
+	}
+	op, evidence, verified, err := loadVerifiedCompletedUpgradeOperation(ctx, repo)
+	if err != nil {
+		return completedUpgradeRouting{failureCode: "upgrade_authority_unavailable", err: err}
+	}
+	if !verified {
+		return completedUpgradeRouting{failureCode: "upgrade_authority_unavailable", err: errors.New("completed upgrade operation failed provenance verification")}
+	}
+	if !op.RoutingCommitted || strings.TrimSpace(op.ControlBasePath) == "" {
+		return completedUpgradeRouting{
+			failureCode: string(upgradeservice.UpgradeErrorVerifyAccessPrefixRequired),
+			err: errors.New("completed upgrade operation has no committed access routing; run 'cpamp upgrade verify --control-base-path <path> [--inference-base-path <path>]' to commit missing prefixes"),
+		}
+	}
+	if err := validateCompletedUpgradeRoutingRow(op, evidence.TargetMode); err != nil {
+		return completedUpgradeRouting{failureCode: "upgrade_authority_unavailable", err: err}
+	}
+	return completedUpgradeRouting{op: op, evidence: evidence}
+}
+
 func attachCompletedUpgradeRouting(
 	ctx context.Context,
 	cfg config.Config,
@@ -148,34 +187,22 @@ func attachCompletedUpgradeRouting(
 		})
 		return err
 	}
-	repo := upgradeoperation.New(db.SQLDB())
-	op, found, err := repo.Get(ctx)
-	if err != nil {
-		return failClosed("upgrade_authority_unavailable", err)
+	var dep upgradeCanonicalDependencies
+	if len(deps) > 0 {
+		dep = deps[0]
 	}
-	if !found {
+	authority := dep.authority
+	if authority == nil {
+		loaded := loadCompletedUpgradeRouting(ctx, upgradeoperation.New(db.SQLDB()))
+		authority = &loaded
+	}
+	if authority.err != nil {
+		return failClosed(authority.failureCode, authority.err)
+	}
+	if authority.op.Stage == "" {
 		return nil
 	}
-	if op.Stage != model.UpgradeStageComplete {
-		return failClosed("upgrade_not_complete", errors.New("completed upgrade routing requires a completed upgrade operation"))
-	}
-	verifiedOp, evidence, verified, verifyErr := loadVerifiedCompletedUpgradeOperation(ctx, repo)
-	if verifyErr != nil || !verified {
-		if verifyErr == nil {
-			verifyErr = errors.New("completed upgrade operation failed provenance verification")
-		}
-		return failClosed("upgrade_authority_unavailable", verifyErr)
-	}
-	op = verifiedOp
-	if !op.RoutingCommitted || strings.TrimSpace(op.ControlBasePath) == "" {
-		return failClosed(
-			string(upgradeservice.UpgradeErrorVerifyAccessPrefixRequired),
-			errors.New("completed upgrade operation has no committed access routing; run 'cpamp upgrade verify --control-base-path <path> [--inference-base-path <path>]' to commit missing prefixes"),
-		)
-	}
-	if err := validateCompletedUpgradeRoutingRow(op, evidence.TargetMode); err != nil {
-		return failClosed("upgrade_authority_unavailable", err)
-	}
+	op, evidence := authority.op, authority.evidence
 
 	var driver freshrouting.Driver
 	controlURL := strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL"))
@@ -203,10 +230,6 @@ func attachCompletedUpgradeRouting(
 		gatewayAuthority:  gatewayAuthority,
 		publicOrigin:      publicOrigin,
 	}
-	var dep upgradeCanonicalDependencies
-	if len(deps) > 0 {
-		dep = deps[0]
-	}
 	if dep.CanonicalOut != nil {
 		*dep.CanonicalOut = u
 	}
@@ -214,8 +237,9 @@ func attachCompletedUpgradeRouting(
 		return failClosed("upgrade_authority_unavailable", err)
 	}
 	u.bindCollectorLifecycleLocker(dep.CollectorWorker)
+	desiredStore := upgradeDesiredStateStore{owner: u}
 	if dep.DesiredStateOut != nil {
-		*dep.DesiredStateOut = upgradeDesiredStateStore{owner: u}
+		*dep.DesiredStateOut = desiredStore
 	}
 	if u.gatewayAuthority == nil && u.workspace != nil {
 		u.gatewayAuthority = u.workspace.gatewayAdmitted
@@ -225,12 +249,20 @@ func attachCompletedUpgradeRouting(
 	}
 	if u.appCtx != nil && u.appCtx.ProxyService != nil {
 		u.appCtx.ProxyService.SetBeforePluginStoreRead(u.reconcileManagedCPAMPStoreSource)
+		u.appCtx.ProxyService.SetEmbeddedMutationsEnabled(u.embeddedMutationsEnabled)
 	}
 	serverApp.WrapHandler(func(base http.Handler) http.Handler {
 		u.inner = base
 		return middleware.NoIndex(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, httpapi.ProtectBrandResources(withSupportPluginHeader(u, u.supportPluginCapable))))
 	})
 	if dep.Startup != nil {
+		var readiness middleware.TrialReadinessFunc
+		if dep.trialReadiness != nil {
+			readiness = dep.trialReadiness(u, desiredStore)
+		} else {
+			readiness = legacyOrUpgradeTrialReadiness(cfg, u, desiredStore, u.runtime, nil)
+		}
+		dep.Startup.SetTrialReadiness(readiness)
 		// Ingress verifies every publication against the private Manager authority.
 		// Expose the installed handler before the first synchronous publication.
 		dep.Startup.SetCompleted()
@@ -293,6 +325,22 @@ func (u *upgradeCanonicalServer) loadCurrentOp(ctx context.Context) (model.Upgra
 		return model.UpgradeOperation{}, err
 	}
 	return u.syncOp(loaded), nil
+}
+
+// The same local authority check applies before the External credential gate
+// and inside the proxy. It must not probe a runtime or reenter that gate.
+func (u *upgradeCanonicalServer) embeddedMutationsEnabled(ctx context.Context) (bool, error) {
+	if _, err := u.loadCurrentOp(ctx); err != nil {
+		return false, err
+	}
+	switch u.targetMode {
+	case model.UpgradeTargetExternal:
+		return false, nil
+	case model.UpgradeTargetManaged:
+		return true, nil
+	default:
+		return false, errors.New("upgrade target mode unsupported")
+	}
 }
 
 func writeUpgradeAuthorityUnavailable(w http.ResponseWriter) {
