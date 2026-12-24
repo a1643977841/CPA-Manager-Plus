@@ -295,9 +295,10 @@ export const buildMonitoringSourceDisplay = (
     : maskedFallbackCandidate && isMaskedApiKeyPreview(maskedFallbackCandidate)
       ? maskedFallbackCandidate
       : shortHash(maskedFallbackCandidate || input.apiKeyHash || authIndex);
-  const nonGenericChannel = channel && !isGenericMonitoringProviderLabel(channel) ? channel : '';
+  const nonGenericChannel =
+    channel && !isProviderLikeMonitoringLabel(channel, provider) ? channel : '';
   const nonGenericSource =
-    sourceMasked && !isGenericMonitoringProviderLabel(sourceMasked) ? sourceMasked : '';
+    sourceMasked && !isProviderLikeMonitoringLabel(sourceMasked, provider) ? sourceMasked : '';
   const readableNonGenericSource =
     nonGenericSource && !isOpaqueUsageSourceId(nonGenericSource) ? nonGenericSource : '';
   const readableSourceMasked =
